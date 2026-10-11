@@ -7,6 +7,7 @@ mod emergency;
 mod file_guard;
 mod file_picker;
 mod file_selection;
+mod folder_index;
 mod key_file;
 mod key_protection;
 mod publication;
@@ -37,15 +38,19 @@ pub fn run() {
         .manage(commands::AppState::default())
         .manage(file_selection::SelectionStore::default())
         .manage(verification::VerificationState::default())
+        .manage(folder_index::FolderIndex::default())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 sandbox::preview_closed(window.app_handle(), window.label());
             }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<folder_index::FolderIndex>().stop();
                 commands::clear_key_on_close(window.state::<commands::AppState>().inner());
             }
         })
         .setup(|app| {
+            app.state::<folder_index::FolderIndex>()
+                .restore(app.handle());
             key_protection::restore(app.handle(), app.state::<commands::AppState>().inner())?;
             emergency::restore(app.handle(), app.state::<commands::AppState>().inner())?;
             commands::restore_saved_key(app.handle(), app.state::<commands::AppState>().inner());
@@ -70,6 +75,7 @@ pub fn run() {
             file_picker::browse_file_picker,
             file_picker::classify_file_picker_archives,
             file_picker::classify_file_picker_folders,
+            file_picker::refresh_file_picker_index,
             file_picker::read_file_picker_names,
             file_selection::remember_selected_files,
             file_selection::restore_selected_files,
@@ -108,6 +114,7 @@ pub fn run() {
         .expect("error while building FileEncrypt")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<folder_index::FolderIndex>().stop();
                 commands::clear_key_on_close(app.state::<commands::AppState>().inner());
             }
         });

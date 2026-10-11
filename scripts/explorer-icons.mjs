@@ -6,7 +6,7 @@ const icons = {
   folder: "folder-closed", file: "file", text: "file-text", image: "image",
   audio: "music-2", video: "film", home: "house", shield: "shield-check",
   lock: "lock-keyhole", search: "search", back: "arrow-left", forward: "arrow-right",
-  up: "arrow-up", chevron: "chevron-right", grid: "layout-grid", list: "list",
+  up: "arrow-up", refresh: "refresh-cw", chevron: "chevron-right", grid: "layout-grid", list: "list",
   expand: "maximize-2", collapse: "minimize-2", close: "x", info: "info", eye: "scan-eye",
   verified: "circle-check", checking: "loader-circle", pending: "circle-dashed", failed: "circle-x",
   disconnected: "circle-minus", unplug: "unplug",

@@ -1666,6 +1666,7 @@ async function init() {
   $("current-key-icon").innerHTML = EXPLORER_ICONS.needsKey;
   $("key-disconnected-icon").innerHTML = EXPLORER_ICONS.unplug;
   try {
+    await window.__TAURI__?.event?.listen("file-picker-index-changed", ({ payload }) => filePicker.applyChanges(payload));
     await window.__TAURI__?.event?.listen("key-status-changed", ({ payload }) => {
       applyStatus(payload, false);
     });

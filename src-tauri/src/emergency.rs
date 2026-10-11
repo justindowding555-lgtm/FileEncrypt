@@ -112,11 +112,14 @@ pub(crate) fn unlock_key(state: &AppState, passphrase: Option<&str>) -> Result<(
         .as_ref()
         .map(|path| {
             let bytes = key_file::read_key_snapshot(path).map_err(|_| UNAVAILABLE.to_string())?;
-            let key = key_file::parse_key_snapshot(path, &bytes, None).or_else(|error| {
-                if crate::key_protection::setup_required(state) {
-                    key_file::parse_key_snapshot(path, &bytes, passphrase)
-                } else { Err(error) }
-            })
+            let key = key_file::parse_key_snapshot(path, &bytes, None)
+                .or_else(|error| {
+                    if crate::key_protection::setup_required(state) {
+                        key_file::parse_key_snapshot(path, &bytes, passphrase)
+                    } else {
+                        Err(error)
+                    }
+                })
                 .map_err(|error| error.to_string())?;
             Ok::<_, String>((key, Sha256::digest(bytes.as_slice()).into()))
         })
@@ -429,7 +432,11 @@ mod tests {
         let dir = TestDir::new();
         let state = AppState::default();
         lock(&state.emergency).marker = Some(dir.0.join("emergency.lock"));
-        crate::key_protection::set_test_access(&state, dir.0.join("access-setup.complete"), "correct passphrase");
+        crate::key_protection::set_test_access(
+            &state,
+            dir.0.join("access-setup.complete"),
+            "correct passphrase",
+        );
         let path = dir.0.join("saved.key");
         key_file::write_key_file(&path, &[42; 32]).unwrap();
         commands::restore_saved_key_from_path(&state, &path);

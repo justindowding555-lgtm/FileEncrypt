@@ -53,12 +53,12 @@ pub struct PickerArchive {
     encrypted: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PickerFolder {
-    input: String,
-    contains_encrypted: Option<bool>,
-    error: Option<String>,
+    pub(crate) input: String,
+    pub(crate) contains_encrypted: Option<bool>,
+    pub(crate) error: Option<String>,
 }
 
 // Stop at the first match. Traverse iteratively, without following links or
@@ -139,7 +139,7 @@ fn folder_contains_encrypted(path: &Path, limit: usize) -> Result<bool, String> 
     }
 }
 
-fn check_folder(input: String) -> PickerFolder {
+pub(crate) fn check_folder(input: String) -> PickerFolder {
     match folder_contains_encrypted(Path::new(&input), MAX_FOLDER_SCAN_ENTRIES) {
         Ok(found) => PickerFolder {
             input,
@@ -367,15 +367,38 @@ pub async fn classify_file_picker_archives(
 
 #[tauri::command]
 pub async fn classify_file_picker_folders(
+    app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     paths: Vec<String>,
 ) -> Result<Vec<PickerFolder>, String> {
     if window.label() != "main" || paths.is_empty() || paths.len() > FOLDER_BATCH_SIZE {
         return Err("Check between 1 and 4 folders in the main window.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || paths.into_iter().map(check_folder).collect())
-        .await
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let index = app.state::<crate::folder_index::FolderIndex>();
+        let results = paths.into_iter().map(|input| index.get(input)).collect();
+        index.save();
+        results
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn refresh_file_picker_index(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<(), String> {
+    if window.label() != "main" || !Path::new(&path).is_absolute() {
+        return Err("Refresh an absolute folder path from the main window.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<crate::folder_index::FolderIndex>()
+            .refresh(Path::new(&path))
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

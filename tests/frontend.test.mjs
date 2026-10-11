@@ -701,6 +701,164 @@ const setPickerEncryptedOnly = (ui, checked) => {
   ui.refs.get("picker-encrypted-only").handlers.get("change")();
 };
 
+test("deep filesystem changes recheck only affected folders and coalesce Windows path variants", async () => {
+  const scans = [];
+  let browses = 0, hasEncrypted = false;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") {
+      browses++;
+      return pickerDirectory("C:/vault", ["a", "b"].map((name) => pickerEntry(`C:/vault/${name}`, { folder: true })));
+    }
+    if (command === "classify_file_picker_folders") {
+      scans.push([...args.paths]);
+      return args.paths.map((input) => ({ input, containsEncrypted: input.endsWith("/a") && hasEncrypted, error: null }));
+    }
+  });
+  ui.evaluate("filePicker.init()");
+  const picking = ui.evaluate('filePicker.open("files")');
+  await settle();
+  setPickerEncryptedOnly(ui, true);
+  await settle();
+  assert.equal(ui.refs.get("picker-list").children.length, 0);
+  hasEncrypted = true;
+  ui.context.change = { folders: ["\\\\?\\C:\\VAULT\\A"], paths: ["C:\\VAULT\\A\\nested\\new.fenc"] };
+  ui.evaluate("filePicker.applyChanges(change); filePicker.applyChanges(change)");
+  assert.ok(pickerButton(ui, "C:/vault/a"), "an invalidated negative must stay visible pending its new check");
+  assert.equal(pickerButton(ui, "C:/vault/b"), undefined);
+  assert.equal(ui.timers.size, 1, "event bursts use one bounded refresh timer");
+  await ui.fireTimer();
+  await settle();
+  assert.deepEqual(scans, [["C:/vault/a", "C:/vault/b"], ["C:/vault/a"]]);
+  assert.equal(browses, 1, "a deep change must not reread the current directory");
+  assert.ok(pickerButton(ui, "C:/vault/a"));
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  await picking;
+});
+
+test("ZIP content notifications cancel stale archive classification", async () => {
+  const requests = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [pickerEntry("C:/vault/bundle.zip")]);
+    if (command === "classify_file_picker_archives") return new Promise((resolve) => requests.push(resolve));
+  });
+  ui.evaluate("filePicker.init()");
+  const picking = ui.evaluate('filePicker.open("files")');
+  await settle();
+  setPickerEncryptedOnly(ui, true);
+  ui.evaluate('filePicker.applyChanges({paths:["C:/vault/bundle.zip"]})');
+  await ui.fireTimer();
+  await settle();
+  assert.equal(requests.length, 2);
+  requests[1]([{ input: "C:/vault/bundle.zip", encrypted: false }]);
+  await settle();
+  requests[0]([{ input: "C:/vault/bundle.zip", encrypted: true }]);
+  await settle();
+  assert.equal(pickerButton(ui, "C:/vault/bundle.zip"), undefined, "the earlier result cannot restore a changed ZIP");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  await picking;
+});
+
+test("live directory updates preserve search, view, selection, and unchanged folder metadata", async () => {
+  let updated = false;
+  const scans = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [
+      pickerEntry("C:/vault/match.fenc"), pickerEntry("C:/vault/empty", { folder: true }),
+      ...(updated ? [pickerEntry("C:/vault/match-new.fenc")] : []),
+    ]);
+    if (command === "classify_file_picker_folders") {
+      scans.push([...args.paths]);
+      return args.paths.map((input) => ({ input, containsEncrypted: false, error: null }));
+    }
+  });
+  ui.evaluate("filePicker.init()");
+  const picking = ui.evaluate('filePicker.open("files")');
+  await settle();
+  setPickerEncryptedOnly(ui, true);
+  await settle();
+  pickerButton(ui, "C:/vault/match.fenc").handlers.get("click")();
+  ui.refs.get("picker-grid").handlers.get("click")();
+  ui.refs.get("picker-search").value = "match";
+  ui.refs.get("picker-search").handlers.get("input")();
+  updated = true;
+  ui.evaluate('filePicker.applyChanges({paths:["C:/vault/match-new.fenc"]})');
+  await ui.fireTimer();
+  await settle();
+  assert.ok(pickerButton(ui, "C:/vault/match-new.fenc"));
+  assert.equal(pickerButton(ui, "C:/vault/match.fenc").attributes.get("aria-pressed"), "true");
+  assert.equal(ui.refs.get("picker-search").value, "match");
+  assert.equal(ui.refs.get("picker-list").className, "explorer-grid");
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 file selected");
+  assert.equal(ui.refs.get("picker-back").disabled, true, "refreshing must not add a history entry");
+  assert.deepEqual(scans, [["C:/vault/empty"]]);
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  await picking;
+});
+
+test("manual refresh and watcher reset force folder revalidation without losing the selection", async () => {
+  const commands = [];
+  let scans = 0;
+  const ui = fixture(async (command, args) => {
+    commands.push(command);
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [pickerEntry("C:/vault/one.fenc"), pickerEntry("C:/vault/sub", { folder: true })]);
+    if (command === "classify_file_picker_folders") {
+      scans++;
+      return args.paths.map((input) => ({ input, containsEncrypted: scans === 1, error: null }));
+    }
+    if (command === "refresh_file_picker_index") assert.equal(args.path, "C:/vault");
+  });
+  ui.evaluate("filePicker.init()");
+  const picking = ui.evaluate('filePicker.open("files")');
+  await settle();
+  setPickerEncryptedOnly(ui, true);
+  await settle();
+  pickerButton(ui, "C:/vault/one.fenc").handlers.get("click")();
+  await ui.refs.get("picker-refresh").handlers.get("click")();
+  await settle();
+  assert.equal(scans, 2);
+  assert.equal(pickerButton(ui, "C:/vault/sub"), undefined);
+  assert.equal(pickerButton(ui, "C:/vault/one.fenc").attributes.get("aria-pressed"), "true");
+  assert.equal(ui.refs.get("picker-refresh").disabled, false);
+  ui.evaluate('filePicker.applyChanges({reset:true})');
+  await ui.fireTimer();
+  await settle();
+  assert.equal(scans, 3);
+  assert.equal(commands.filter((command) => command === "refresh_file_picker_index").length, 2);
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  await picking;
+});
+
+test("queued and in-flight filesystem refreshes cannot repopulate a closed or navigated picker", async () => {
+  let finishRefresh;
+  let browses = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") {
+      browses++;
+      if (browses === 2) return new Promise((resolve) => { finishRefresh = resolve; });
+      return pickerDirectory(args.path || "C:/vault", [pickerEntry(`${args.path || "C:/vault"}/one.fenc`)]);
+    }
+  });
+  ui.evaluate("filePicker.init()");
+  const picking = ui.evaluate('filePicker.open("files")');
+  await settle();
+  ui.evaluate('filePicker.applyChanges({paths:["C:/vault/new.fenc"]})');
+  const refreshing = ui.fireTimer();
+  await settle();
+  ui.refs.get("picker-path").value = "D:/other";
+  await ui.refs.get("picker-go").handlers.get("click")();
+  finishRefresh(pickerDirectory("C:/vault", [pickerEntry("C:/vault/stale.fenc")]));
+  await refreshing;
+  assert.equal(ui.refs.get("picker-path").value, "D:/other");
+  assert.equal(pickerButton(ui, "C:/vault/stale.fenc"), undefined);
+  ui.evaluate('filePicker.applyChanges({paths:["D:/other/new.fenc"]})');
+  assert.equal(ui.timers.size, 1);
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  await picking;
+  assert.equal(ui.timers.size, 0);
+  assert.equal(browses, 3);
+  assert.equal(ui.refs.get("picker-list").children.length, 0);
+});
+
 test("the encrypted filter hides empty folder trees, preserves encrypted descendants, and explains incomplete scans", async () => {
   const scans = [];
   let emptyNowHasEncryptedFiles = false;
@@ -967,6 +1125,7 @@ test("startup restores remembered paths and folder roots when a saved key is loa
   });
   await ui.evaluate("init()");
   assert.equal(ui.evaluate("JSON.stringify(state.files)"), JSON.stringify(selection.paths));
+  assert.ok(ui.events.has("file-picker-index-changed"));
   assert.equal(ui.evaluate("state.folderRoots.get('E:/encrypted/notes.fenc')"), "E:/encrypted");
   assert.equal(ui.evaluate("state.fileSet.size"), 2);
   assert.equal(ui.refs.get("file-list").children.length, 2);

@@ -4,10 +4,21 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
   const picker = { active: false, mode: "files", path: "", parent: null, lastPath: null,
     entries: [], locations: [], selected: new Map(), folder: null, history: [], historyIndex: -1,
-    generation: 0, nameGeneration: 0, folderGeneration: 0, loading: false, navigationFailed: false, reading: false, checkingFolders: false, accepting: false,
+    generation: 0, nameGeneration: 0, folderGeneration: 0, archiveGeneration: 0, loading: false, refreshing: false, navigationFailed: false, reading: false, checkingFolders: false, accepting: false,
     query: "", encryptedOnly: false, sort: "name", view: "details", error: "", rows: new Map(), resolve: null };
   let keyRevision = null, keyLoaded = false, keyFingerprint = null;
   const virtual = { entries: [], start: -1, end: -1, columns: 1, stride: 56, width: 0 };
+  let changeTimer = null;
+  const pendingChanges = { directory: false, reset: false };
+  const pathKey = (path) => {
+    const normalized = String(path || "").replace(/^\\\\\?\\UNC\\/i, "//").replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/$/, "");
+    return /^[a-z]:|^\/\//i.test(normalized) ? normalized.toLowerCase() : normalized;
+  };
+  const clearChanges = () => {
+    if (changeTimer !== null) clearTimeout(changeTimer);
+    changeTimer = null;
+    pendingChanges.directory = pendingChanges.reset = false;
+  };
   const parentOf = (path) => {
     if (!path) return null;
     const index = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
@@ -19,10 +30,12 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
   const chosen = (entry) => entry.folder ? picker.folder === entry.path : picker.selected.has(entry.path);
 
   function clear() {
+    clearChanges();
     picker.active = false;
     picker.generation++;
     picker.nameGeneration++;
     picker.folderGeneration++;
+    picker.archiveGeneration++;
     picker.entries = [];
     picker.locations = [];
     picker.selected.clear();
@@ -33,7 +46,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     picker.history = [];
     picker.query = "";
     picker.error = "";
-    picker.reading = picker.checkingFolders = picker.loading = picker.accepting = false;
+    picker.reading = picker.checkingFolders = picker.loading = picker.refreshing = picker.accepting = false;
     $("list").replaceChildren();
     $("list").style.height = "0px";
     $("scroll").scrollTop = 0;
@@ -69,7 +82,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     const state = getState();
     $("key-state").textContent = state.keyLoaded ? "Key loaded" : "Names locked";
     $("status").textContent = picker.error || (picker.loading ? "Loading folder…"
-      : picker.accepting ? "Adding selection…" : picker.checkingFolders ? "Checking folders for encrypted files…"
+      : picker.accepting ? "Adding selection…" : picker.refreshing ? "Refreshing folder…" : picker.checkingFolders ? "Checking folders for encrypted files…"
         : picker.reading ? "Reading encrypted filenames…"
           : picker.encryptedOnly && picker.entries.some((entry) => entry.folderError) ? "Folders that could not be fully checked stay visible."
         : state.keyLoaded ? "Original names are shown when this key can read them."
@@ -82,6 +95,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     $("clear").disabled = picker.accepting || (!count && !picker.folder);
     $("system").disabled = picker.accepting;
     $("go").disabled = picker.accepting;
+    $("refresh").disabled = picker.accepting || picker.loading || picker.refreshing || !picker.path;
     $("back").disabled = picker.accepting || picker.historyIndex <= 0;
     $("forward").disabled = picker.accepting || picker.historyIndex >= picker.history.length - 1;
     $("up").disabled = picker.accepting || !picker.parent;
@@ -194,18 +208,19 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
 
   async function classifyArchives() {
     const generation = picker.generation;
-    const archives = picker.entries.filter((entry) => entry.archive && entry.selectable);
+    const epoch = ++picker.archiveGeneration;
+    const archives = picker.entries.filter((entry) => entry.archive && entry.selectable && entry.encryptedArchive === undefined);
     try {
       for (let offset = 0; offset < archives.length; offset += 32) {
-        if (!picker.active || generation !== picker.generation) return;
+        if (!picker.active || generation !== picker.generation || epoch !== picker.archiveGeneration) return;
         const batch = archives.slice(offset, offset + 32);
         const results = await invoke("classify_file_picker_archives", { paths: batch.map((entry) => entry.path) });
-        if (!picker.active || generation !== picker.generation) return;
+        if (!picker.active || generation !== picker.generation || epoch !== picker.archiveGeneration) return;
         for (const entry of batch) entry.encryptedArchive = results.find((result) => result.input === entry.path)?.encrypted === true;
         render();
       }
     } catch (error) {
-      if (picker.active && generation === picker.generation) { picker.error = String(error); renderStatus(); }
+      if (picker.active && generation === picker.generation && epoch === picker.archiveGeneration) { picker.error = String(error); renderStatus(); }
     }
   }
 
@@ -213,7 +228,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     if (!picker.active || !picker.encryptedOnly || picker.loading || picker.accepting) return;
     const generation = picker.generation;
     const epoch = ++picker.folderGeneration;
-    const folders = picker.entries.filter((entry) => entry.folder && entry.selectable);
+    const folders = picker.entries.filter((entry) => entry.folder && entry.selectable && entry.containsEncrypted === undefined);
     const current = () => picker.active && picker.encryptedOnly
       && generation === picker.generation && epoch === picker.folderGeneration;
     picker.checkingFolders = folders.length > 0;
@@ -247,7 +262,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     const generation = picker.generation;
     const epoch = ++picker.nameGeneration;
     const revision = state.keyRevision;
-    const entries = picker.entries.filter((entry) => entry.encrypted && entry.selectable);
+    const entries = picker.entries.filter((entry) => entry.encrypted && entry.selectable && !entry.originalName && !entry.nameError);
     picker.reading = entries.length > 0;
     renderStatus();
     try {
@@ -278,10 +293,13 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
 
   async function navigate(path, record = true) {
     if (!picker.active || picker.accepting) return null;
+    clearChanges();
     const generation = ++picker.generation;
     picker.nameGeneration++;
     picker.folderGeneration++;
+    picker.archiveGeneration++;
     picker.loading = true;
+    picker.refreshing = false;
     picker.navigationFailed = false;
     picker.reading = picker.checkingFolders = false;
     picker.error = "";
@@ -331,6 +349,98 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     }
   }
 
+  function invalidateEntry(entry) {
+    delete entry.containsEncrypted;
+    delete entry.folderError;
+    delete entry.originalName;
+    delete entry.nameError;
+    delete entry.encryptedArchive;
+  }
+
+  async function refreshDirectory(force = false) {
+    if (!picker.active || picker.loading || picker.accepting || picker.refreshing || !picker.path) return;
+    const generation = picker.generation;
+    const path = picker.path;
+    picker.refreshing = true;
+    picker.error = "";
+    if (force) {
+      picker.nameGeneration++;
+      picker.folderGeneration++;
+      picker.archiveGeneration++;
+      picker.reading = picker.checkingFolders = false;
+      for (const entry of picker.entries) invalidateEntry(entry);
+    }
+    render();
+    try {
+      if (force) await invoke("refresh_file_picker_index", { path });
+      if (!picker.active || generation !== picker.generation) return;
+      const directory = await invoke("browse_file_picker", { path });
+      if (!picker.active || generation !== picker.generation) return;
+      const previous = new Map(picker.entries.map((entry) => [entry.path, entry]));
+      picker.entries = directory.entries.map((entry) => {
+        const old = previous.get(entry.path);
+        if (old && old.folder === entry.folder && old.encrypted === entry.encrypted && old.archive === entry.archive && old.selectable === entry.selectable) {
+          for (const field of ["containsEncrypted", "folderError", "originalName", "nameError", "encryptedArchive"]) {
+            if (old[field] !== undefined) entry[field] = old[field];
+          }
+        }
+        return entry;
+      });
+      if (picker.folder && !picker.entries.some((entry) => entry.path === picker.folder && entry.folder && entry.selectable)) picker.folder = null;
+      picker.navigationFailed = false;
+      render();
+      readNames();
+      classifyArchives();
+      checkFolders();
+    } catch (error) {
+      if (picker.active && generation === picker.generation) {
+        picker.entries = [];
+        picker.folder = null;
+        picker.navigationFailed = true;
+        picker.error = String(error);
+        render();
+      }
+    } finally {
+      if (picker.active && generation === picker.generation) { picker.refreshing = false; renderStatus(); }
+    }
+  }
+
+  function applyChanges({ folders = [], paths = [], reset = false } = {}) {
+    if (!picker.active || picker.loading || !picker.path) return;
+    const folderKeys = new Set(folders.map(pathKey));
+    const changedKeys = paths.map(pathKey);
+    const currentPath = pathKey(picker.path);
+    const listingChanged = reset || changedKeys.some((path) => path === currentPath || pathKey(parentOf(path)) === currentPath);
+    let changed = listingChanged;
+    for (const entry of picker.entries) {
+      if (reset || folderKeys.has(pathKey(entry.path)) || changedKeys.includes(pathKey(entry.path))) {
+        invalidateEntry(entry);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    // Cancel old metadata responses before they can restore stale names or a
+    // cached negative result. Coalesce bursts without restarting the timer.
+    picker.nameGeneration++;
+    picker.folderGeneration++;
+    picker.archiveGeneration++;
+    picker.reading = picker.checkingFolders = false;
+    pendingChanges.directory ||= listingChanged;
+    pendingChanges.reset ||= reset;
+    render();
+    const flush = async () => {
+      changeTimer = null;
+      if (!picker.active) return;
+      if (picker.refreshing || picker.accepting) { changeTimer = setTimeout(flush, 200); return; }
+      const directory = pendingChanges.directory;
+      const force = pendingChanges.reset;
+      pendingChanges.directory = pendingChanges.reset = false;
+      if (directory) await refreshDirectory(force);
+      else { readNames(); classifyArchives(); checkFolders(); }
+    };
+    if (changeTimer === null) changeTimer = setTimeout(flush, 200);
+  }
+
   async function accept(system = false) {
     if (!picker.active || (!system && picker.loading) || picker.accepting || isBlocked()) return;
     if (!system && picker.mode === "folder" && picker.navigationFailed) return;
@@ -340,6 +450,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       picker.generation++;
       picker.nameGeneration++;
       picker.folderGeneration++;
+      picker.archiveGeneration++;
       picker.reading = picker.checkingFolders = picker.loading = false;
     }
     picker.accepting = true;
@@ -407,6 +518,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     $("dialog").addEventListener("close", () => finish());
     $("accept").addEventListener("click", () => accept());
     $("system").addEventListener("click", () => accept(true));
+    $("refresh").addEventListener("click", () => refreshDirectory(true));
     $("home").addEventListener("click", () => navigate(null));
     $("up").addEventListener("click", () => { if (picker.parent) navigate(picker.parent); });
     for (const [id, delta] of [["back", -1], ["forward", 1]]) {
@@ -445,5 +557,5 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       if (id && !$(id).disabled) { event.preventDefault(); $(id).click(); }
     });
   }
-  return { open, init, applyStatus };
+  return { open, init, applyStatus, applyChanges };
 }
