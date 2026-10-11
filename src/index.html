@@ -8,6 +8,7 @@
     <script src="theme.js"></script>
     <link rel="stylesheet" href="styles.css" />
     <script src="explorer-icons.js"></script>
+    <script src="file-picker.js"></script>
     <script type="module" src="/main.js" defer></script>
   </head>
   <body>
@@ -159,6 +160,35 @@
           <nav id="result-pages" class="list-pages" aria-label="Result pages" hidden></nav>
         </section>
       </main>
+      <dialog id="picker-dialog" class="key-dialog sandbox-dialog picker-dialog" aria-labelledby="picker-heading" aria-describedby="picker-description">
+        <header class="explorer-titlebar">
+          <div class="explorer-title"><span class="explorer-app-icon" aria-hidden="true"><svg><use href="explorer-icons.svg#folder" /></svg></span><div><h2 id="picker-heading">Choose files</h2><p id="picker-description">Choose files by their original names</p></div></div>
+          <button type="button" id="picker-close" class="explorer-icon-button explorer-close" aria-label="Close file picker"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button>
+        </header>
+        <div class="explorer-toolbar">
+          <div class="explorer-navigation" aria-label="Folder navigation">
+            <button type="button" id="picker-back" class="explorer-icon-button" aria-label="Go back" title="Back (Alt + Left)"><svg aria-hidden="true"><use href="explorer-icons.svg#back" /></svg></button>
+            <button type="button" id="picker-forward" class="explorer-icon-button" aria-label="Go forward" title="Forward (Alt + Right)"><svg aria-hidden="true"><use href="explorer-icons.svg#forward" /></svg></button>
+            <button type="button" id="picker-up" class="explorer-icon-button" aria-label="Go to parent folder" title="Up (Alt + Up)"><svg aria-hidden="true"><use href="explorer-icons.svg#up" /></svg></button>
+          </div>
+          <div class="explorer-address picker-address"><input id="picker-path" type="text" aria-label="Folder path" spellcheck="false" autocomplete="off" /><button type="button" id="picker-go" class="explorer-icon-button" aria-label="Go to folder"><svg aria-hidden="true"><use href="explorer-icons.svg#forward" /></svg></button></div>
+          <div class="explorer-search"><svg aria-hidden="true"><use href="explorer-icons.svg#search" /></svg><input id="picker-search" type="search" placeholder="Search names" aria-label="Search this folder by original or encrypted filename" spellcheck="false" autocomplete="off" /></div>
+        </div>
+        <div class="sandbox-layout">
+          <aside class="explorer-sidebar" aria-label="File picker locations">
+            <div class="explorer-sidebar-scroll"><span class="explorer-section-label">LOCATIONS</span><button type="button" id="picker-home" class="explorer-sidebar-button"><svg aria-hidden="true"><use href="explorer-icons.svg#home" /></svg><span>Home</span></button><nav id="picker-locations" aria-label="Folders and drives"></nav></div>
+            <div class="explorer-key-card"><span class="explorer-key-indicator"><svg aria-hidden="true"><use href="explorer-icons.svg#lock" /></svg><strong id="picker-key-state">Names locked</strong></span><p>The loaded key reveals original names. Files stay encrypted on disk.</p></div>
+          </aside>
+          <section class="sandbox-files" aria-labelledby="picker-location-name">
+            <div class="explorer-content-head"><div class="explorer-location"><h3 id="picker-location-name">Choose files</h3><p>Click to select. Double-click a folder to browse.</p></div><div class="explorer-view-switch" role="group" aria-label="File view"><button type="button" id="picker-grid" class="explorer-icon-button" aria-label="Grid view" title="Grid view"><svg aria-hidden="true"><use href="explorer-icons.svg#grid" /></svg></button><button type="button" id="picker-details" class="explorer-icon-button" aria-label="Details view" title="Details view"><svg aria-hidden="true"><use href="explorer-icons.svg#list" /></svg></button></div></div>
+            <div class="explorer-commandbar"><span id="picker-item-count">0 items</span><label class="check picker-filter"><input id="picker-encrypted-only" type="checkbox" />Encrypted files only</label><label class="explorer-sort">Sort by <select id="picker-sort" aria-label="Sort files"><option value="name">Name A–Z</option><option value="name-desc">Name Z–A</option><option value="type">File type</option></select></label></div>
+            <div id="picker-list-heading" class="explorer-list-heading"><span>Name</span><span>Type</span></div>
+            <div id="picker-scroll" class="explorer-file-scroll" tabindex="-1"><ul id="picker-list" class="explorer-details" aria-label="Files and folders"></ul><div id="picker-empty" class="explorer-empty" hidden><h4>No files to show</h4><p id="picker-empty-message">Choose another folder.</p></div></div>
+          </section>
+        </div>
+        <div class="picker-selection"><span id="picker-selection">0 files selected</span><button type="button" id="picker-clear" class="text-button">Clear selection</button><button type="button" id="picker-system" class="text-button">System picker</button><button type="button" id="picker-cancel">Cancel</button><button type="button" id="picker-accept" class="primary">Add files</button></div>
+        <footer class="explorer-statusbar"><p id="picker-status" class="sandbox-status" role="status" aria-live="polite"></p></footer>
+      </dialog>
       <dialog id="sandbox-dialog" class="key-dialog sandbox-dialog" aria-labelledby="sandbox-heading" aria-describedby="sandbox-description">
         <header class="explorer-titlebar">
           <div class="explorer-title">

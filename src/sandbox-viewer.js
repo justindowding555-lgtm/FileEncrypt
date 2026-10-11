@@ -154,7 +154,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     });
     return { start, stop };
   }
-  function bindAudioPlayer() {
+  function bindMediaPlayer() {
     const player = document.getElementById("player");
     const current = document.getElementById("player-current");
     const durationLabel = document.getElementById("player-duration");
@@ -175,7 +175,11 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     const rate = document.getElementById("player-rate");
     const status = document.getElementById("player-state");
     if (!player || !seek || !playButton || !volume) return;
-    const visualizer = bindAudioVisualizer();
+    const visualizer = kind === "audio" ? bindAudioVisualizer() : { start() {}, stop() {} };
+    const overlay = kind === "video" ? document.getElementById("video-overlay-play") : null;
+    const overlayLabel = kind === "video" ? document.getElementById("video-overlay-label") : null;
+    const spinner = kind === "video" ? document.getElementById("video-waiting") : null;
+    const resolution = kind === "video" ? document.getElementById("video-resolution") : null;
     const rates = [1, 1.25, 1.5, 2, 0.75];
     let scrubbing = false, remembered = 1, waiting = false, started = false, playbackError = false, playbackRequest = 0;
     const span = () => Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0;
@@ -196,6 +200,15 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       playButton.setAttribute("aria-label", action);
       playButton.setAttribute("title", action + " (Space)");
       playButton.setAttribute("aria-pressed", active ? "true" : "false");
+      if (overlay) {
+        player.classList.toggle("has-playback-error", playbackError);
+        overlay.hidden = active;
+        const caption = playbackError ? "Try playback again" : media.ended ? "Replay video" : started || media.currentTime > 0 ? "Resume video" : "Play video";
+        overlayLabel.textContent = caption;
+        overlay.setAttribute("aria-label", caption);
+        overlay.setAttribute("title", caption + " (Space)");
+        spinner.hidden = !active || playing;
+      }
       const message = playbackError ? "Could not start playback. Try again." : media.ended ? "Playback finished" : active ? (!playing ? "Buffering…" : media.muted || !media.volume ? "Muted" : "Playing") : started || media.currentTime > 0 ? "Paused" : "Ready to play";
       if (status && status.textContent !== message) status.textContent = message;
       if (playing && !media.muted && media.volume > 0) visualizer.start();
@@ -230,6 +243,10 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       rate.textContent = speed;
       rate.setAttribute("aria-label", "Playback speed " + speed);
       rate.setAttribute("title", "Playback speed " + speed + ". Click to change.");
+      if (resolution && media.videoWidth > 0 && media.videoHeight > 0) {
+        resolution.textContent = media.videoWidth + " × " + media.videoHeight;
+        resolution.hidden = false;
+      }
       syncPlayback();
       syncVolume();
     }
@@ -302,20 +319,52 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
         if (eventName !== "timeupdate" || !scrubbing) paint();
       });
     }
-    player.audioKeys = { skip, setVolume, togglePlayback, toggleMute };
+    player.mediaKeys = { skip, setVolume, togglePlayback, toggleMute };
+    if (kind === "video") {
+      const focus = document.getElementById("video-focus");
+      const fill = document.getElementById("video-fit");
+      const screen = document.getElementById("video-screen");
+      let focused = false, filled = false;
+      function setFocus(value) {
+        focused = value;
+        player.classList.toggle("is-focus", focused);
+        focus.setAttribute("aria-pressed", focused ? "true" : "false");
+        focus.setAttribute("aria-label", focused ? "Leave focus mode" : "Enter focus mode");
+        focus.setAttribute("title", (focused ? "Leave focus mode" : "Focus mode") + " (F)");
+      }
+      player.mediaKeys.toggleFocus = () => setFocus(!focused);
+      player.mediaKeys.leaveFocus = () => { if (!focused) return false; setFocus(false); return true; };
+      focus.addEventListener("click", player.mediaKeys.toggleFocus);
+      fill.addEventListener("click", () => {
+        filled = !filled;
+        screen.classList.toggle("is-fill", filled);
+        fill.setAttribute("aria-pressed", filled ? "true" : "false");
+        fill.setAttribute("aria-label", filled ? "Fit entire video" : "Fill viewing area");
+        fill.setAttribute("title", filled ? "Fit entire video" : "Fill viewing area (crops edges)");
+      });
+      overlay.addEventListener("click", togglePlayback);
+      media.addEventListener("click", togglePlayback);
+      media.addEventListener("dblclick", player.mediaKeys.toggleFocus);
+      document.getElementById("video-close").addEventListener("click", () => send("close"));
+      window.addEventListener("pagehide", () => { playbackRequest++; media.pause(); });
+    }
     paint();
   }
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") { event.preventDefault(); send("close"); }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (kind === "video" && document.getElementById("player")?.mediaKeys?.leaveFocus()) return;
+      send("close");
+    }
     else if (kind === "image" && !event.altKey) {
       if (!event.ctrlKey && !event.metaKey && fit && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
         event.preventDefault(); send("navigate", { direction: event.key === "ArrowRight" ? 1 : -1 });
       } else if (event.key === "+" || event.key === "=") { event.preventDefault(); zoom(scale * 1.25); }
       else if (event.key === "-") { event.preventDefault(); zoom(scale * 0.8); }
       else if (event.key === "0") { event.preventDefault(); zoom("fit"); }
-    } else if (kind === "audio" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    } else if ((kind === "audio" || kind === "video") && !event.altKey && !event.ctrlKey && !event.metaKey) {
       const field = event.target?.tagName === "INPUT";
-      const keys = document.getElementById("player")?.audioKeys;
+      const keys = document.getElementById("player")?.mediaKeys;
       if (!keys) return;
       if (event.key === " " && event.target?.tagName !== "BUTTON") { event.preventDefault(); keys.togglePlayback(); }
       else if (!field && event.key === "ArrowLeft") { event.preventDefault(); keys.skip(-5); }
@@ -323,6 +372,12 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       else if (!field && event.key === "ArrowUp") { event.preventDefault(); keys.setVolume((media.muted ? 0 : media.volume) + 0.05); }
       else if (!field && event.key === "ArrowDown") { event.preventDefault(); keys.setVolume((media.muted ? 0 : media.volume) - 0.05); }
       else if (!field && (event.key === "m" || event.key === "M")) { event.preventDefault(); keys.toggleMute(); }
+      else if (!field && kind === "video") {
+        if (event.key === "k" || event.key === "K") { event.preventDefault(); keys.togglePlayback(); }
+        else if (event.key === "j" || event.key === "J") { event.preventDefault(); keys.skip(-10); }
+        else if (event.key === "l" || event.key === "L") { event.preventDefault(); keys.skip(10); }
+        else if (event.key === "f" || event.key === "F") { event.preventDefault(); keys.toggleFocus(); }
+      }
     }
   }, true);
   if (media) {
@@ -348,7 +403,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       stage.addEventListener("gestureend", (event) => { event.preventDefault(); gestureScale = null; }, { passive: false });
       new ResizeObserver(() => { if (fit && ready) zoom("fit"); }).observe(stage);
     } else {
-      if (kind === "audio") bindAudioPlayer();
+      if (kind === "audio" || kind === "video") bindMediaPlayer();
       media.addEventListener("loadedmetadata", loaded);
       if (media.error) fail();
       else if (media.readyState >= 1) loaded();

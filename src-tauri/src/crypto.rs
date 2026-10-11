@@ -298,6 +298,23 @@ pub(crate) fn sandbox_name<R: Read + Seek>(
     }
 }
 
+/// Recognize an encrypted header without claiming it has been authenticated.
+pub(crate) fn encrypted_header<R: Read>(reader: &mut R) -> Result<bool, CryptoError> {
+    let mut header = [0u8; 5];
+    reader.read_exact(&mut header).map_err(short_read)?;
+    Ok(&header[..4] == MAGIC
+        && matches!(
+            header[4],
+            LEGACY_VERSION
+                | AEGIS_VERSION
+                | NAMED_VERSION
+                | BUNDLE_VERSION
+                | COMPRESSED_BUNDLE_VERSION
+                | AUTH_BUNDLE_VERSION
+                | AUTH_COMPRESSED_BUNDLE_VERSION
+        ))
+}
+
 fn sandbox_version<R: Read + Seek>(reader: &mut R) -> Result<u8, CryptoError> {
     reader.rewind()?;
     let mut header = [0u8; 5];

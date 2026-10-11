@@ -32,7 +32,7 @@ const state = {
 const $ = (id) => document.getElementById(id);
 const keyProtection = { token: null, generation: 0, firstRun: false, firstRunVisible: false, operation: null };
 const savedSelection = { revision: 0, ready: false, pending: true, restoring: false, timer: null, writing: false, dirty: false, inFlight: null };
-const fileVerification = { ready: false, generation: 0, running: false, entries: new Map(), badges: new Map() };
+const fileVerification = { ready: false, generation: 0, running: false, entries: new Map(), badges: new Map(), labels: new Map() };
 const KEY_DISCONNECTED_GUIDANCE = "Reconnect your key drive to continue.";
 const KEY_READ_ERROR = "Unable to read the saved key.";
 const MAX_SELECTED_FILES = 10000;
@@ -178,6 +178,42 @@ function updateFileVerification(path) {
     : status === "needsKey" || status === "unencrypted" ? label
     : result?.message ? `${label}: ${result.message}` : label;
   badge.setAttribute("aria-label", badge.title);
+  const labels = fileVerification.labels.get(path);
+  if (labels) {
+    const originalName = status === "verified" ? result?.originalName : null;
+    labels.name.textContent = originalName || baseName(path);
+    labels.name.title = originalName ? `${originalName} · ${path}` : path;
+    labels.detail.textContent = originalName ? baseName(path)
+      : status === "verified" && /\.zip$/i.test(path) && result.entryCount
+        ? `${result.entryCount} encrypted ${result.entryCount === 1 ? "file" : "files"}` : "";
+    labels.detail.hidden = !labels.detail.textContent;
+  }
+}
+
+function replaceEncryptedInputs(results) {
+  const replacements = new Map(results.filter((result) => result.ok && result.output)
+    .map((result) => [result.input, result.output]));
+  if (!state.files.some((path) => replacements.has(path))) return;
+  const files = [];
+  const fileSet = new Set();
+  const roots = new Map();
+  for (const path of state.files) {
+    const selected = replacements.get(path) || path;
+    if (!fileSet.has(selected)) {
+      fileSet.add(selected);
+      files.push(selected);
+    }
+    if (!replacements.has(path) && state.folderRoots.has(path)) {
+      roots.set(path, state.folderRoots.get(path));
+    }
+  }
+  state.files = files;
+  state.fileSet = fileSet;
+  state.folderRoots = roots;
+  invalidatePreview();
+  resetFileVerification();
+  rememberSelectedFiles();
+  renderFiles();
 }
 
 function queueFileVerification(paths) {
@@ -319,6 +355,7 @@ function applyStatus(status, updatePath) {
   state.keyDisconnected = !state.keyLoaded && (state.emergencyLocked || Boolean(status.startupKeyUnavailable));
   state.keyHasFile = state.keyLoaded && Boolean(status.keyPath);
   state.sandboxAvailable = state.keyHasFile && Boolean(status.sandboxAvailable);
+  filePicker.applyStatus();
   for (const path of fileVerification.badges.keys()) updateFileVerification(path);
   if (sandbox.paths.length && (!state.sandboxAvailable || state.keyFingerprint !== sandbox.fingerprint)) {
     lockSandbox(state.keyDisconnected
@@ -409,8 +446,11 @@ let pendingDeletionCursor = 0;
 let pendingDeletionDelay = 1000;
 const PENDING_DELETION_BATCH_SIZE = 100;
 const pagedLists = new Map();
+const filePicker = createFilePicker({ invoke, getState: () => state,
+  isBlocked: () => emergencyUnlockPending || state.accessSetupRequired || (state.busy && state.keyLoaded),
+  icon: sandboxIcon, baseName, document });
 const PAGE_SIZE = 100;
-function renderPaged(listId, pagerId, items, renderRow, pageSize = PAGE_SIZE) {
+function renderPaged(listId, pagerId, items, renderRow, pageSize = PAGE_SIZE, beforeDraw = null) {
   let view = pagedLists.get(listId);
   if (!view) {
     const previous = document.createElement("button");
@@ -427,9 +467,11 @@ function renderPaged(listId, pagerId, items, renderRow, pageSize = PAGE_SIZE) {
       if (listId === "file-list") {
         fileRemoveButtons = [];
         fileVerification.badges.clear();
+        fileVerification.labels.clear();
       }
       if (listId === "results") deletionButtons = [];
       if (listId === "sandbox-list") sandbox.buttons = [];
+      view.beforeDraw?.();
       const fragment = document.createDocumentFragment();
       for (let index = start; index < Math.min(start + view.pageSize, view.items.length); index++) {
         fragment.append(view.renderRow(view.items[index], index));
@@ -449,6 +491,7 @@ function renderPaged(listId, pagerId, items, renderRow, pageSize = PAGE_SIZE) {
   view.items = items;
   view.pageSize = pageSize;
   view.renderRow = renderRow;
+  view.beforeDraw = beforeDraw;
   view.draw();
 }
 
@@ -565,6 +608,10 @@ function renderFiles() {
     name.className = "file-name";
     name.textContent = baseName(path);
     name.title = path;
+    const detail = document.createElement("div");
+    detail.className = "file-detail";
+    detail.hidden = true;
+    fileVerification.labels.set(path, { name, detail });
     const heading = document.createElement("div");
     heading.className = "file-name-row";
     const badge = document.createElement("span");
@@ -574,6 +621,7 @@ function renderFiles() {
     heading.append(badge);
     heading.append(name);
     text.append(heading);
+    text.append(detail);
 
     const remove = document.createElement("button");
     remove.type = "button";
@@ -1066,7 +1114,7 @@ const SANDBOX_TYPES = {
 
 function sandboxIcon(kind) {
   const icon = document.createElement("span");
-  const name = kind === "folder" ? "folder" : SANDBOX_TYPES[kind]?.icon || "file";
+  const name = ["folder", "lock", "home"].includes(kind) ? kind : SANDBOX_TYPES[kind]?.icon || "file";
   icon.className = `explorer-type-icon explorer-type-${name}`;
   icon.setAttribute("aria-hidden", "true");
   // Only fixed Lucide symbol names enter markup; file names use textContent.
@@ -1604,6 +1652,7 @@ async function openSandbox(options = {}) {
 }
 
 async function init() {
+  filePicker.init();
   const currentWindow = window.__TAURI__?.window?.getCurrentWindow?.();
   if (currentWindow?.onCloseRequested) {
     await currentWindow.onCloseRequested(async (event) => {
@@ -1820,7 +1869,7 @@ async function init() {
     run(() => invoke("set_output_dir", { path: "" }), true);
   });
 
-  $("add-files").addEventListener("click", () => selectFiles(() => invoke("pick_input_files")));
+  $("add-files").addEventListener("click", () => selectFiles(() => filePicker.open("files")));
 
   $("file-empty").addEventListener("click", () => $("add-files").click());
   $("file-empty").addEventListener("keydown", (event) => {
@@ -1830,7 +1879,7 @@ async function init() {
     }
   });
 
-  $("add-folder").addEventListener("click", () => selectFiles(() => invoke("pick_input_folder")));
+  $("add-folder").addEventListener("click", () => selectFiles(() => filePicker.open("folder")));
 
   $("clear-files").addEventListener("click", () => {
     if (selectionBlocked()) return;
@@ -2041,6 +2090,7 @@ async function startJob() {
     await run(async () => {
       const results = await invoke("run_job", { request: job.request });
       renderResults(results, job.request.operation);
+      if (job.request.operation === "encrypt") replaceEncryptedInputs(results);
       return invoke("get_status");
     }, false);
   } finally {

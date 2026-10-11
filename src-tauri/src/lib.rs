@@ -5,6 +5,7 @@ mod crypto;
 mod deletion;
 mod emergency;
 mod file_guard;
+mod file_picker;
 mod file_selection;
 mod key_file;
 mod key_protection;
@@ -66,6 +67,10 @@ pub fn run() {
             commands::pick_input_files,
             commands::pick_input_folder,
             commands::expand_dropped_paths,
+            file_picker::browse_file_picker,
+            file_picker::classify_file_picker_archives,
+            file_picker::classify_file_picker_folders,
+            file_picker::read_file_picker_names,
             file_selection::remember_selected_files,
             file_selection::restore_selected_files,
             verification::verify_selected_files,

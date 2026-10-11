@@ -61,6 +61,81 @@ const SANDBOX_STYLE = "html{color-scheme:light dark}body{margin:16px;font:14px s
   .player-volume input::-moz-range-thumb{width:12px;height:12px}
   .player .player-rate{display:inline-flex;align-items:center;justify-content:center;min-width:48px;height:32px;margin-left:auto;padding:0 8px;border:1px solid light-dark(#e3e5e8,#34373c);border-radius:6px;font-size:11px;font-weight:600;font-variant-numeric:tabular-nums}
   .player .player-rate:hover{background:light-dark(#f8f9fa,#202326)}
+  body[data-kind="video"]{--video-bg:light-dark(#f0f1f4,#111216);--video-panel:light-dark(#fff,#1b1d23);--video-ink:light-dark(#242733,#eef0f6);--video-muted:light-dark(#707582,#979daa);--video-line:light-dark(#dfe2e9,#30333d);--video-accent:light-dark(#6554cf,#b2a3ff);height:100dvh;margin:0;overflow:hidden;background:var(--video-bg);color:var(--video-ink);font:14px "Segoe UI",system-ui,sans-serif}
+  .video-player{box-sizing:border-box;display:flex;flex-direction:column;gap:22px;width:100%;height:100%;max-width:1440px;margin:auto;padding:28px 36px 20px;outline-offset:-4px}
+  .video-header{display:flex;align-items:center;gap:14px;flex:none;min-width:0}
+  .video-mark{display:grid;place-items:center;flex:none;width:42px;height:42px;border:1px solid var(--video-line);border-radius:13px;background:var(--video-panel);color:var(--video-accent)}
+  .video-mark svg{width:22px;height:22px}
+  .video-heading{flex:1;min-width:0}
+  .video-eyebrow{display:block;margin:0 0 5px;color:var(--video-muted);font-size:9px;font-weight:650;letter-spacing:.16em}
+  .video-name{overflow:hidden;margin:0;font-size:17px;font-weight:600;line-height:1.3;letter-spacing:-.025em;text-overflow:ellipsis;white-space:nowrap}
+  .video-private{display:flex;align-items:center;gap:6px;flex:none;padding:7px 10px;border:1px solid var(--video-line);border-radius:7px;color:var(--video-muted);font-size:10px;font-weight:500}
+  .video-private svg{width:13px;height:13px}
+  .video-player button{display:grid;place-items:center;flex:none;box-sizing:border-box;appearance:none;width:36px;height:36px;padding:0;border:0;border-radius:9px;background:transparent;color:var(--video-muted);font:inherit;cursor:pointer;transition:background 160ms ease,color 160ms ease,transform 160ms ease}
+  .video-player button:hover:not(:disabled){background:light-dark(#e7e8ee,#2b2e38);color:var(--video-ink)}
+  .video-player button:active:not(:disabled){transform:scale(.94)}
+  .video-player button:disabled{opacity:.3;cursor:default}
+  .video-player button:focus-visible,.video-player:focus-visible{outline:2px solid var(--video-accent);outline-offset:3px}
+  .video-player button svg{width:19px;height:19px;flex:none}
+  .video-player .video-close{width:28px;height:28px;margin-left:2px}
+  .video-viewer{display:flex;flex-direction:column;flex:1;min-height:0;border:1px solid light-dark(#d1d4de,#333641);border-radius:18px;box-shadow:0 20px 48px light-dark(#2026300d,#0004);background:var(--video-panel);overflow:hidden}
+  .video-screen{position:relative;display:grid;place-items:center;flex:1;min-height:0;overflow:hidden;background:#08090c;isolation:isolate}
+  .video-screen video{position:absolute;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;object-fit:contain;cursor:pointer}
+  .video-screen.is-fill video{object-fit:cover}
+  .video-screen::after{position:absolute;inset:0;z-index:1;background:linear-gradient(180deg,#0005,transparent 24%,transparent 70%,#0004);pointer-events:none;content:"";opacity:1;transition:opacity 220ms ease}
+  .video-player.is-playing .video-screen::after{opacity:0}
+  .video-screen-meta{position:absolute;z-index:2;left:18px;top:16px;display:flex;align-items:center;gap:8px;pointer-events:none;transition:opacity 180ms ease}
+  .video-screen-meta span{padding:5px 7px;border:1px solid #ffffff24;border-radius:5px;background:#1011169e;color:#e4e5eb;font:10px ui-monospace,monospace;letter-spacing:.025em;backdrop-filter:blur(10px)}
+  .video-player.is-playing .video-screen-meta{opacity:0}
+  .video-player.is-playing .video-screen:hover .video-screen-meta{opacity:1}
+  .video-player .video-overlay-play{position:absolute;z-index:2;width:72px;height:72px;border:1px solid #ffffff50;border-radius:50%;background:#ffffff18;color:#fff;box-shadow:0 8px 32px #0004;backdrop-filter:blur(16px);transition:background 180ms ease,transform 180ms ease}
+  .video-player .video-overlay-play:hover{background:#ffffff30;color:#fff;transform:scale(1.06)}
+  .video-overlay-play svg{width:25px!important;height:25px!important;margin-left:3px}
+  .video-overlay-caption{position:absolute;top:calc(100% + 13px);width:180px;color:#fff;font-size:11px;font-weight:500;letter-spacing:.015em;text-shadow:0 2px 8px #000;pointer-events:none}
+  .video-player.has-playback-error .video-overlay-caption{display:block}
+  .video-waiting{position:absolute;z-index:3;display:flex;align-items:center;gap:9px;padding:10px 14px;border:1px solid #ffffff26;border-radius:30px;background:#11131bca;color:#e4e5eb;font-size:11px;backdrop-filter:blur(12px)}
+  .video-spinner{width:13px;height:13px;border:2px solid #ffffff30;border-top-color:#d5ccff;border-radius:50%;animation:video-spin 900ms linear infinite}
+  .video-dock{flex:none;padding:7px 18px 13px;border-top:1px solid var(--video-line);background:var(--video-panel)}
+  .video-timeline{height:24px;margin:0 -5px 6px}
+  .video-player .range-rail{height:3px;background:var(--video-line)}
+  .video-player .range-buffer{background:light-dark(#c7c9d9,#515462)}
+  .video-player .range-fill{background:var(--video-accent)}
+  .video-player .range input::-webkit-slider-thumb{width:11px;height:11px;margin-top:-3.5px;background:var(--video-accent);box-shadow:0 0 0 3px light-dark(#6554cf18,#b2a3ff18)}
+  .video-player .range input::-moz-range-thumb{width:11px;height:11px;background:var(--video-accent)}
+  .video-player .range input:focus-visible{outline-color:var(--video-accent)}
+  .video-controls,.video-transport,.video-volume-group,.video-view-tools{display:flex;align-items:center}
+  .video-controls{gap:14px;min-width:0}
+  .video-transport{gap:5px;flex:none}
+  .video-player .video-play{width:38px;height:38px;margin-right:4px;border-radius:11px;background:var(--video-accent);color:light-dark(#fff,#211c37)}
+  .video-player .video-play:hover{background:light-dark(#5342b9,#c4b8ff);color:light-dark(#fff,#211c37)}
+  .video-player .video-play svg{width:17px;height:17px}
+  .video-player .player-skip svg{width:22px;height:22px}
+  .video-clock{display:flex;align-items:center;gap:6px;flex:none;color:var(--video-muted);font:11px ui-monospace,monospace;font-variant-numeric:tabular-nums}
+  .video-clock #player-current{color:var(--video-ink)}
+  .video-clock-divider{opacity:.45}
+  .video-volume-group{gap:3px;margin-left:auto}
+  .video-volume{width:72px;flex:none}
+  .video-volume .range-rail{height:3px}
+  .video-view-tools{gap:5px;padding-left:12px;border-left:1px solid var(--video-line)}
+  .video-player .video-rate{width:44px;height:30px;border:1px solid var(--video-line);border-radius:7px;font:600 11px ui-monospace,monospace;color:var(--video-ink)}
+  .video-player button[aria-pressed="true"].video-focus,.video-player button[aria-pressed="true"].video-fit{background:light-dark(#6554cf12,#b2a3ff18);color:var(--video-accent)}
+  .video-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex:none;min-height:18px;color:var(--video-muted);font-size:10px}
+  .video-state{display:flex;align-items:center;gap:7px;margin:0}
+  .video-state::before{width:5px;height:5px;border-radius:50%;background:var(--video-muted);content:""}
+  .video-player.is-playing .video-state::before{background:light-dark(#39816a,#81c7a1)}
+  .video-shortcuts{display:flex;align-items:center;gap:15px}
+  .video-shortcuts span{display:flex;align-items:center;gap:5px}
+  .video-shortcuts kbd{padding:2px 4px;border:1px solid var(--video-line);border-radius:4px;font-family:inherit;font-size:9px}
+  .video-sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .video-player.is-focus{max-width:none;gap:0;padding:0;background:#08090c}
+  .video-player.is-focus .video-header{display:none}
+  .video-player.is-focus .video-footer{position:absolute;width:1px;height:1px;min-height:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .video-player.is-focus .video-viewer{border:0;border-radius:0;box-shadow:none}
+  @keyframes video-spin{to{transform:rotate(360deg)}}
+  @media (max-width:700px){.video-player{gap:18px;padding:22px 22px 16px}.video-controls{gap:8px}.video-volume{width:54px}.video-view-tools{gap:2px;padding-left:8px}.video-shortcuts{gap:10px}.video-clock{font-size:10px;gap:4px}}
+  @media (max-width:520px){.video-player{gap:14px;padding:16px 14px 12px}.video-name{font-size:15px}.video-mark{width:36px;height:36px;border-radius:10px}.video-header{gap:10px}.video-private{padding:6px}.video-private span{display:none}.video-dock{padding:6px 10px 10px}.video-controls{gap:6px}.video-transport{gap:0}.video-player button{width:30px;height:32px}.video-volume{display:none}.video-view-tools{padding-left:6px}.video-shortcuts span:nth-child(2){display:none}.video-screen-meta{left:12px;top:12px}.video-viewer{border-radius:13px}}
+  @media (max-height:480px){.video-player{gap:12px;padding:12px 18px 10px}.video-mark{width:34px;height:34px;border-radius:10px}.video-eyebrow{font-size:8px;margin-bottom:3px}.video-name{font-size:14px}.video-dock{padding-top:3px;padding-bottom:7px}.video-timeline{margin-bottom:2px}.video-footer{position:absolute;width:1px;height:1px;min-height:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.video-player .video-overlay-play{width:54px;height:54px}.video-overlay-caption{display:none}}
+  @media (prefers-reduced-motion:reduce){.video-player button,.video-player .video-overlay-play,.video-screen::after,.video-screen-meta{transition:none}.video-spinner{animation:none}.video-player button:active:not(:disabled),.video-player .video-overlay-play:hover{transform:none}}
   @media (max-width:380px){body[data-kind="audio"]{padding:12px}.player{padding:16px}.player-art{padding-left:14px;padding-right:14px}}
   @media (max-height:480px){body[data-kind="audio"]{padding:12px}.player{padding:16px}.player-heading{margin-bottom:8px}.player-name{font-size:16px}.player-art{height:96px;margin:12px 0 10px;padding:12px 18px 24px}.player-state{bottom:8px}.player-controls{margin:6px 0 8px}.player .player-play{width:104px;height:40px}.player-tools{padding-top:8px}}
   @media (prefers-reduced-motion:reduce){.player-wave,.player .player-play{transition:none}.player .player-play:active{transform:none}}
@@ -74,13 +149,13 @@ function sandboxImageBody(url) {
   return `<main id="preview-stage" tabindex="0" aria-label="Image preview. Pinch to zoom; scroll to pan."><div class="image-surface"><img src="${url}" id="preview-media" alt="File preview" draggable="false"></div></main>`;
 }
 
-function sandboxAudioName(name) {
+function sandboxMediaName(name, fallback = "Audio") {
   const base = String(name ?? "").split(/[\\/]/).pop()?.replace(/[\u0000-\u001f\u007f]/g, "").trim();
-  return escapeSandboxText(base || "Audio");
+  return escapeSandboxText(base || fallback);
 }
 
 function sandboxAudioBody(url, name) {
-  const label = sandboxAudioName(name);
+  const label = sandboxMediaName(name);
   const stroke = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
   const bars = Array.from({ length: 56 }, (_, index) => `<rect x="${index * 6 + 1}" y="56" width="4" height="0" rx="2"/>`).join("");
   return `<main class="player" id="player" tabindex="0" aria-label="Audio player">
@@ -101,6 +176,50 @@ function sandboxAudioBody(url, name) {
       <div class="range player-volume"><div class="range-rail"><div class="range-fill" id="player-level"></div></div><input id="player-volume" type="range" min="0" max="100" value="100" step="1" aria-label="Volume"></div>
       <button type="button" class="player-rate" id="player-rate" aria-label="Playback speed 1×" title="Playback speed">1×</button>
     </div>
+  </main>`;
+}
+
+function sandboxVideoBody(url, name, mime) {
+  const label = sandboxMediaName(name, "Video");
+  const format = { "video/mp4": "MP4", "video/webm": "WEBM", "video/ogg": "OGG" }[mime];
+  const stroke = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+  return `<main class="video-player" id="player" tabindex="0" aria-label="Video player" aria-describedby="video-help">
+    <header class="video-header">
+      <div class="video-mark"><svg ${stroke}><rect x="3" y="5" width="14" height="14" rx="3"/><path d="m17 10 4-3v10l-4-3"/></svg></div>
+      <div class="video-heading"><span class="video-eyebrow">PRIVATE VIDEO PREVIEW</span><h1 class="video-name" title="${label}">${label}</h1></div>
+      <span class="video-private"><svg ${stroke}><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><span>Read only</span></span>
+      <button type="button" class="video-close" id="video-close" aria-label="Close preview" title="Close preview (Escape)"><svg ${stroke}><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+    </header>
+    <section class="video-viewer" aria-label="Video and playback controls">
+      <div class="video-screen" id="video-screen">
+        <video id="preview-media" src="${url}" preload="metadata" playsinline controlslist="nodownload noremoteplayback" disablepictureinpicture disableremoteplayback aria-label="${label}" tabindex="-1"></video>
+        <div class="video-screen-meta" aria-hidden="true"><span>${format}</span><span id="video-resolution" hidden></span></div>
+        <button type="button" class="video-overlay-play" id="video-overlay-play" aria-label="Play video" title="Play video (Space)"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4.8a1.8 1.8 0 0 1 2.7-1.56l12 6.93a2.1 2.1 0 0 1 0 3.66l-12 6.93A1.8 1.8 0 0 1 6 19.2z"/></svg><span class="video-overlay-caption" id="video-overlay-label">Play video</span></button>
+        <div class="video-waiting" id="video-waiting" hidden aria-hidden="true"><span class="video-spinner"></span>Buffering</div>
+      </div>
+      <div class="video-dock">
+        <div class="range video-timeline"><div class="range-rail"><div class="range-buffer" id="player-buffer"></div><div class="range-fill" id="player-fill"></div></div><input id="player-seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Playback position" disabled></div>
+        <div class="video-controls">
+          <div class="video-transport" role="group" aria-label="Playback">
+            <button type="button" class="video-play" id="player-play" aria-label="Play" aria-pressed="false" aria-keyshortcuts="Space K" title="Play (Space)"><svg id="player-play-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></svg><svg id="player-pause-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden><rect x="6" y="4" width="4.2" height="16" rx="1.2"/><rect x="13.8" y="4" width="4.2" height="16" rx="1.2"/></svg><span class="video-sr" id="player-play-label">Play</span></button>
+            <button type="button" class="player-skip" id="player-back" aria-label="Back 10 seconds" title="Back 10 seconds (J)" disabled><svg ${stroke}><path d="M3 10a9 9 0 1 1 1 8M3 4v6h6"/><text x="12" y="16" text-anchor="middle">10</text></svg></button>
+            <button type="button" class="player-skip" id="player-forward" aria-label="Forward 10 seconds" title="Forward 10 seconds (L)" disabled><svg ${stroke}><path d="M21 10a9 9 0 1 0-1 8M21 4v6h-6"/><text x="12" y="16" text-anchor="middle">10</text></svg></button>
+          </div>
+          <div class="video-clock"><span id="player-current">0:00</span><span class="video-clock-divider">/</span><span id="player-duration">0:00</span></div>
+          <div class="video-volume-group" role="group" aria-label="Volume">
+            <button type="button" id="player-mute" aria-label="Mute" aria-pressed="false" aria-keyshortcuts="M" title="Mute (M)"><svg id="player-volume-on" ${stroke}><path d="m11 5-5 4H3v6h3l5 4zM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14"/></svg><svg id="player-volume-off" ${stroke} hidden><path d="m11 5-5 4H3v6h3l5 4zM16 9l5 6M21 9l-5 6"/></svg></button>
+            <div class="range video-volume"><div class="range-rail"><div class="range-fill" id="player-level"></div></div><input id="player-volume" type="range" min="0" max="100" value="100" step="1" aria-label="Volume"></div>
+          </div>
+          <div class="video-view-tools" role="group" aria-label="Viewing options">
+            <button type="button" class="video-rate" id="player-rate" aria-label="Playback speed 1×" title="Playback speed. Click to change.">1×</button>
+            <button type="button" class="video-fit" id="video-fit" aria-label="Fill viewing area" aria-pressed="false" title="Fill viewing area (crops edges)"><svg ${stroke}><path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5M8 8h8v8H8z"/></svg></button>
+            <button type="button" class="video-focus" id="video-focus" aria-label="Enter focus mode" aria-pressed="false" aria-keyshortcuts="F" title="Focus mode (F)"><svg ${stroke}><path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5"/></svg></button>
+          </div>
+        </div>
+      </div>
+    </section>
+    <footer class="video-footer"><p class="video-state" id="player-state" role="status" aria-live="polite">Ready to play</p><div class="video-shortcuts" aria-hidden="true"><span><kbd>Space</kbd> Play / pause</span><span><kbd>← →</kbd> Seek</span><span><kbd>F</kbd> Focus</span></div></footer>
+    <p class="video-sr" id="video-help">Space or K plays and pauses. Left and right arrows seek by 5 seconds; J and L seek by 10 seconds. Up and down arrows change volume. M mutes. F toggles focus mode. Escape leaves focus mode or closes the preview.</p>
   </main>`;
 }
 
@@ -128,7 +247,7 @@ function sandboxDocument(content, name = "") {
     const url = `data:${content.mime};base64,${encoded}`;
     body = content.kind === "image" ? sandboxImageBody(url)
       : content.kind === "audio" ? sandboxAudioBody(url, name)
-      : `<video src="${url}" id="preview-media" preload="metadata" controls controlslist="nodownload noremoteplayback" disablepictureinpicture disableremoteplayback></video>`;
+      : sandboxVideoBody(url, name, content.mime);
   }
   const theme = document.documentElement?.dataset?.theme;
   const themeAttribute = theme === "light" || theme === "dark" ? ` data-theme="${theme}"` : "";

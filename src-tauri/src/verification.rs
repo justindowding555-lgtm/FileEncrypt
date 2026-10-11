@@ -24,6 +24,8 @@ pub struct VerificationResult {
     message: String,
     entry_count: usize,
     complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_name: Option<String>,
 }
 
 fn check(state: &AppState, revision: u64) -> io::Result<()> {
@@ -64,7 +66,7 @@ fn authenticate(
     key: &[u8; 32],
     revision: u64,
     path: &Path,
-) -> Result<(usize, bool), crypto::CryptoError> {
+) -> Result<(usize, bool, Option<String>), crypto::CryptoError> {
     check(state, revision)?;
     let mut source = Source::open(path, false)?;
     let mut reader = BufReader::new(CheckedReader {
@@ -88,10 +90,10 @@ fn authenticate(
             let mut member = archive_read::entry_reader(&mut reader, entry, None)?;
             crypto::verify_named_reader(key, &mut member)?;
         }
-        (entries.len(), complete)
+        (entries.len(), complete, None)
     } else {
-        crypto::verify_reader(key, path, &mut reader, &mut io::sink())?;
-        (1, true)
+        let name = crypto::verify_reader(key, path, &mut reader, &mut io::sink())?;
+        (1, true, Some(name))
     };
     drop(reader);
     source.check()?;
@@ -110,16 +112,16 @@ fn verify(state: &AppState, revision: u64, paths: Vec<String>) -> Vec<Verificati
     };
     paths.into_iter().map(|input| {
         let result = key.as_ref().map(|key| authenticate(state, key, revision, Path::new(&input)));
-        let (status, message, entry_count, complete) = match result {
-            Some(Ok((count, complete))) => ("verified", if complete {
+        let (status, message, entry_count, complete, original_name) = match result {
+            Some(Ok((count, complete, name))) => ("verified", if complete {
                 if count == 1 { "Authenticated with the loaded key.".into() }
                 else { format!("All {count} files and the ZIP file list authenticated with the loaded key.") }
-            } else { format!("All {count} entries authenticated. This older ZIP's complete file list cannot be authenticated.") }, count, complete),
-            _ if key.is_none() || check(state, revision).is_err() => ("pending", "Waiting to verify with the loaded key.".into(), 0, false),
-            Some(Err(error)) => ("failed", error.to_string(), 0, false),
+            } else { format!("All {count} entries authenticated. This older ZIP's complete file list cannot be authenticated.") }, count, complete, name),
+            _ if key.is_none() || check(state, revision).is_err() => ("pending", "Waiting to verify with the loaded key.".into(), 0, false, None),
+            Some(Err(error)) => ("failed", error.to_string(), 0, false, None),
             None => unreachable!(),
         };
-        VerificationResult { input, state: status, message, entry_count, complete }
+        VerificationResult { input, state: status, message, entry_count, complete, original_name }
     }).collect()
 }
 
@@ -183,7 +185,19 @@ mod tests {
         );
         assert_eq!(results[0].state, "verified");
         assert_eq!(results[0].entry_count, 1);
+        assert_eq!(results[0].original_name.as_deref(), Some("private.txt"));
+        assert_eq!(
+            serde_json::to_value(&results[0]).unwrap()["originalName"],
+            "private.txt"
+        );
         assert_eq!(results[1].state, "failed");
+        assert!(results[1].original_name.is_none());
+        let mut bytes = fs::read(&encrypted).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&encrypted, bytes).unwrap();
+        let damaged = verify(&loaded(), 1, vec![encrypted.display().to_string()]).remove(0);
+        assert_eq!(damaged.state, "failed");
+        assert!(damaged.original_name.is_none());
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), before);
         assert_eq!(fs::read(&input).unwrap(), b"private contents");
     }
@@ -214,6 +228,7 @@ mod tests {
         let result = verify(&state, 1, vec![zip.path.display().to_string()]).remove(0);
         assert_eq!(result.state, "verified");
         assert_eq!(result.entry_count, 2);
+        assert!(result.original_name.is_none());
         assert!(result.complete);
         let entries = archive_read::entries(&zip.path).unwrap();
         let last = &entries[1];
