@@ -29,6 +29,7 @@ pub struct AppState {
     pub(crate) key_path: Mutex<Option<PathBuf>>,
     pub(crate) key_file_hash: Mutex<Option<[u8; 32]>>,
     pub(crate) key_file_observation: Mutex<Option<KeyFileObservation>>,
+    pub(crate) key_monitor: Arc<crate::key_monitor::Signal>,
     pub(crate) emergency_locked: AtomicBool,
     pub(crate) emergency_delete_held: AtomicBool,
     pub(crate) emergency: Mutex<crate::emergency::Controls>,
@@ -51,6 +52,7 @@ impl Default for AppState {
             key_path: Mutex::new(None),
             key_file_hash: Mutex::new(None),
             key_file_observation: Mutex::new(None),
+            key_monitor: Arc::new(crate::key_monitor::Signal::default()),
             emergency_locked: AtomicBool::new(false),
             emergency_delete_held: AtomicBool::new(false),
             emergency: Mutex::new(crate::emergency::Controls::default()),
@@ -99,6 +101,7 @@ pub struct AppStatus {
     emergency_shortcuts_native: bool,
     key_revision: u64,
     key_loaded: bool,
+    key_notifications_active: bool,
     key_path: Option<String>,
     sandbox_available: bool,
     output_dir: Option<String>,
@@ -382,7 +385,10 @@ pub async fn retry_deletion(
         }
         struct Running<'a>(&'a AppState);
         impl Drop for Running<'_> {
-            fn drop(&mut self) { self.0.running.store(false, Ordering::Release); }
+            fn drop(&mut self) {
+                self.0.running.store(false, Ordering::Release);
+                self.0.key_monitor.wake();
+            }
         }
         let _running = Running(&state);
         state.cancelled.store(false, Ordering::Release);
@@ -499,7 +505,7 @@ fn restore_saved_settings(state: &AppState, settings: Settings) {
 pub(crate) fn restore_saved_key_from_path(state: &AppState, path: &Path) {
     let _key_change = lock(&state.key_change);
     crate::key_protection::cancel(state);
-    state.key_revision.fetch_add(1, Ordering::AcqRel);
+    advance_key_revision(state);
     state
         .startup_key_unavailable
         .store(false, Ordering::Release);
@@ -631,7 +637,7 @@ fn finish_key_file_check(
     state
         .startup_key_unavailable
         .store(false, Ordering::Release);
-    state.key_revision.fetch_add(1, Ordering::AcqRel);
+    advance_key_revision(state);
     match key_file::parse_key_snapshot(&check.path, &bytes, None) {
         Ok(key) => {
             *lock(&state.key) = Some(key);
@@ -667,32 +673,36 @@ pub(crate) fn deactivate_file_key(state: &AppState, disconnected: bool, message:
     state
         .startup_key_unavailable
         .store(disconnected, Ordering::Release);
-    state.key_revision.fetch_add(1, Ordering::AcqRel);
+    advance_key_revision(state);
     set_message(state, message);
 }
 
 pub(crate) fn start_key_monitor(app: tauri::AppHandle) {
-    std::thread::spawn(move || loop {
-        let armed = lock(&app.state::<AppState>().emergency)
-            .armed_path()
-            .is_some();
-        let sandbox_active = crate::sandbox::active(&app.state::<AppState>());
-        std::thread::sleep(if armed {
-            Duration::from_millis(250)
-        } else if sandbox_active {
-            Duration::from_millis(500)
+    crate::key_monitor::start(app);
+}
+
+pub(crate) fn advance_key_revision(state: &AppState) {
+    state.key_revision.fetch_add(1, Ordering::AcqRel);
+    state.key_monitor.wake();
+}
+
+pub(crate) fn key_monitor_settings(state: &AppState) -> crate::key_monitor::Settings {
+    let _change = lock(&state.key_change);
+    let armed = lock(&state.emergency).armed_path().is_some();
+    let loaded = lock(&state.key).is_some();
+    let waiting = state.startup_key_unavailable.load(Ordering::Acquire)
+        && !state.emergency_locked.load(Ordering::Acquire);
+    crate::key_monitor::Settings {
+        path: if armed || loaded || waiting {
+            lock(&state.key_path).clone()
         } else {
-            Duration::from_secs(1)
-        });
-        if app.get_webview_window("main").is_none() {
-            break;
-        }
-        let state = app.state::<AppState>();
-        if refresh_key_file(&state) {
-            crate::sandbox::close_invalid_previews(&app);
-            let _ = app.emit("key-status-changed", status(&state));
-        }
-    });
+            None
+        },
+        revision: state.key_revision.load(Ordering::Acquire),
+        waiting,
+        armed,
+        sandbox_active: crate::sandbox::active(state),
+    }
 }
 
 #[tauri::command]
@@ -1024,7 +1034,7 @@ fn activate_session_key(
     *lock(&state.key) = Some(key);
     *lock(&state.key_path) = None;
     *lock(&state.key_file_hash) = None;
-    state.key_revision.fetch_add(1, Ordering::AcqRel);
+    advance_key_revision(state);
     state
         .startup_key_unavailable
         .store(false, Ordering::Release);
@@ -1205,11 +1215,12 @@ fn unload_key_from_memory(state: &AppState) {
     state
         .startup_key_unavailable
         .store(false, Ordering::Release);
-    state.key_revision.fetch_add(1, Ordering::AcqRel);
+    advance_key_revision(state);
     set_message(state, "Key unloaded from memory.");
 }
 
 pub fn clear_key_on_close(state: &AppState) {
+    state.key_monitor.stop();
     let _key_change = lock(&state.key_change);
     crate::key_protection::cancel(state);
     lock(&state.emergency).disarm();
@@ -1222,7 +1233,7 @@ pub fn clear_key_on_close(state: &AppState) {
     state
         .startup_key_unavailable
         .store(false, Ordering::Release);
-    state.key_revision.fetch_add(1, Ordering::AcqRel);
+    advance_key_revision(state);
 }
 
 #[tauri::command]
@@ -1253,6 +1264,7 @@ pub async fn run_job(
         impl Drop for Running<'_> {
             fn drop(&mut self) {
                 self.0.running.store(false, Ordering::Release);
+                self.0.key_monitor.wake();
             }
         }
         let _guard = Running(&state);
@@ -1309,6 +1321,7 @@ pub async fn rotate_key(
         impl Drop for Running<'_> {
             fn drop(&mut self) {
                 self.0.running.store(false, Ordering::Release);
+                self.0.key_monitor.wake();
             }
         }
         let _running = Running(&state);
@@ -2164,6 +2177,7 @@ pub(crate) fn status(state: &AppState) -> AppStatus {
         emergency_shortcuts_native: cfg!(windows),
         key_revision: state.key_revision.load(Ordering::Acquire),
         key_loaded,
+        key_notifications_active: state.key_monitor.notifications_active(),
         key_path,
         sandbox_available: key_loaded && lock(&state.key_file_hash).is_some(),
         output_dir,
@@ -2211,7 +2225,7 @@ fn remember_key(
     *lock(&state.key) = Some(key);
     *lock(&state.key_path) = Some(path.clone());
     *lock(&state.key_file_hash) = file_hash;
-    state.key_revision.fetch_add(1, Ordering::AcqRel);
+    advance_key_revision(state);
     state
         .startup_key_unavailable
         .store(false, Ordering::Release);
@@ -2233,7 +2247,7 @@ pub(crate) fn finish_emergency_unlock(state: &AppState) {
     state
         .startup_key_unavailable
         .store(false, Ordering::Release);
-    state.key_revision.fetch_add(1, Ordering::AcqRel);
+    advance_key_revision(state);
     set_message(
         state,
         if lock(&state.key).is_some() {

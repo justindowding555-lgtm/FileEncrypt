@@ -311,6 +311,7 @@ pub(crate) fn check_deletion(state: &AppState) -> bool {
 
 fn publish(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
+    state.key_monitor.wake();
     crate::sandbox::close_invalid_previews(app);
     let _ = app.emit("key-status-changed", commands::status(&state));
 }

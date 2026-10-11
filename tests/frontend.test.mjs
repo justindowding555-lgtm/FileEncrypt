@@ -2103,6 +2103,50 @@ test("a delayed close event from hiding the sandbox cannot clear a restored view
   ui.evaluate("resetSandbox()");
 });
 
+test("native notifications recover the sandbox without frontend disconnected-key polling", async () => {
+  const { ui, calls, change } = await recoveryFixture();
+  change({ ...disconnectedKeyStatus, keyRevision: 2, keyNotificationsActive: true });
+  assert.equal(ui.evaluate("sandbox.sessionId"), null);
+  assert.equal(ui.evaluate("sandbox.recoveryTimer"), null);
+  assert.equal(ui.timers.size, 0);
+  change({ ...savedKeyStatus, keyRevision: 3, keyNotificationsActive: true });
+  await settle();
+  assert.equal(ui.evaluate("sandbox.sessionId"), "2");
+  assert.equal(ui.evaluate("sandbox.openedItemId"), 1);
+  assert.equal(calls.filter(({ command }) => command === "recheck_key_file").length, 0);
+  ui.evaluate("resetSandbox()");
+});
+
+test("losing native notification coverage restores frontend recovery checks", async () => {
+  const { ui, calls, change } = await recoveryFixture();
+  change({ ...disconnectedKeyStatus, keyRevision: 2, keyNotificationsActive: true });
+  assert.equal(ui.timers.size, 0);
+  change({ ...disconnectedKeyStatus, keyRevision: 2, keyNotificationsActive: false });
+  assert.equal(ui.timers.values().next().value.delay, 1000);
+  await ui.fireTimer();
+  await settle();
+  assert.equal(calls.filter(({ command }) => command === "recheck_key_file").length, 1);
+  assert.equal(ui.evaluate("sandbox.sessionId"), null);
+  change({ ...disconnectedKeyStatus, keyRevision: 2, keyNotificationsActive: true });
+  assert.equal(ui.timers.size, 0);
+  ui.evaluate("resetSandbox()");
+});
+
+test("viewer-only key loss retains a recovery check even with native notifications", async () => {
+  const { ui, setAvailable, change } = await recoveryFixture();
+  change({ ...savedKeyStatus, keyRevision: 1, keyNotificationsActive: true });
+  setAvailable(false);
+  await ui.fireTimer();
+  assert.equal(ui.evaluate("state.keyLoaded"), true);
+  assert.equal(ui.timers.values().next().value.delay, 1000);
+  setAvailable(true);
+  await ui.fireTimer();
+  await settle();
+  assert.equal(ui.evaluate("sandbox.sessionId"), "2");
+  assert.equal(ui.evaluate("sandbox.openedItemId"), 1);
+  ui.evaluate("resetSandbox()");
+});
+
 test("a quick key reconnect recovers even before the global key monitor reports removal", async () => {
   const { ui, setAvailable } = await recoveryFixture();
   setAvailable(false);

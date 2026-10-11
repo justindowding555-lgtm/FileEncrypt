@@ -10,6 +10,7 @@ mod file_selection;
 mod folder_index;
 mod folder_notifications;
 mod key_file;
+mod key_monitor;
 mod key_protection;
 mod publication;
 mod sandbox;

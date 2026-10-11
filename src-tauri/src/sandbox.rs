@@ -181,6 +181,7 @@ pub(crate) fn revoke(state: &AppState) {
     for target in registry.previews.values() {
         target.cancelled.store(true, Ordering::Release);
     }
+    state.key_monitor.wake();
 }
 
 pub(crate) fn active(state: &AppState) -> bool {
@@ -197,6 +198,7 @@ fn revoke_session(state: &AppState, session: &Session) {
     {
         registry.current = None;
         registry.revision = registry.revision.wrapping_add(1);
+        state.key_monitor.wake();
     }
     for target in registry
         .previews
@@ -363,6 +365,7 @@ fn open(state: &AppState, paths: Vec<String>) -> Result<Catalog, String> {
         return Err(LOCKED.into());
     }
     registry.current = Some(Arc::new(session));
+    state.key_monitor.wake();
     Ok(catalog)
 }
 

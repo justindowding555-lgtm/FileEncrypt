@@ -8,6 +8,7 @@ const state = {
   selectionBusy: false,
   keyLoaded: false,
   keyDisconnected: false,
+  keyNotificationsActive: false,
   emergencyLocked: false,
   emergencyDeletionArmed: false,
   emergencyDeletionPath: null,
@@ -351,6 +352,7 @@ function applyStatus(status, updatePath) {
   state.keyFingerprint = status.fingerprint;
   state.keyPath = status.keyPath || null;
   state.keyLoaded = !state.emergencyLocked && Boolean(status.keyLoaded);
+  state.keyNotificationsActive = Boolean(status.keyNotificationsActive);
   state.keyDisconnected = !state.keyLoaded && (state.emergencyLocked || Boolean(status.startupKeyUnavailable));
   state.keyHasFile = state.keyLoaded && Boolean(status.keyPath);
   state.sandboxAvailable = state.keyHasFile && Boolean(status.sandboxAvailable);
@@ -433,6 +435,7 @@ function applyStatus(status, updatePath) {
   maybeShowFirstRun();
   updateSandboxRecoveryUI();
   maybeResumeSandbox();
+  if (sandbox.recovery) scheduleSandboxRecoveryCheck();
   maybeRestoreSelectedFiles();
   startAutomaticVerification();
 }
@@ -1546,6 +1549,9 @@ function scheduleSandboxRecoveryCheck() {
   clearTimeout(sandbox.recoveryTimer);
   sandbox.recoveryTimer = null;
   if (!sandbox.recovery || sandbox.recovery.waitingForUnlock) return;
+  // The backend owns event wakeups, bounded retries, and the safety fallback.
+  // Keep the frontend check for early viewer-only loss or unavailable coverage.
+  if (state.keyDisconnected && state.keyNotificationsActive) return;
   sandbox.recoveryTimer = setTimeout(checkSandboxRecovery, 1000);
 }
 

@@ -821,11 +821,11 @@ fn commit_with_activation(
             *lock(&state.key_file_hash) = Some(Sha256::digest(bytes.as_slice()).into());
             commands::finish_emergency_unlock(state);
         } else {
-            state.key_revision.fetch_add(1, Ordering::AcqRel);
+            commands::advance_key_revision(state);
         }
         lock(&state.protection).needs_current_reference = false;
     } else {
-        state.key_revision.fetch_add(1, Ordering::AcqRel);
+        commands::advance_key_revision(state);
     }
     if pending.first_run {
         if let Some(path) = settings_path {
