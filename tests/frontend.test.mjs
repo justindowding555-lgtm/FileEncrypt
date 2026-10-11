@@ -80,15 +80,18 @@ test("added encrypted files and folder ZIPs verify with an icon before the filen
   assert.equal(ui.refs.get("action-hint").textContent, "1 file ready to encrypt. 2 files awaiting verification.");
   const before = ui.count();
   finish(calls[0].args.paths.map((input) => ({ input, state: "verified", complete: true,
-    originalName: input.endsWith(".fenc") ? "private notes.txt" : null, entryCount: input.endsWith(".zip") ? 2 : 1 })));
+    originalName: input.endsWith(".fenc") ? "private notes.txt" : "Photos.zip", entryCount: input.endsWith(".zip") ? 2 : 1 })));
   await settle();
   assert.match(heading.children[0].className, /is-verified/);
   assert.match(heading.children[0].innerHTML, /<circle/);
   assert.equal(ui.count(), before);
   assert.equal(ui.refs.get("action-hint").textContent, "1 file ready to encrypt. 2 files verified and ready to view or decrypt.");
   assert.equal(heading.children[1].textContent, "private notes.txt");
-  assert.equal(rows[0].children[0].children[1].textContent, "one.fenc");
+  assert.equal(rows[0].children[0].children[1].hidden, true);
+  assert.equal(heading.children[1].title, "private notes.txt · C:/folder/one.fenc");
   assert.equal(rows[1].children[0].children[1].textContent, "2 encrypted files");
+  assert.equal(rows[1].children[0].children[0].children[1].textContent, "Photos.zip");
+  assert.equal(rows[1].children[0].children[0].children[1].title, "Photos.zip · C:/folder/bundle.zip");
   assert.equal(ui.refs.get("result-summary").textContent, "1 succeeded, 0 failed");
   assert.equal(ui.refs.has("verify"), false);
   assert.doesNotMatch(fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8"), /Expected result/);
@@ -336,7 +339,8 @@ test("Verify shows original names and counts files inside ZIPs without implying 
   assert.equal(ui.refs.get("result-summary").textContent, "4 files | 3 verified, 1 failed");
   const rows = ui.refs.get("results").children.map((item) => item.children[0]);
   assert.equal(rows[0].children[0].textContent, "private notes.txt");
-  assert.equal(rows[0].children[1].textContent, "Verified · C:/opaque.fenc");
+  assert.equal(rows[0].children[1].textContent, "Verified");
+  assert.equal(rows[0].children[0].title, "C:/opaque.fenc → private notes.txt");
   assert.equal(rows[1].children[0].textContent, "first/report.txt");
   assert.equal(rows[2].children[0].textContent, "second/report.txt");
   assert.match(rows[3].children[0].textContent, /damaged\.fenc$/);
@@ -598,7 +602,8 @@ test("the file picker searches unlocked names and adds the actual encrypted path
   const button = pickerButton(ui, "C:/vault/opaque.fenc");
   assert.match(button.className, /is-encrypted/);
   assert.equal(button.children[1].textContent, "private notes.txt");
-  assert.equal(button.children[2].textContent, "opaque.fenc");
+  assert.equal(button.children[2].hidden, true);
+  assert.equal(button.title, "private notes.txt\nC:/vault/opaque.fenc");
   assert.equal(pickerButton(ui, "C:/vault/link.fenc").disabled, true);
   ui.refs.get("picker-search").value = "PRIVATE NOTES";
   ui.refs.get("picker-search").handlers.get("input")();
@@ -610,7 +615,317 @@ test("the file picker searches unlocked names and adds the actual encrypted path
   assert.equal(ui.evaluate("state.selectionBusy"), false);
   assert.equal(ui.refs.get("picker-dialog").open, false);
   assert.equal(ui.refs.get("picker-list").children.length, 0);
-  assert.deepEqual(calls.map(({ command }) => command), ["browse_file_picker", "read_file_picker_names", "classify_file_picker_archives", "expand_dropped_paths"]);
+  assert.deepEqual(calls.map(({ command }) => command), ["browse_file_picker", "read_file_picker_names", "classify_file_picker_archives", "classify_file_picker_folders", "expand_dropped_paths"]);
+});
+
+test("launch warm-up uses the restored starting folder, stays bounded, and does not block startup", async () => {
+  const calls = [];
+  let finishWarmup;
+  const ui = fixture(async (command, args) => {
+    calls.push({ command, args });
+    if (command === "get_status") return savedKeyStatus;
+    if (command === "restore_selected_files") return { paths: ["C:/likely/one.fenc"], roots: {} };
+    if (command === "browse_file_picker") {
+      assert.equal(args.path, "C:/likely");
+      return pickerDirectory("C:/likely", [pickerEntry("C:/likely/link", { folder: true, selectable: false }),
+        ...Array.from({ length: 30 }, (_, n) => pickerEntry(`C:/likely/folder-${n}`, { folder: true }))]);
+    }
+    if (command === "warm_file_picker_folders") return new Promise((resolve) => { finishWarmup = resolve; });
+  });
+  await ui.evaluate("init()");
+  await settle();
+  const warmup = calls.find((call) => call.command === "warm_file_picker_folders");
+  assert.equal(warmup.args.paths.length, 16);
+  assert.ok(warmup.args.paths.every((path) => path.startsWith("C:/likely/folder-")));
+  assert.notEqual(ui.refs.get("picker-dialog").open, true);
+  assert.deepEqual(calls.map(({ command }) => command), ["get_status", "restore_selected_files", "browse_file_picker", "warm_file_picker_folders"]);
+  finishWarmup({ processed: 16, paused: false });
+  await settle();
+  ui.evaluate("renderControls(); filePicker.startWarmup()");
+  await settle();
+  assert.equal(calls.filter((call) => call.command === "warm_file_picker_folders").length, 1);
+});
+
+test("the header indicator receives live startup progress, preserves final and paused counts, and rejects stale events", async () => {
+  const requests = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "get_status") return savedKeyStatus;
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "browse_file_picker") return pickerDirectory("C:/likely", ["a", "b", "c"].map((name) => pickerEntry(`C:/likely/${name}`, { folder: true })));
+    if (command === "warm_file_picker_folders") return new Promise((resolve) => requests.push({ args, resolve }));
+  });
+  await ui.evaluate("init()");
+  await settle();
+  const indicator = ui.refs.get("indexing-progress");
+  const count = ui.refs.get("indexing-progress-count");
+  const bar = ui.refs.get("indexing-progress-bar");
+  assert.equal(indicator.hidden, false);
+  assert.equal(count.textContent, "0 / 3");
+  assert.equal(bar.attributes.get("aria-valuemax"), "3");
+  assert.equal(ui.refs.get("indexing-progress-icon").children[0].innerHTML, ui.evaluate("EXPLORER_ICONS.indexing"));
+  const emit = (requestId, processed) => ui.events.get("file-picker-warmup-progress")({ payload: { requestId, processed } });
+  emit(requests[0].args.requestId, 1);
+  assert.equal(count.textContent, "1 / 3");
+  assert.equal(bar.attributes.get("aria-valuenow"), "1");
+  assert.ok(Math.abs(parseFloat(ui.refs.get("indexing-progress-fill").style.width) - 100 / 3) < 0.001);
+  emit(requests[0].args.requestId, 0);
+  emit(9999, 3);
+  assert.equal(count.textContent, "1 / 3");
+  ui.evaluate("state.jobRunning=true; renderControls()");
+  requests[0].resolve({ processed: 1, paused: true });
+  await settle();
+  assert.equal(count.textContent, "1 / 3");
+  assert.equal(indicator.hidden, false);
+  assert.match(bar.attributes.get("aria-valuetext"), /paused during file processing/);
+  assert.equal(ui.timers.size, 0, "Paused indexing must not schedule a hide or retry timer");
+  ui.evaluate("state.jobRunning=false; renderControls()");
+  await settle();
+  emit(requests[0].args.requestId, 3);
+  assert.equal(count.textContent, "1 / 3");
+  emit(requests[1].args.requestId, 1);
+  assert.equal(count.textContent, "2 / 3");
+  requests[1].resolve({ processed: 2, paused: false });
+  await settle();
+  assert.equal(count.textContent, "Indexing complete");
+  assert.equal(bar.hidden, true);
+  assert.equal(ui.refs.get("indexing-progress-fill").style.width, "100%");
+  assert.equal(ui.timers.size, 0, "The header retains completed progress without a dismissal timer");
+  assert.equal(indicator.hidden, false);
+  emit(requests[1].args.requestId, 0);
+  ui.evaluate("renderControls()");
+  assert.equal(indicator.hidden, false);
+  assert.equal(count.textContent, "Indexing complete", "Late events must not change finished progress");
+  ui.evaluate("filePicker.open('files')");
+  assert.equal(indicator.hidden, true);
+  await settle();
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  assert.equal(indicator.hidden, false, "The final count returns to its header position after closing the picker");
+  assert.equal(count.textContent, "Indexing complete");
+});
+
+test("startup warm-up waits for a file job and resumes only the unfinished folders", async () => {
+  const calls = [];
+  let finishWarmup;
+  const ui = fixture(async (command, args) => {
+    calls.push({ command, args });
+    if (command === "browse_file_picker") return pickerDirectory("C:/likely", Array.from({ length: 4 }, (_, n) => pickerEntry(`C:/likely/folder-${n}`, { folder: true })));
+    if (command === "warm_file_picker_folders") {
+      if (!finishWarmup) return new Promise((resolve) => { finishWarmup = resolve; });
+      return { processed: args.paths.length, paused: false };
+    }
+  });
+  ui.evaluate("state.jobRunning=true; filePicker.startWarmup()");
+  assert.equal(calls.length, 0);
+  ui.evaluate("state.jobRunning=false; renderControls()");
+  await settle();
+  assert.equal(calls.length, 2);
+  ui.evaluate("state.busy=true; renderControls()");
+  finishWarmup({ processed: 2, paused: true });
+  await settle();
+  assert.equal(calls.length, 2);
+  ui.evaluate("state.busy=false; renderControls()");
+  await settle();
+  const resumed = calls.filter((call) => call.command === "warm_file_picker_folders")[1];
+  assert.deepEqual([...resumed.args.paths], ["C:/likely/folder-2", "C:/likely/folder-3"]);
+  ui.evaluate("renderControls()");
+  await settle();
+  assert.equal(calls.length, 3);
+});
+
+test("a late paused warm-up response cannot miss a job that has already finished", async () => {
+  let finishWarmup, warms = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/likely", [pickerEntry("C:/likely/folder", { folder: true })]);
+    if (command === "warm_file_picker_folders") {
+      warms++;
+      if (warms === 1) return new Promise((resolve) => { finishWarmup = resolve; });
+      return { processed: args.paths.length, paused: false };
+    }
+  });
+  ui.evaluate("filePicker.startWarmup()");
+  await settle();
+  ui.evaluate("state.busy=true; renderControls(); state.busy=false; renderControls()");
+  finishWarmup({ processed: 0, paused: true });
+  await settle();
+  assert.equal(warms, 2);
+});
+
+test("an unavailable startup folder falls back to Home and budget-limited work is not retried repeatedly", async () => {
+  const paths = [];
+  let warms = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") {
+      paths.push(args.path);
+      if (args.path) throw "Drive unavailable";
+      return pickerDirectory("C:/home", [pickerEntry("C:/home/folder", { folder: true })]);
+    }
+    if (command === "warm_file_picker_folders") { warms++; return { processed: 0, paused: false }; }
+  });
+  ui.evaluate("state.keyPath='D:/missing/key'; filePicker.startWarmup()");
+  await settle();
+  assert.deepEqual(paths, ["D:/missing", null]);
+  ui.evaluate("renderControls(); renderControls()");
+  await settle();
+  assert.equal(warms, 1);
+  assert.equal(ui.refs.get("indexing-progress").hidden, false);
+  assert.equal(ui.refs.get("indexing-progress-count").textContent, "0 / 1", "Budget-limited work must preserve partial progress");
+  assert.match(ui.refs.get("indexing-progress-bar").attributes.get("aria-valuetext"), /remaining checks run when browsing/);
+});
+
+test("startup warm-up yields to an opened picker without delaying its directory read", async () => {
+  const browses = [];
+  let warms = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return new Promise((resolve) => browses.push(resolve));
+    if (command === "classify_file_picker_folders") return args.paths.map((input) => ({ input, containsEncrypted: false, error: null }));
+    if (command === "warm_file_picker_folders") { warms++; return { processed: args.paths.length, paused: false }; }
+  });
+  ui.evaluate("filePicker.init(); filePicker.startWarmup(); filePicker.open('files')");
+  assert.equal(browses.length, 2);
+  const directory = () => pickerDirectory("C:/likely", [pickerEntry("C:/likely/folder", { folder: true })]);
+  browses[0](directory());
+  browses[1](directory());
+  await settle();
+  assert.ok(pickerButton(ui, "C:/likely/folder"));
+  assert.equal(warms, 0);
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  await settle();
+  assert.equal(warms, 1);
+});
+
+test("picker indexing progress covers folders, archive checks, and readable names before filtering", async () => {
+  const names = [];
+  let archives, folders;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [
+      pickerEntry("C:/vault/plain.txt"), pickerEntry("C:/vault/one.fenc"), pickerEntry("C:/vault/bundle.zip"),
+      pickerEntry("C:/vault/a", { folder: true }), pickerEntry("C:/vault/b", { folder: true }),
+      pickerEntry("C:/vault/link", { folder: true, selectable: false }),
+    ]);
+    if (command === "read_file_picker_names") return new Promise((resolve) => { names.push({ args, resolve }); });
+    if (command === "classify_file_picker_archives") return new Promise((resolve) => { archives = resolve; });
+    if (command === "classify_file_picker_folders") return new Promise((resolve) => { folders = resolve; });
+  });
+  ui.evaluate("filePicker.init(); state.keyLoaded=true; filePicker.open('files')");
+  await settle();
+  assert.equal(ui.refs.get("picker-status").textContent, "(1/5) finished indexing");
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, false);
+  assert.equal(ui.refs.get("indexing-progress").hidden, true);
+  ui.refs.get("picker-search").value = "nothing matches";
+  ui.refs.get("picker-search").handlers.get("input")();
+  assert.equal(ui.refs.get("picker-status").textContent, "(1/5) finished indexing", "The total includes filtered and offscreen items");
+  assert.equal(ui.refs.get("indexing-progress").hidden, true);
+  ui.refs.get("picker-search").value = "";
+  ui.refs.get("picker-search").handlers.get("input")();
+  folders(["a", "b"].map((name) => ({ input: `C:/vault/${name}`, containsEncrypted: false, error: null })));
+  await settle();
+  assert.equal(ui.refs.get("picker-status").textContent, "(3/5) finished indexing");
+  assert.equal(ui.refs.get("indexing-progress").hidden, true);
+  archives([{ input: "C:/vault/bundle.zip", encrypted: true }]);
+  await settle();
+  assert.equal(ui.refs.get("picker-status").textContent, "(3/5) finished indexing", "The archive name still needs the loaded key");
+  names[0].resolve([{ input: "C:/vault/one.fenc", originalName: "secret.txt", error: null }]);
+  await settle();
+  assert.equal(ui.refs.get("picker-status").textContent, "(4/5) finished indexing");
+  assert.equal(JSON.stringify(names[1].args.paths), '["C:/vault/bundle.zip"]');
+  names[1].resolve([{ input: "C:/vault/bundle.zip", originalName: "Photos.zip", error: null }]);
+  await settle();
+  assert.equal(ui.refs.get("picker-status").textContent, "(5/5) finished indexing");
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, true);
+  assert.equal(ui.refs.get("indexing-progress").hidden, true);
+  assert.equal(ui.timers.size, 0, "Picker progress must not schedule a completion timer");
+  const bundle = pickerButton(ui, "C:/vault/bundle.zip");
+  assert.equal(bundle.children[1].textContent, "Photos.zip");
+  assert.equal(bundle.children[2].hidden, true);
+  assert.equal(bundle.title, "Photos.zip\nC:/vault/bundle.zip");
+  assert.ok(pickerButton(ui, "C:/vault/a"), "unchecked filter must keep empty folders browsable");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, true);
+});
+
+test("the header indicator hides throughout picker work and returns after closing without using a popover", async () => {
+  const requests = [], layers = [], warms = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", ["a", "b"].map((name) => pickerEntry(`C:/vault/${name}`, { folder: true })));
+    if (command === "classify_file_picker_folders") return new Promise((resolve) => requests.push({ args, resolve }));
+    if (command === "warm_file_picker_folders") return new Promise((resolve) => warms.push({ args, resolve }));
+  });
+  ui.evaluate("document.getElementById('indexing-progress')");
+  const indicator = ui.refs.get("indexing-progress");
+  indicator.showPopover = () => layers.push("show");
+  indicator.hidePopover = () => layers.push("hide");
+  const focus = {};
+  ui.context.originalFocus = focus;
+  ui.evaluate("document.activeElement=originalFocus; state.keyLoaded=true; filePicker.init(); filePicker.startWarmup()");
+  await settle();
+  assert.deepEqual(layers, []);
+  assert.equal(ui.evaluate("document.activeElement"), focus);
+  assert.equal(indicator.hidden, false);
+  ui.evaluate("filePicker.open('files')");
+  assert.equal(indicator.hidden, true, "Opening the picker immediately hides the background indicator");
+  assert.deepEqual(layers, []);
+  await settle();
+  ui.context.warmupProgress = { requestId: warms[0].args.requestId, processed: 1 };
+  ui.evaluate("filePicker.applyWarmupProgress(warmupProgress)");
+  assert.equal(indicator.hidden, true, "Background events must not reopen the toast while the picker is open");
+  warms[0].resolve({ processed: 1, paused: true });
+  await settle();
+  requests[0].resolve(requests[0].args.paths.map((input) => ({ input, containsEncrypted: false, error: null })));
+  await settle();
+  assert.equal(ui.refs.get("picker-status").textContent, "(2/2) finished indexing");
+  assert.equal(indicator.hidden, true);
+  ui.evaluate("filePicker.applyChanges({folders:['C:/vault/a'],paths:['C:/vault/a/new.fenc']})");
+  assert.equal(ui.refs.get("picker-status").textContent, "(1/2) finished indexing");
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, false);
+  assert.equal(indicator.hidden, true);
+  assert.equal(ui.timers.size, 0);
+  requests[1].resolve([{ input: "C:/vault/a", containsEncrypted: true, error: null }]);
+  await settle();
+  assert.equal(indicator.hidden, true);
+  ui.evaluate("filePicker.applyChanges({folders:['C:/vault/b'],paths:['C:/vault/b/new.fenc']})");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  assert.equal(indicator.hidden, false, "Unfinished background progress becomes visible after closing the picker");
+  assert.equal(ui.refs.get("indexing-progress-count").textContent, "1 / 2");
+  assert.deepEqual(layers, []);
+  requests[2].resolve([{ input: "C:/vault/b", containsEncrypted: true, error: null }]);
+  await settle();
+  assert.equal(ui.refs.get("indexing-progress-count").textContent, "1 / 2", "Late picker checks must not alter background progress");
+  assert.deepEqual([...warms[1].args.paths], ["C:/vault/b"]);
+  warms[1].resolve({ processed: 1, paused: false });
+  await settle();
+  assert.equal(ui.refs.get("indexing-progress-count").textContent, "Indexing complete");
+  assert.equal(ui.timers.size, 0);
+  ui.evaluate("filePicker.open('files')");
+  assert.equal(indicator.hidden, true);
+  await settle();
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  assert.equal(indicator.hidden, false);
+  assert.equal(ui.refs.get("indexing-progress-count").textContent, "Indexing complete");
+});
+
+test("picker folder indexing pauses during file jobs and discards the older batch", async () => {
+  const requests = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", Array.from({ length: 5 }, (_, n) => pickerEntry(`C:/vault/folder-${n}`, { folder: true })));
+    if (command === "classify_file_picker_folders") return new Promise((resolve) => requests.push({ args, resolve }));
+  });
+  ui.evaluate("filePicker.init(); filePicker.open('files')");
+  await settle();
+  ui.evaluate("state.jobRunning=true; renderControls()");
+  assert.match(ui.refs.get("picker-status").textContent, /Paused during file processing/);
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, true);
+  requests[0].resolve(requests[0].args.paths.map((input) => ({ input, containsEncrypted: true, error: null })));
+  await settle();
+  assert.match(ui.refs.get("picker-status").textContent, /^\(0\/5\)/);
+  ui.evaluate("state.jobRunning=false; renderControls()");
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, false);
+  for (const index of [1, 2]) {
+    requests[index].resolve(requests[index].args.paths.map((input) => ({ input, containsEncrypted: false, error: null })));
+    await settle();
+  }
+  assert.match(ui.refs.get("picker-status").textContent, /^\(5\/5\)/);
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, true);
+  ui.refs.get("picker-cancel").handlers.get("click")();
 });
 
 test("the encrypted-only filter hides ordinary ZIPs and recognizes encrypted ZIPs without a loaded key", async () => {
@@ -701,7 +1016,7 @@ const setPickerEncryptedOnly = (ui, checked) => {
   ui.refs.get("picker-encrypted-only").handlers.get("change")();
 };
 
-test("deep filesystem changes recheck only affected folders and coalesce Windows path variants", async () => {
+test("a backend batch rechecks affected folders immediately and normalizes Windows path variants", async () => {
   const scans = [];
   let browses = 0, hasEncrypted = false;
   const ui = fixture(async (command, args) => {
@@ -722,13 +1037,13 @@ test("deep filesystem changes recheck only affected folders and coalesce Windows
   assert.equal(ui.refs.get("picker-list").children.length, 0);
   hasEncrypted = true;
   ui.context.change = { folders: ["\\\\?\\C:\\VAULT\\A"], paths: ["C:\\VAULT\\A\\nested\\new.fenc"] };
-  ui.evaluate("filePicker.applyChanges(change); filePicker.applyChanges(change)");
+  ui.evaluate("change.folders.push('c:/vault/a'); filePicker.applyChanges(change)");
   assert.ok(pickerButton(ui, "C:/vault/a"), "an invalidated negative must stay visible pending its new check");
   assert.equal(pickerButton(ui, "C:/vault/b"), undefined);
-  assert.equal(ui.timers.size, 1, "event bursts use one bounded refresh timer");
-  await ui.fireTimer();
+  assert.equal(ui.timers.size, 0, "the frontend must not add a second debounce window");
+  assert.equal(scans.length, 3, "the batch starts revalidation synchronously");
   await settle();
-  assert.deepEqual(scans, [["C:/vault/a", "C:/vault/b"], ["C:/vault/a"]]);
+  assert.deepEqual(scans, [["C:/vault/a", "C:/vault/b"], ["C:/vault/a", "C:/vault/b"], ["C:/vault/a"]]);
   assert.equal(browses, 1, "a deep change must not reread the current directory");
   assert.ok(pickerButton(ui, "C:/vault/a"));
   ui.refs.get("picker-cancel").handlers.get("click")();
@@ -746,7 +1061,6 @@ test("ZIP content notifications cancel stale archive classification", async () =
   await settle();
   setPickerEncryptedOnly(ui, true);
   ui.evaluate('filePicker.applyChanges({paths:["C:/vault/bundle.zip"]})');
-  await ui.fireTimer();
   await settle();
   assert.equal(requests.length, 2);
   requests[1]([{ input: "C:/vault/bundle.zip", encrypted: false }]);
@@ -782,7 +1096,6 @@ test("live directory updates preserve search, view, selection, and unchanged fol
   ui.refs.get("picker-search").handlers.get("input")();
   updated = true;
   ui.evaluate('filePicker.applyChanges({paths:["C:/vault/match-new.fenc"]})');
-  await ui.fireTimer();
   await settle();
   assert.ok(pickerButton(ui, "C:/vault/match-new.fenc"));
   assert.equal(pickerButton(ui, "C:/vault/match.fenc").attributes.get("aria-pressed"), "true");
@@ -790,7 +1103,7 @@ test("live directory updates preserve search, view, selection, and unchanged fol
   assert.equal(ui.refs.get("picker-list").className, "explorer-grid");
   assert.equal(ui.refs.get("picker-selection").textContent, "1 file selected");
   assert.equal(ui.refs.get("picker-back").disabled, true, "refreshing must not add a history entry");
-  assert.deepEqual(scans, [["C:/vault/empty"]]);
+  assert.deepEqual(scans, [["C:/vault/empty"], ["C:/vault/empty"]]);
   ui.refs.get("picker-cancel").handlers.get("click")();
   await picking;
 });
@@ -815,26 +1128,25 @@ test("manual refresh and watcher reset force folder revalidation without losing 
   pickerButton(ui, "C:/vault/one.fenc").handlers.get("click")();
   await ui.refs.get("picker-refresh").handlers.get("click")();
   await settle();
-  assert.equal(scans, 2);
+  assert.equal(scans, 3);
   assert.equal(pickerButton(ui, "C:/vault/sub"), undefined);
   assert.equal(pickerButton(ui, "C:/vault/one.fenc").attributes.get("aria-pressed"), "true");
   assert.equal(ui.refs.get("picker-refresh").disabled, false);
   ui.evaluate('filePicker.applyChanges({reset:true})');
-  await ui.fireTimer();
   await settle();
-  assert.equal(scans, 3);
+  assert.equal(scans, 4);
   assert.equal(commands.filter((command) => command === "refresh_file_picker_index").length, 2);
   ui.refs.get("picker-cancel").handlers.get("click")();
   await picking;
 });
 
-test("queued and in-flight filesystem refreshes cannot repopulate a closed or navigated picker", async () => {
+test("in-flight filesystem refreshes cannot repopulate a closed or navigated picker", async () => {
   let finishRefresh;
   let browses = 0;
   const ui = fixture(async (command, args) => {
     if (command === "browse_file_picker") {
       browses++;
-      if (browses === 2) return new Promise((resolve) => { finishRefresh = resolve; });
+      if (browses === 2 || browses === 4) return new Promise((resolve) => { finishRefresh = resolve; });
       return pickerDirectory(args.path || "C:/vault", [pickerEntry(`${args.path || "C:/vault"}/one.fenc`)]);
     }
   });
@@ -842,21 +1154,143 @@ test("queued and in-flight filesystem refreshes cannot repopulate a closed or na
   const picking = ui.evaluate('filePicker.open("files")');
   await settle();
   ui.evaluate('filePicker.applyChanges({paths:["C:/vault/new.fenc"]})');
-  const refreshing = ui.fireTimer();
   await settle();
   ui.refs.get("picker-path").value = "D:/other";
   await ui.refs.get("picker-go").handlers.get("click")();
   finishRefresh(pickerDirectory("C:/vault", [pickerEntry("C:/vault/stale.fenc")]));
-  await refreshing;
+  await settle();
   assert.equal(ui.refs.get("picker-path").value, "D:/other");
   assert.equal(pickerButton(ui, "C:/vault/stale.fenc"), undefined);
   ui.evaluate('filePicker.applyChanges({paths:["D:/other/new.fenc"]})');
-  assert.equal(ui.timers.size, 1);
+  assert.equal(ui.timers.size, 0);
   ui.refs.get("picker-cancel").handlers.get("click")();
   await picking;
   assert.equal(ui.timers.size, 0);
-  assert.equal(browses, 3);
+  finishRefresh(pickerDirectory("D:/other", [pickerEntry("D:/other/stale.fenc")]));
+  await settle();
+  assert.equal(browses, 4);
   assert.equal(ui.refs.get("picker-list").children.length, 0);
+});
+
+test("batches arriving during initial loading and refresh are drained without a frontend timer", async () => {
+  const replies = [];
+  let browses = 0;
+  const ui = fixture(async (command) => {
+    if (command === "browse_file_picker") {
+      browses++;
+      return new Promise((resolve) => replies.push(resolve));
+    }
+  });
+  ui.evaluate("filePicker.init(); filePicker.open('files')");
+  ui.evaluate('filePicker.applyChanges({paths:["C:/vault/created.fenc"]})');
+  replies.shift()(pickerDirectory("C:/vault", []));
+  await settle();
+  assert.equal(browses, 2, "a loading race must reread the directory immediately");
+  ui.evaluate('filePicker.applyChanges({paths:["C:/vault/renamed.fenc","C:/vault/created.fenc"]})');
+  assert.equal(browses, 2, "only one directory request runs at a time");
+  replies.shift()(pickerDirectory("C:/vault", [pickerEntry("C:/vault/created.fenc")]));
+  await settle();
+  assert.equal(browses, 3, "the next batch is drained when refresh finishes");
+  replies.shift()(pickerDirectory("C:/vault", [pickerEntry("C:/vault/renamed.fenc")]));
+  await settle();
+  assert.ok(pickerButton(ui, "C:/vault/renamed.fenc"));
+  assert.equal(pickerButton(ui, "C:/vault/created.fenc"), undefined);
+  assert.equal(ui.timers.size, 0, "Refreshes must run without a frontend timer");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("folder ancestor renames and deletions refresh the current directory, but prefix siblings do not", async () => {
+  let browses = 0, deleted = false;
+  const ui = fixture(async (command) => {
+    if (command === "browse_file_picker") {
+      browses++;
+      if (deleted) throw "Folder no longer exists";
+      return pickerDirectory("C:/vault/tree/deep", [pickerEntry("C:/vault/tree/deep/one.fenc")]);
+    }
+  });
+  ui.evaluate("filePicker.init(); filePicker.open('folder')");
+  await settle();
+  ui.evaluate('filePicker.applyChanges({paths:["C:/vault/tree-other"]})');
+  assert.equal(browses, 1);
+  deleted = true;
+  ui.evaluate('filePicker.applyChanges({paths:["C:/vault/tree","D:/moved"]})');
+  await settle();
+  assert.equal(browses, 2);
+  assert.equal(ui.refs.get("picker-list").children.length, 0);
+  assert.equal(ui.refs.get("picker-accept").disabled, true);
+  assert.equal(ui.refs.get("picker-status").textContent, "Folder no longer exists");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("deleted and renamed files leave the current selection while selections from other folders remain", async () => {
+  let updated = false;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") {
+      const path = args.path || "C:/other";
+      return pickerDirectory(path, path === "C:/other" ? [pickerEntry("C:/other/keep.fenc")]
+        : updated ? [pickerEntry("C:/vault/new.fenc")]
+          : [pickerEntry("C:/vault/old.fenc"), pickerEntry("C:/vault/deleted.fenc")]);
+    }
+  });
+  ui.evaluate("filePicker.init(); filePicker.open('files')");
+  await settle();
+  pickerButton(ui, "C:/other/keep.fenc").handlers.get("click")();
+  ui.refs.get("picker-path").value = "C:/vault";
+  await ui.refs.get("picker-go").handlers.get("click")();
+  pickerButton(ui, "C:/vault/old.fenc").handlers.get("click")();
+  pickerButton(ui, "C:/vault/deleted.fenc").handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "3 files selected");
+  updated = true;
+  ui.evaluate('filePicker.applyChanges({paths:["C:/vault/old.fenc","C:/vault/new.fenc","C:/vault/deleted.fenc"]})');
+  await settle();
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 file selected");
+  assert.ok(pickerButton(ui, "C:/vault/new.fenc"));
+  ui.refs.get("picker-path").value = "C:/other";
+  await ui.refs.get("picker-go").handlers.get("click")();
+  assert.equal(pickerButton(ui, "C:/other/keep.fenc").attributes.get("aria-pressed"), "true");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("UNC variants and Unix root notifications refresh immediately", async () => {
+  for (const [root, changed] of [["//server/share", "\\\\?\\UNC\\SERVER\\SHARE\\new.fenc"], ["/", "/new.fenc"]]) {
+    let browses = 0;
+    const ui = fixture(async (command) => {
+      if (command === "browse_file_picker") { browses++; return pickerDirectory(root, []); }
+    });
+    ui.evaluate("filePicker.init(); filePicker.open('files')");
+    await settle();
+    ui.context.batch = { paths: [changed] };
+    ui.evaluate("filePicker.applyChanges(batch)");
+    assert.equal(browses, 2);
+    assert.equal(ui.timers.size, 0);
+    await settle();
+    ui.refs.get("picker-cancel").handlers.get("click")();
+  }
+});
+
+test("a batch received while adding files is drained if the operation fails", async () => {
+  let rejectAdd, updated = false, browses = 0;
+  const ui = fixture(async (command) => {
+    if (command === "browse_file_picker") {
+      browses++;
+      return pickerDirectory("C:/vault", [pickerEntry(`C:/vault/${updated ? "new" : "old"}.fenc`)]);
+    }
+    if (command === "expand_dropped_paths") return new Promise((_, reject) => { rejectAdd = reject; });
+  });
+  ui.evaluate("filePicker.init(); filePicker.open('files')");
+  await settle();
+  pickerButton(ui, "C:/vault/old.fenc").handlers.get("click")();
+  const adding = ui.refs.get("picker-accept").handlers.get("click")();
+  updated = true;
+  ui.evaluate('filePicker.applyChanges({paths:["C:/vault/old.fenc","C:/vault/new.fenc"]})');
+  assert.equal(browses, 1);
+  rejectAdd("The file moved");
+  await adding;
+  await settle();
+  assert.equal(browses, 2);
+  assert.ok(pickerButton(ui, "C:/vault/new.fenc"));
+  assert.equal(ui.timers.size, 0, "Refreshes must run without a frontend timer");
+  ui.refs.get("picker-cancel").handlers.get("click")();
 });
 
 test("the encrypted filter hides empty folder trees, preserves encrypted descendants, and explains incomplete scans", async () => {
@@ -879,7 +1313,7 @@ test("the encrypted filter hides empty folder trees, preserves encrypted descend
   ui.evaluate("filePicker.init()");
   const picking = ui.evaluate('filePicker.open("folder")');
   await settle();
-  assert.equal(scans.length, 0, "normal browsing does not scan descendant folders");
+  assert.equal(scans.length, 1, "opening the picker starts indexing before enabling the filter");
   pickerButton(ui, "C:/vault/empty").handlers.get("click")();
   assert.equal(ui.refs.get("picker-selection").textContent, "Folder: empty");
   setPickerEncryptedOnly(ui, true);
@@ -892,7 +1326,7 @@ test("the encrypted filter hides empty folder trees, preserves encrypted descend
   assert.match(pickerButton(ui, "C:/vault/unreadable").children[2].textContent, /Could not fully check/);
   assert.match(pickerButton(ui, "C:/vault/unreadable").title, /Access denied/);
   assert.match(ui.refs.get("picker-status").textContent, /could not be fully checked/);
-  assert.deepEqual(scans.map((batch) => batch.length), [4]);
+  assert.deepEqual(scans.map((batch) => batch.length), [4, 4]);
   setPickerEncryptedOnly(ui, false);
   assert.ok(pickerButton(ui, "C:/vault/empty"));
   assert.ok(pickerButton(ui, "C:/vault/link"));
@@ -900,7 +1334,7 @@ test("the encrypted filter hides empty folder trees, preserves encrypted descend
   setPickerEncryptedOnly(ui, true);
   await settle();
   assert.ok(pickerButton(ui, "C:/vault/empty"), "toggling the filter refreshes folders changed on disk");
-  assert.equal(scans.length, 2);
+  assert.equal(scans.length, 3);
   ui.refs.get("picker-cancel").handlers.get("click")();
   await picking;
 });
@@ -919,17 +1353,17 @@ test("folder presence checks use small batches and finish with an empty list whe
   const picking = ui.evaluate('filePicker.open("files")');
   await settle();
   setPickerEncryptedOnly(ui, true);
-  assert.match(ui.refs.get("picker-status").textContent, /Checking folders/);
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, false);
   await settle();
-  assert.deepEqual(batches, [4, 4, 1]);
+  assert.deepEqual(batches, [4, 4, 1, 4, 4, 1]);
   assert.equal(ui.refs.get("picker-list").children.length, 0);
   assert.equal(ui.refs.get("picker-empty").hidden, false);
-  assert.doesNotMatch(ui.refs.get("picker-status").textContent, /Checking folders/);
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, true);
   ui.refs.get("picker-cancel").handlers.get("click")();
   await picking;
 });
 
-test("late folder scans cannot undo a filter refresh, replace a new location, or repopulate a closed picker", async () => {
+test("late folder scans cannot undo a forced refresh, replace a new location, or repopulate a closed picker", async () => {
   const requests = [];
   const ui = fixture(async (command, args) => {
     if (command === "browse_file_picker") return pickerDirectory(args.path || "C:/vault",
@@ -941,7 +1375,9 @@ test("late folder scans cannot undo a filter refresh, replace a new location, or
   await settle();
   setPickerEncryptedOnly(ui, true);
   setPickerEncryptedOnly(ui, false);
-  assert.doesNotMatch(ui.refs.get("picker-status").textContent, /Checking folders/);
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, false, "indexing continues before the filter is enabled");
+  await ui.refs.get("picker-refresh").handlers.get("click")();
+  await settle();
   setPickerEncryptedOnly(ui, true);
   requests[1].resolve([{ input: "C:/vault/subfolder", containsEncrypted: true, error: null }]);
   await settle();
@@ -957,7 +1393,7 @@ test("late folder scans cannot undo a filter refresh, replace a new location, or
   await settle();
   assert.equal(pickerButton(ui, "D:/other/subfolder"), undefined);
   assert.ok(pickerButton(ui, "E:/new/subfolder"));
-  assert.match(ui.refs.get("picker-status").textContent, /Checking folders/);
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, false);
   ui.refs.get("picker-cancel").handlers.get("click")();
   await picking;
   requests[3].resolve([{ input: "E:/new/subfolder", containsEncrypted: true, error: null }]);
@@ -986,24 +1422,36 @@ test("folder picking expands the chosen folder through the existing bounded sele
 test("picker key changes clear original names and ignore delayed responses after disconnection and cancellation", async () => {
   const requests = [];
   const ui = fixture(async (command, args) => {
-    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [pickerEntry("C:/vault/opaque.fenc")]);
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [
+      pickerEntry("C:/vault/opaque.fenc"), pickerEntry("C:/vault/bundle.zip", { encryptedArchive: true }),
+    ]);
     if (command === "read_file_picker_names") return new Promise((resolve) => requests.push({ args, resolve }));
   });
   ui.evaluate('filePicker.init(); state.keyLoaded=true; state.keyRevision=1; state.keyFingerprint="1234"');
   const picking = ui.evaluate('filePicker.open("files")');
   await settle();
-  requests[0].resolve([{ input: "C:/vault/opaque.fenc", originalName: "secret.txt", error: null }]);
+  requests[0].resolve([
+    { input: "C:/vault/opaque.fenc", originalName: "secret.txt", error: null },
+    { input: "C:/vault/bundle.zip", originalName: "Photos.zip", error: null },
+  ]);
   await settle();
   assert.equal(pickerButton(ui, "C:/vault/opaque.fenc").children[1].textContent, "secret.txt");
+  assert.equal(pickerButton(ui, "C:/vault/bundle.zip").children[1].textContent, "Photos.zip");
   ui.evaluate('applyStatus({keyLoaded:false,startupKeyUnavailable:true,keyRevision:2,fingerprint:null},false)');
   assert.equal(pickerButton(ui, "C:/vault/opaque.fenc").children[1].textContent, "opaque.fenc");
   assert.doesNotMatch(pickerButton(ui, "C:/vault/opaque.fenc").title, /secret/);
+  assert.equal(pickerButton(ui, "C:/vault/bundle.zip").children[1].textContent, "bundle.zip");
+  assert.doesNotMatch(pickerButton(ui, "C:/vault/bundle.zip").title, /Photos/);
   ui.evaluate('applyStatus({keyLoaded:true,keyRevision:3,fingerprint:"other"},false)');
   await settle();
   ui.evaluate('applyStatus({keyLoaded:false,startupKeyUnavailable:true,keyRevision:4,fingerprint:null},false)');
-  requests[1].resolve([{ input: "C:/vault/opaque.fenc", originalName: "wrong-session.txt", error: null }]);
+  requests[1].resolve([
+    { input: "C:/vault/opaque.fenc", originalName: "wrong-session.txt", error: null },
+    { input: "C:/vault/bundle.zip", originalName: "Wrong session.zip", error: null },
+  ]);
   await settle();
   assert.equal(pickerButton(ui, "C:/vault/opaque.fenc").children[1].textContent, "opaque.fenc");
+  assert.equal(pickerButton(ui, "C:/vault/bundle.zip").children[1].textContent, "bundle.zip");
   ui.evaluate('applyStatus({keyLoaded:true,keyRevision:5,fingerprint:"1234"},false)');
   await settle();
   ui.refs.get("picker-cancel").handlers.get("click")();
@@ -1132,10 +1580,10 @@ test("startup restores remembered paths and folder roots when a saved key is loa
   assert.equal(ui.refs.get("file-count").textContent, "(2)");
   assert.equal(ui.refs.get("view-sandbox").disabled, false);
   assert.equal(ui.evaluate("state.pendingJob"), null);
-  assert.deepEqual(calls, ["get_status", "restore_selected_files"]);
+  assert.deepEqual(calls, ["get_status", "restore_selected_files", "browse_file_picker"]);
   ui.events.get("key-status-changed")({ payload: { ...savedKeyStatus, keyRevision: 2 } });
   await settle();
-  assert.deepEqual(calls, ["get_status", "restore_selected_files"], "later status changes do not reload the list");
+  assert.deepEqual(calls, ["get_status", "restore_selected_files", "browse_file_picker"], "later status changes do not reload the list");
 });
 
 test("a remembered list waits for an unavailable or protected file key and restores after it is loaded", async () => {
@@ -1148,12 +1596,12 @@ test("a remembered list waits for an unavailable or protected file key and resto
     });
     await ui.evaluate("init()");
     assert.equal(ui.evaluate("state.files.length"), 0);
-    assert.deepEqual(calls, ["get_status"]);
+    assert.deepEqual(calls, ["get_status", "browse_file_picker"]);
     ui.context.unlocked = { ...savedKeyStatus, keyRevision: 2 };
     await ui.evaluate("run(async()=>unlocked,true)");
     await settle();
     assert.equal(ui.evaluate("JSON.stringify(state.files)"), '["E:/private.fenc"]');
-    assert.deepEqual(calls, ["get_status", "restore_selected_files"]);
+    assert.deepEqual(calls, ["get_status", "browse_file_picker", "restore_selected_files"]);
   }
 });
 
@@ -1319,7 +1767,7 @@ test("key reconnection keeps file selection and options without restarting work 
   assert.equal(ui.refs.get("overwrite").checked, true);
   assert.equal(ui.refs.get("remove-original").checked, true);
   assert.equal(ui.refs.get("output-dir").value, "C:/restored");
-  assert.deepEqual(calls, ["get_status", "restore_selected_files", "remember_selected_files"]);
+  assert.deepEqual(calls, ["get_status", "restore_selected_files", "browse_file_picker", "remember_selected_files"]);
   changed({ payload: { ...disconnectedKeyStatus, keyRevision: 4 } });
   ui.refs.get("startup-key-dialog").close();
   ui.refs.get("clear-files").handlers.get("click")();
@@ -1328,7 +1776,7 @@ test("key reconnection keeps file selection and options without restarting work 
   assert.equal(ui.evaluate("state.files.length"), 0);
   assert.equal(ui.refs.get("decrypt").disabled, true);
   assert.equal(ui.refs.has("key-recovery-files"), false);
-  assert.deepEqual(calls, ["get_status", "restore_selected_files", "remember_selected_files", "remember_selected_files"]);
+  assert.deepEqual(calls, ["get_status", "restore_selected_files", "browse_file_picker", "remember_selected_files", "remember_selected_files"]);
 });
 
 test("a preview finishing after disconnect and reconnect cannot reveal stale names or start a job", async () => {

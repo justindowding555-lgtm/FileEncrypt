@@ -2,9 +2,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::commands::{lock, AppState};
 use crate::{archive_read, crypto, source::Source};
@@ -13,6 +14,62 @@ const MAX_ENTRIES: usize = 10_000;
 const NAME_BATCH_SIZE: usize = 32;
 const FOLDER_BATCH_SIZE: usize = 4;
 const MAX_FOLDER_SCAN_ENTRIES: usize = 100_000;
+pub(crate) const WARMUP_FOLDERS: usize = 16;
+const WARMUP_SCAN_ENTRIES: usize = 2_000;
+const WARMUP_TIME: Duration = Duration::from_millis(250);
+
+pub(crate) struct ScanBudget<'a> {
+    remaining: usize,
+    deadline: Option<Instant>,
+    paused: &'a dyn Fn() -> bool,
+}
+
+impl<'a> ScanBudget<'a> {
+    pub(crate) fn warmup(paused: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            remaining: WARMUP_SCAN_ENTRIES,
+            deadline: Some(Instant::now() + WARMUP_TIME),
+            paused,
+        }
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<(), String> {
+        if (self.paused)() {
+            return Err("Indexing paused for foreground work.".into());
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err("Background indexing reached its time budget.".into());
+        }
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        self.checkpoint()?;
+        if self.remaining == 0 {
+            return Err(
+                "This folder tree exceeds the scan limit. Browse a smaller subfolder.".into(),
+            );
+        }
+        self.remaining -= 1;
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+pub struct PickerWarmup {
+    pub(crate) processed: usize,
+    pub(crate) paused: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickerWarmupProgress {
+    request_id: u32,
+    processed: usize,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +122,16 @@ pub struct PickerFolder {
 // accumulating descendant paths, and report incomplete scans separately from
 // empty folders so an unreadable subtree cannot hide encrypted files.
 fn folder_contains_encrypted(path: &Path, limit: usize) -> Result<bool, String> {
+    let mut budget = ScanBudget {
+        remaining: limit,
+        deadline: None,
+        paused: &|| false,
+    };
+    scan_folder(path, &mut budget)
+}
+
+fn scan_folder(path: &Path, budget: &mut ScanBudget<'_>) -> Result<bool, String> {
+    budget.checkpoint()?;
     if !path.is_absolute() {
         return Err("Enter an absolute folder path.".into());
     }
@@ -73,19 +140,14 @@ fn folder_contains_encrypted(path: &Path, limit: usize) -> Result<bool, String> 
         return Err("Choose a regular, absolute folder path.".into());
     }
     let mut directories = vec![fs::read_dir(path).map_err(|error| error.to_string())?];
-    let mut visited = 0;
     let mut incomplete = None;
     while let Some(directory) = directories.last_mut() {
+        budget.checkpoint()?;
         let Some(entry) = directory.next() else {
             directories.pop();
             continue;
         };
-        visited += 1;
-        if visited > limit {
-            return Err(
-                "This folder tree exceeds the scan limit. Browse a smaller subfolder.".into(),
-            );
-        }
+        budget.step()?;
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
@@ -125,7 +187,15 @@ fn folder_contains_encrypted(path: &Path, limit: usize) -> Result<bool, String> 
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
             {
-                match encrypted_archive(&path) {
+                match encrypted_archive_with(&path, || {
+                    // Foreground scans keep the original directory-entry
+                    // budget. Warm-up also bounds archive header work.
+                    if budget.deadline.is_some() {
+                        budget.step()
+                    } else {
+                        budget.checkpoint()
+                    }
+                }) {
                     Ok(true) => return Ok(true),
                     Err(crypto::CryptoError::Io(error)) => incomplete = Some(error.to_string()),
                     _ => {}
@@ -133,6 +203,7 @@ fn folder_contains_encrypted(path: &Path, limit: usize) -> Result<bool, String> 
             }
         }
     }
+    budget.checkpoint()?;
     match incomplete {
         Some(error) => Err(error),
         None => Ok(false),
@@ -140,7 +211,17 @@ fn folder_contains_encrypted(path: &Path, limit: usize) -> Result<bool, String> 
 }
 
 pub(crate) fn check_folder(input: String) -> PickerFolder {
-    match folder_contains_encrypted(Path::new(&input), MAX_FOLDER_SCAN_ENTRIES) {
+    let result = folder_contains_encrypted(Path::new(&input), MAX_FOLDER_SCAN_ENTRIES);
+    folder_result(input, result)
+}
+
+pub(crate) fn check_folder_with_budget(input: String, budget: &mut ScanBudget<'_>) -> PickerFolder {
+    let result = scan_folder(Path::new(&input), budget);
+    folder_result(input, result)
+}
+
+fn folder_result(input: String, result: Result<bool, String>) -> PickerFolder {
+    match result {
         Ok(found) => PickerFolder {
             input,
             contains_encrypted: Some(found),
@@ -157,20 +238,36 @@ pub(crate) fn check_folder(input: String) -> PickerFolder {
 // Recognition is structural and does not require a key or read file bodies.
 // Authentication still happens through normal verification after selection.
 fn encrypted_archive(path: &Path) -> Result<bool, crypto::CryptoError> {
+    encrypted_archive_with(path, || Ok(()))
+}
+
+fn encrypted_archive_with(
+    path: &Path,
+    mut checkpoint: impl FnMut() -> Result<(), String>,
+) -> Result<bool, crypto::CryptoError> {
     if !path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
     {
         return Ok(false);
     }
+    let checkpoint_error = |message| {
+        crypto::CryptoError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            message,
+        ))
+    };
+    checkpoint().map_err(checkpoint_error)?;
     let mut source = Source::open(path, false)?;
     let entries = archive_read::entries_from_reader(&mut source.file)?;
     for entry in &entries {
+        checkpoint().map_err(checkpoint_error)?;
         let mut reader = archive_read::entry_reader(&mut source.file, entry, None)?;
         if !crypto::encrypted_header(&mut reader)? {
             return Ok(false);
         }
     }
+    checkpoint().map_err(checkpoint_error)?;
     source.check()?;
     Ok(true)
 }
@@ -292,21 +389,28 @@ fn read_names(
         }
         let result = (|| {
             let path = Path::new(&input);
-            if !path
+            let mut source = Source::open(path, false)?;
+            let name = if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            {
+                let entries = archive_read::entries_from_reader(&mut source.file)?;
+                archive_read::inspect_bundle_from_reader(&mut source.file, &key, &entries)?.name
+            } else if path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("fenc"))
             {
+                Some(crypto::sandbox_name(&key, path, &mut source.file)?)
+            } else {
                 return Err(crypto::CryptoError::NotEncrypted);
-            }
-            let mut source = Source::open(path, false)?;
-            let name = crypto::sandbox_name(&key, path, &mut source.file)?;
+            };
             source.check()?;
             Ok(name)
         })();
         names.push(match result {
             Ok(name) => PickerName {
                 input,
-                original_name: Some(name),
+                original_name: name,
                 error: None,
             },
             Err(error) => PickerName {
@@ -385,6 +489,44 @@ pub async fn classify_file_picker_folders(
 }
 
 #[tauri::command]
+pub async fn warm_file_picker_folders(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    paths: Vec<String>,
+    request_id: u32,
+) -> Result<PickerWarmup, String> {
+    if window.label() != "main"
+        || paths.is_empty()
+        || paths.len() > WARMUP_FOLDERS
+        || paths.iter().any(|path| !Path::new(path).is_absolute())
+    {
+        return Err("Warm up between 1 and 16 absolute folder paths in the main window.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let index = app.state::<crate::folder_index::FolderIndex>();
+        let result = index.warm(
+            paths,
+            || state.running.load(Ordering::Acquire),
+            |processed| {
+                let _ = app.emit_to(
+                    "main",
+                    "file-picker-warmup-progress",
+                    PickerWarmupProgress {
+                        request_id,
+                        processed,
+                    },
+                );
+            },
+        );
+        index.save();
+        result
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn refresh_file_picker_index(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
@@ -423,6 +565,98 @@ mod tests {
     use super::*;
     use crate::{crypto::JobOptions, test_support::TestDir};
     use zeroize::Zeroizing;
+
+    #[test]
+    fn warmup_budget_is_shared_and_expired_or_paused_scans_are_incomplete() {
+        let dir = TestDir::new();
+        let a = dir.0.join("a");
+        let b = dir.0.join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        for folder in [&a, &b] {
+            fs::write(folder.join("one.txt"), b"plain").unwrap();
+            fs::write(folder.join("two.txt"), b"plain").unwrap();
+        }
+        let mut budget = ScanBudget {
+            remaining: 3,
+            deadline: Some(Instant::now() + Duration::from_secs(5)),
+            paused: &|| false,
+        };
+        assert_eq!(
+            check_folder_with_budget(a.display().to_string(), &mut budget).contains_encrypted,
+            Some(false)
+        );
+        assert_eq!(budget.remaining, 1);
+        let incomplete = check_folder_with_budget(b.display().to_string(), &mut budget);
+        assert_eq!(incomplete.contains_encrypted, None);
+        assert!(incomplete.error.is_some());
+        assert_eq!(budget.remaining, 0);
+
+        budget.remaining = 100;
+        budget.deadline = Some(Instant::now() - Duration::from_secs(1));
+        let expired = check_folder_with_budget(a.display().to_string(), &mut budget);
+        assert_eq!(expired.contains_encrypted, None);
+        assert!(expired.error.unwrap().contains("time budget"));
+        let mut paused = ScanBudget::warmup(&|| true);
+        let result = check_folder_with_budget(a.display().to_string(), &mut paused);
+        assert_eq!(result.contains_encrypted, None);
+        assert!(result.error.unwrap().contains("paused"));
+    }
+
+    #[test]
+    fn warmup_can_interrupt_a_scan_between_files() {
+        let dir = TestDir::new();
+        for n in 0..20 {
+            fs::write(dir.0.join(format!("plain-{n}.txt")), b"plain").unwrap();
+        }
+        let checkpoints = std::cell::Cell::new(0);
+        let paused = || {
+            checkpoints.set(checkpoints.get() + 1);
+            checkpoints.get() >= 8
+        };
+        let mut budget = ScanBudget::warmup(&paused);
+        let result = check_folder_with_budget(dir.0.display().to_string(), &mut budget);
+        assert_eq!(result.contains_encrypted, None);
+        assert!(result.error.unwrap().contains("paused"));
+        assert!(budget.remaining < WARMUP_SCAN_ENTRIES);
+    }
+
+    #[test]
+    fn warmup_archive_header_budget_cannot_cache_an_encrypted_zip_as_empty() {
+        let dir = TestDir::new();
+        let folder = dir.0.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let inputs: Vec<_> = (0..2)
+            .map(|n| {
+                let path = dir.0.join(format!("secret-{n}.txt"));
+                fs::write(&path, b"private contents").unwrap();
+                path
+            })
+            .collect();
+        crate::archive::encrypt_to_zip(
+            &[42; 32],
+            &inputs,
+            &JobOptions {
+                overwrite: false,
+                remove_original: false,
+                key_file: None,
+                output_dir: Some(folder.clone()),
+            },
+        )
+        .unwrap();
+        let mut budget = ScanBudget {
+            remaining: 3,
+            deadline: Some(Instant::now() + Duration::from_secs(5)),
+            paused: &|| false,
+        };
+        let result = check_folder_with_budget(folder.display().to_string(), &mut budget);
+        assert_eq!(result.contains_encrypted, None);
+        assert!(result.error.is_some());
+        assert_eq!(
+            check_folder(folder.display().to_string()).contains_encrypted,
+            Some(true)
+        );
+    }
 
     #[test]
     fn folder_filter_finds_nested_encrypted_files_and_ignores_plain_zip_trees() {
@@ -536,6 +770,45 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 4);
         assert!(directory(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn zip_names_require_the_current_key_and_do_not_extract_contents() {
+        let dir = TestDir::new();
+        let root = dir.0.join("Photos");
+        fs::create_dir(&root).unwrap();
+        let input = root.join("image.txt");
+        fs::write(&input, b"private contents").unwrap();
+        let zip = crate::archive::encrypt_to_zip_with_progress(
+            &[42; 32],
+            &[input],
+            &JobOptions {
+                overwrite: false,
+                remove_original: false,
+                key_file: None,
+                output_dir: None,
+            },
+            Some(&root),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        let before = fs::read_dir(&root).unwrap().count();
+        let state = AppState::default();
+        state.key_revision.store(1, Ordering::Release);
+        *lock(&state.key) = Some(Zeroizing::new([42; 32]));
+        let paths = vec![zip.path.display().to_string()];
+        let result = read_names(&state, 1, paths.clone()).unwrap();
+        assert_eq!(result[0].original_name.as_deref(), Some("Photos.zip"));
+        assert!(result[0].error.is_none());
+        *lock(&state.key) = Some(Zeroizing::new([43; 32]));
+        let result = read_names(&state, 1, paths.clone()).unwrap();
+        assert!(result[0].original_name.is_none());
+        assert!(result[0].error.is_some());
+        state.key_revision.store(2, Ordering::Release);
+        assert!(read_names(&state, 1, paths).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), before);
     }
 
     #[test]

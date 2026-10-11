@@ -151,20 +151,16 @@ h3 { margin-bottom: 0; font-size: 0.9rem; letter-spacing: -0.01em; }
 .theme-toggle .theme-icon-sun { display: none; }
 :root[data-theme="dark"] .theme-toggle .theme-icon-moon { display: none; }
 :root[data-theme="dark"] .theme-toggle .theme-icon-sun { display: block; }
-.brand-note {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 11px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--panel);
-  color: var(--muted);
-  font-size: 0.78rem;
-  font-weight: 500;
-  white-space: nowrap;
-}
-.brand-note-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
+.indexing-progress { display: flex; align-items: center; gap: 10px; width: 260px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--text); }
+.indexing-progress-icon, .indexing-progress-icon .explorer-type-icon { display: flex; width: 18px; height: 18px; flex: none; color: var(--focus); }
+.indexing-progress-icon .explorer-type-icon { padding: 0; border: 0; border-radius: 0; background: none; }
+.indexing-progress-icon .explorer-type-icon svg { display: block; width: 18px; height: 18px; }
+.indexing-progress-bar { flex: 1; min-width: 32px; height: 6px; overflow: hidden; border-radius: 99px; background: var(--line); }
+.indexing-progress-fill { display: block; width: 0; height: 100%; border-radius: inherit; background: var(--focus); transition: width 150ms ease; }
+.indexing-progress-count { flex: none; font-family: var(--mono); font-size: 0.75rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.indexing-progress.is-complete { justify-content: center; }
+.indexing-progress.is-complete .indexing-progress-count { font-family: inherit; font-size: 0.78rem; }
+@media (prefers-reduced-motion: reduce) { .indexing-progress-fill { transition: none; } }
 .workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .panel, .results-panel {
   min-width: 0;
@@ -421,6 +417,7 @@ body.drag-over .selection-area {
 .picker-dialog .picker-file.is-encrypted { border-color: color-mix(in srgb, var(--success) 24%, transparent); }
 .picker-dialog .sandbox-file.picker-file:disabled { cursor: default; }
 .picker-dialog .picker-file.is-encrypted .explorer-type-lock { color: var(--success); background: color-mix(in srgb, var(--success) 10%, var(--panel)); }
+.picker-dialog .explorer-details .picker-file:has(.explorer-file-detail[hidden]) .explorer-file-label { grid-column: 2; grid-row: 1 / 3; align-self: center; }
 .file-verification { display: inline-flex; flex: none; width: 17px; height: 17px; color: var(--muted); }
 .file-verification svg { display: block; width: 100%; height: 100%; }
 .file-verification.is-verified { color: var(--success); }
@@ -524,7 +521,10 @@ footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: s
 }
 @media (max-width: 720px) {
   .app { width: calc(100% - 32px); }
-  .brand-note { display: none; }
+  .brand { flex-wrap: wrap; }
+  .brand-tools { width: 100%; margin-left: 0; }
+  .indexing-progress { flex: 1; width: auto; min-width: 0; }
+  .theme-toggle { margin-left: auto; }
   .files-head { flex-wrap: wrap; }
 }
 @media (max-width: 600px) {
@@ -693,6 +693,8 @@ footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: s
 .explorer-empty p { margin: 0; max-width: 250px; color: var(--muted); font-size: 0.78rem; }
 .explorer-empty button { margin-top: 7px; font-size: 0.76rem; }
 .explorer-statusbar { position: relative; display: flex; align-items: center; gap: 8px; flex: none; min-height: 38px; margin: 0; padding: 9px 18px; border-top: 1px solid var(--line); background: var(--panel); }
+.picker-index-spinner { width: 14px; height: 14px; flex: none; border: 2px solid var(--line); border-top-color: var(--focus); border-radius: 50%; animation: key-protection-spin 0.8s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .picker-index-spinner { animation: none; } }
 .explorer-status-dot { width: 5px; height: 5px; flex: none; border-radius: 50%; background: var(--muted); }
 .explorer-status-dot.is-connected { background: var(--success); }
 .sandbox-status { min-width: 0; margin: 0; color: var(--muted); font-size: 0.69rem; line-height: 1.6; overflow-wrap: anywhere; }

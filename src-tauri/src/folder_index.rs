@@ -1,8 +1,9 @@
 //! Cached encrypted-folder presence, invalidated by native filesystem events.
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -11,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 
 use crate::commands::lock;
-use crate::file_picker::{check_folder, PickerFolder};
+use crate::file_picker::{
+    check_folder, check_folder_with_budget, PickerFolder, PickerWarmup, ScanBudget,
+};
+use crate::folder_notifications::{NotificationDebouncer, NotificationSender};
 
 const MAX_CACHED_FOLDERS: usize = 10_000;
 const MAX_WATCHED_ROOTS: usize = 32;
@@ -35,9 +39,21 @@ struct Entry {
     used: u64,
 }
 
+impl Entry {
+    fn invalidate(&mut self, revision: u64, folders: &mut Vec<String>) {
+        // One rename can name both a parent and its child. Visit each record
+        // once per event while still advancing dirty records during a scan.
+        if self.revision != revision {
+            self.checked = None;
+            self.revision = revision;
+            folders.push(self.input.clone());
+        }
+    }
+}
+
 #[derive(Default)]
 struct Index {
-    entries: HashMap<PathBuf, Entry>,
+    entries: BTreeMap<PathBuf, Entry>,
     roots: Vec<PathBuf>,
     revision: u64,
     watch_epoch: u64,
@@ -47,9 +63,9 @@ struct Index {
 
 #[derive(Clone, Serialize)]
 pub struct Changes {
-    folders: Vec<String>,
-    paths: Vec<String>,
-    reset: bool,
+    pub(crate) folders: Vec<String>,
+    pub(crate) paths: Vec<String>,
+    pub(crate) reset: bool,
 }
 
 type ChangeListener = Arc<dyn Fn(Changes) + Send + Sync>;
@@ -67,6 +83,16 @@ pub struct FolderIndex {
     work: Mutex<()>,
     saved_path: Mutex<Option<PathBuf>>,
     listener: Mutex<Option<ChangeListener>>,
+    notifications: Mutex<Option<NotificationDebouncer>>,
+    foreground: AtomicUsize,
+}
+
+struct ForegroundRequest<'a>(&'a AtomicUsize);
+
+impl Drop for ForegroundRequest<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,15 +129,26 @@ impl Index {
         self.revision = self.revision.wrapping_add(1);
         let paths: Vec<_> = paths.iter().map(|path| normalized(path)).collect();
         let mut folders = Vec::new();
-        for (folder, entry) in &mut self.entries {
-            if reset
-                || paths
-                    .iter()
-                    .any(|path| path.starts_with(folder) || folder.starts_with(path))
-            {
-                entry.checked = None;
-                entry.revision = self.revision;
-                folders.push(entry.input.clone());
+        if reset {
+            for entry in self.entries.values_mut() {
+                entry.invalidate(self.revision, &mut folders);
+            }
+        } else {
+            for path in &paths {
+                // File edits only affect cached ancestors. Directory removal
+                // or rename also affects cached descendants. PathBuf orders
+                // by components, so that subtree is one contiguous range.
+                for ancestor in path.ancestors().skip(1) {
+                    if let Some(entry) = self.entries.get_mut(ancestor) {
+                        entry.invalidate(self.revision, &mut folders);
+                    }
+                }
+                for (folder, entry) in self.entries.range_mut(path.clone()..) {
+                    if !folder.starts_with(path) {
+                        break;
+                    }
+                    entry.invalidate(self.revision, &mut folders);
+                }
             }
         }
         Changes {
@@ -141,7 +178,7 @@ impl Index {
 
 fn new_watcher(
     index: Weak<Mutex<Index>>,
-    listener: Option<ChangeListener>,
+    notifications: Option<NotificationSender>,
 ) -> notify::Result<RecommendedWatcher> {
     RecommendedWatcher::new(
         move |event| {
@@ -149,8 +186,10 @@ fn new_watcher(
                 return;
             };
             let changes = lock(&index).event(event);
-            if let (Some(changes), Some(listener)) = (changes, &listener) {
-                listener(changes);
+            // Invalidation happens for every raw event, before batching. Do
+            // not collapse transient creates/deletes or either rename path.
+            if let (Some(changes), Some(notifications)) = (changes, &notifications) {
+                notifications.push(changes);
             }
         },
         Config::default().with_follow_symlinks(false),
@@ -176,8 +215,24 @@ impl FolderIndex {
             }
         }
         if watch.watcher.is_none() {
-            watch.watcher =
-                new_watcher(Arc::downgrade(&self.index), lock(&self.listener).clone()).ok();
+            let mut notifications = lock(&self.notifications);
+            if notifications.is_none() {
+                if let Some(listener) = lock(&self.listener).clone() {
+                    let Ok(debouncer) = NotificationDebouncer::new(listener) else {
+                        // Without a refresh channel, never trust a negative
+                        // result beyond the current scan.
+                        return false;
+                    };
+                    *notifications = Some(debouncer);
+                }
+            }
+            // Keep the same batcher when rescan/error recovery replaces the
+            // native watcher: its queued reset must reach the explorer.
+            watch.watcher = new_watcher(
+                Arc::downgrade(&self.index),
+                notifications.as_ref().map(NotificationDebouncer::sender),
+            )
+            .ok();
         }
         let Some(watcher) = &mut watch.watcher else {
             return false;
@@ -195,7 +250,46 @@ impl FolderIndex {
     }
 
     pub fn get(&self, input: String) -> PickerFolder {
+        self.foreground.fetch_add(1, Ordering::AcqRel);
+        let _foreground = ForegroundRequest(&self.foreground);
         self.get_with(input, check_folder)
+    }
+
+    pub(crate) fn warm(
+        &self,
+        paths: Vec<String>,
+        busy: impl Fn() -> bool,
+        mut progress: impl FnMut(usize),
+    ) -> PickerWarmup {
+        let paused = || busy() || self.foreground.load(Ordering::Acquire) > 0;
+        let mut budget = ScanBudget::warmup(&paused);
+        let mut processed = 0;
+        for input in paths {
+            if paused() {
+                return PickerWarmup {
+                    processed,
+                    paused: true,
+                };
+            }
+            if budget.checkpoint().is_err() {
+                break;
+            }
+            let result = self.get_with(input, |input| check_folder_with_budget(input, &mut budget));
+            if result.contains_encrypted.is_none() && paused() {
+                // Interrupted scans remain dirty and resume after the file
+                // job. Never turn a budget/priority interruption into false.
+                return PickerWarmup {
+                    processed,
+                    paused: true,
+                };
+            }
+            processed += 1;
+            progress(processed);
+        }
+        PickerWarmup {
+            processed,
+            paused: false,
+        }
     }
 
     fn get_with(&self, input: String, scan: impl FnOnce(String) -> PickerFolder) -> PickerFolder {
@@ -384,6 +478,8 @@ impl FolderIndex {
 
     pub fn stop(&self) {
         lock(&self.watcher).watcher = None;
+        let notifications = lock(&self.notifications).take();
+        drop(notifications);
         *lock(&self.listener) = None;
         let mut index = lock(&self.index);
         index.roots.clear();
@@ -418,6 +514,261 @@ mod tests {
             .roots
             .push(normalized(&fs::canonicalize(root).unwrap()));
         index
+    }
+
+    fn cached_entry(path: &Path) -> Entry {
+        Entry {
+            input: path.display().to_string(),
+            found: Some(false),
+            checked: Some(Instant::now()),
+            signature: None,
+            revision: 17,
+            used: 0,
+        }
+    }
+
+    #[test]
+    fn interrupted_warmup_stays_dirty_and_foreground_checks_take_priority() {
+        let dir = TestDir::new();
+        for n in 0..20 {
+            fs::write(dir.0.join(format!("plain-{n}.txt")), b"plain").unwrap();
+        }
+        let index = monitored_index(&dir.0);
+        let input = dir.0.display().to_string();
+        let checkpoints = Cell::new(0);
+        let mut progress = Vec::new();
+        let result = index.warm(
+            vec![input.clone()],
+            || {
+                checkpoints.set(checkpoints.get() + 1);
+                checkpoints.get() >= 8
+            },
+            |processed| progress.push(processed),
+        );
+        assert_eq!(result.processed, 0);
+        assert!(result.paused);
+        assert!(progress.is_empty());
+        let key = normalized(&fs::canonicalize(&dir.0).unwrap());
+        assert!(lock(&index.index).entries[&key].checked.is_none());
+        assert_eq!(lock(&index.index).entries[&key].found, None);
+
+        index.foreground.fetch_add(1, Ordering::AcqRel);
+        let foreground = ForegroundRequest(&index.foreground);
+        let result = index.warm(
+            vec![input.clone()],
+            || false,
+            |_| panic!("Paused work must not report completion"),
+        );
+        assert!(result.paused && result.processed == 0);
+        drop(foreground);
+        assert_eq!(index.get(input.clone()).contains_encrypted, Some(false));
+        let result = index.warm(vec![input], || false, |processed| progress.push(processed));
+        assert!(!result.paused && result.processed == 1);
+        assert_eq!(progress, [1]);
+        assert!(lock(&index.index).entries[&key].checked.is_some());
+    }
+
+    #[test]
+    fn warmup_reports_live_progress_and_resumes_with_request_relative_counts() {
+        let dir = TestDir::new();
+        let paths: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|name| {
+                let path = dir.0.join(name);
+                fs::create_dir(&path).unwrap();
+                path.display().to_string()
+            })
+            .collect();
+        let index = monitored_index(&dir.0);
+        let paused = Cell::new(false);
+        let mut progress = Vec::new();
+        let result = index.warm(
+            paths.clone(),
+            || paused.get(),
+            |processed| {
+                // Progress delivery must not hold the scan or cache locks.
+                assert!(index.work.try_lock().is_ok());
+                assert!(index.index.try_lock().is_ok());
+                progress.push(processed);
+                paused.set(true);
+            },
+        );
+        assert!(result.paused);
+        assert_eq!(result.processed, 1);
+        assert_eq!(progress, [1]);
+        progress.clear();
+        let result = index.warm(
+            paths[1..].to_vec(),
+            || false,
+            |processed| progress.push(processed),
+        );
+        assert!(!result.paused);
+        assert_eq!(result.processed, 1);
+        assert_eq!(progress, [1]);
+        progress.clear();
+        let result = index.warm(paths, || false, |processed| progress.push(processed));
+        assert_eq!(result.processed, 2);
+        assert_eq!(
+            progress,
+            [1, 2],
+            "Cached folders also contribute to progress"
+        );
+    }
+
+    #[test]
+    fn targeted_invalidation_matches_a_full_scan_for_overlapping_paths_and_prefix_siblings() {
+        let dir = TestDir::new();
+        let root = normalized(&dir.0);
+        let mut records = vec![root.clone()];
+        for name in ["a", "a-b", "a0", "b", "Mixed", "with space"] {
+            records.push(root.join(name));
+            for n in 0..24 {
+                records.push(root.join(name).join(format!("child-{n}")));
+            }
+        }
+        let mut events = vec![
+            vec![root.clone()],
+            vec![root.join("a"), root.join("b/child-2")],
+            vec![root.join("a"), root.join("a/child-3"), root.join("a")],
+            vec![root.parent().unwrap().to_path_buf()],
+            vec![root.with_file_name("unrelated")],
+        ];
+        events.extend(
+            records
+                .iter()
+                .map(|path| vec![path.join("nested/file.fenc")]),
+        );
+        for paths in events {
+            let mut index = Index {
+                revision: 17,
+                ..Index::default()
+            };
+            index.entries = records
+                .iter()
+                .map(|path| (normalized(path), cached_entry(path)))
+                .collect();
+            let expected: std::collections::BTreeSet<_> = index
+                .entries
+                .iter()
+                .filter(|(folder, _)| {
+                    paths.iter().any(|path| {
+                        let path = normalized(path);
+                        path.starts_with(folder) || folder.starts_with(&path)
+                    })
+                })
+                .map(|(_, entry)| entry.input.clone())
+                .collect();
+            let changes = index.invalidate(&paths, false);
+            assert_eq!(
+                changes.folders.len(),
+                expected.len(),
+                "duplicate invalidation"
+            );
+            assert_eq!(
+                changes
+                    .folders
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>(),
+                expected
+            );
+            for entry in index.entries.values() {
+                assert_eq!(entry.checked.is_none(), expected.contains(&entry.input));
+                assert_eq!(
+                    entry.revision,
+                    if expected.contains(&entry.input) {
+                        18
+                    } else {
+                        17
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_folder_renames_and_subtree_deletion_invalidate_descendants() {
+        let dir = TestDir::new();
+        let root = normalized(&dir.0);
+        let old = root.join("old");
+        let new = root.join("new");
+        let sibling = root.join("old-other");
+        let mut index = Index {
+            revision: 17,
+            ..Index::default()
+        };
+        for path in [
+            &root,
+            &old,
+            &old.join("deep"),
+            &new,
+            &new.join("deep"),
+            &sibling,
+        ] {
+            index.entries.insert(path.clone(), cached_entry(path));
+        }
+        for (path, mode) in [
+            (&old, notify::event::RenameMode::From),
+            (&new, notify::event::RenameMode::To),
+        ] {
+            index.event(Ok(
+                Event::new(EventKind::Modify(ModifyKind::Name(mode))).add_path(path.clone())
+            ));
+        }
+        for (path, entry) in &index.entries {
+            assert_eq!(entry.checked.is_none(), path != &sibling);
+        }
+        for entry in index.entries.values_mut() {
+            entry.checked = Some(Instant::now());
+        }
+        index.event(Ok(Event::new(EventKind::Remove(
+            notify::event::RemoveKind::Folder,
+        ))
+        .add_path(new.clone())));
+        for (path, entry) in &index.entries {
+            assert_eq!(
+                entry.checked.is_none(),
+                path == &root || path.starts_with(&new)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_case_and_extended_unc_paths_share_the_same_subtree() {
+        let mut index = Index {
+            revision: 17,
+            ..Index::default()
+        };
+        let folder = PathBuf::from(r"\\server\share\Folder");
+        let sibling = PathBuf::from(r"\\server\share\Folder-other");
+        for path in [&folder, &folder.join("deep"), &sibling] {
+            index.entries.insert(normalized(path), cached_entry(path));
+        }
+        let changes = index.invalidate(&[PathBuf::from(r"\\?\UNC\SERVER\SHARE\FOLDER")], false);
+        assert_eq!(changes.folders.len(), 2);
+        assert!(index.entries[&normalized(&sibling)].checked.is_some());
+    }
+
+    #[test]
+    fn watcher_recreation_preserves_the_pending_reset_notification() {
+        let dir = TestDir::new();
+        let index = FolderIndex::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *lock(&index.listener) = Some(Arc::new(move |changes| {
+            tx.send(changes).unwrap();
+        }));
+        assert!(index.watch(&dir.0));
+        let reset = lock(&index.index)
+            .event(Err(notify::Error::generic("lost events")))
+            .unwrap();
+        lock(&index.notifications)
+            .as_ref()
+            .unwrap()
+            .sender()
+            .push(reset);
+        assert!(index.watch(&dir.0));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().reset);
+        index.stop();
     }
 
     #[test]
@@ -625,6 +976,105 @@ mod tests {
             index.get(folder.display().to_string()).contains_encrypted,
             Some(false)
         );
+        index.stop();
+    }
+
+    #[test]
+    fn native_moves_folder_renames_and_deletions_revalidate_presence_and_reach_the_batch() {
+        let dir = TestDir::new();
+        let a = dir.0.join("a");
+        let b = dir.0.join("b");
+        fs::create_dir_all(a.join("deep")).unwrap();
+        fs::create_dir_all(b.join("deep")).unwrap();
+        let old = a.join("deep/file.fenc");
+        let moved = b.join("deep/file.fenc");
+        fs::write(&old, b"encrypted").unwrap();
+        let index = FolderIndex::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *lock(&index.listener) = Some(Arc::new(move |changes| {
+            tx.send(changes).unwrap();
+        }));
+        let presence = |path: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let result = index.get(path.display().to_string());
+                if result.contains_encrypted.is_some()
+                    || !result
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("changed while it was being checked"))
+                {
+                    return result.contains_encrypted;
+                }
+                // Delayed native events can overlap a scan, especially when
+                // the full suite runs concurrently. Unknown is the correct
+                // safe result; it must remain dirty and be checked again.
+                assert!(lock(&index.index).entries[&normalized(path)]
+                    .checked
+                    .is_none());
+                assert!(Instant::now() < deadline, "native events did not settle");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(presence(&a), Some(true));
+        assert_eq!(presence(&b), Some(false));
+        assert_eq!(presence(&b.join("deep")), Some(false));
+        let dirty = |paths: &[&Path]| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if paths.iter().all(|path| {
+                    lock(&index.index).entries[&normalized(path)]
+                        .checked
+                        .is_none()
+                }) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "native event failed to invalidate a cached folder"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let notification_for = |paths: &[&Path]| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut received = std::collections::BTreeSet::new();
+            loop {
+                let changes = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                assert!(!changes.reset, "native watcher unexpectedly lost events");
+                received.extend(changes.paths);
+                if paths
+                    .iter()
+                    .all(|path| received.contains(&normalized(path).display().to_string()))
+                {
+                    return;
+                }
+            }
+        };
+        fs::rename(&old, &moved).unwrap();
+        dirty(&[&a, &b, &b.join("deep")]);
+        assert_eq!(presence(&a), Some(false));
+        assert_eq!(presence(&b), Some(true));
+        assert_eq!(presence(&b.join("deep")), Some(true));
+        notification_for(&[&old, &moved]);
+
+        let renamed = b.join("renamed");
+        fs::rename(b.join("deep"), &renamed).unwrap();
+        dirty(&[&b, &b.join("deep")]);
+        assert_eq!(presence(&b), Some(true));
+        assert_eq!(presence(&renamed), Some(true));
+        assert_eq!(presence(&b.join("deep")), None);
+        notification_for(&[&b.join("deep"), &renamed]);
+
+        fs::remove_file(renamed.join("file.fenc")).unwrap();
+        fs::remove_dir(&renamed).unwrap();
+        dirty(&[&b, &renamed]);
+        assert_eq!(presence(&b), Some(false));
+        assert_eq!(presence(&renamed), None);
+        assert_eq!(presence(&a), Some(false));
+        notification_for(&[&renamed]);
         index.stop();
     }
 }

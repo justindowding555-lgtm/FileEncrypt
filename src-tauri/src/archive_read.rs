@@ -289,6 +289,21 @@ pub(crate) fn inspect_names_from_reader<R: Read + Seek>(
     key: &[u8; 32],
     entries: &[Entry],
 ) -> Result<(Vec<String>, bool), CryptoError> {
+    let info = inspect_bundle_from_reader(file, key, entries)?;
+    Ok((info.names, info.complete))
+}
+
+pub(crate) struct BundleInfo {
+    pub names: Vec<String>,
+    pub complete: bool,
+    pub name: Option<String>,
+}
+
+pub(crate) fn inspect_bundle_from_reader<R: Read + Seek>(
+    file: &mut R,
+    key: &[u8; 32],
+    entries: &[Entry],
+) -> Result<BundleInfo, CryptoError> {
     let length = file.seek(SeekFrom::End(0))?;
     let mut tail = vec![0; length.min(65_557) as usize];
     read_at(file, length - tail.len() as u64, &mut tail)?;
@@ -306,14 +321,18 @@ pub(crate) fn inspect_names_from_reader<R: Read + Seek>(
         file.seek(SeekFrom::Start(entry.data_offset))?;
         let (name, binding) =
             crypto::inspect_named_reader(key, &mut (&mut *file).take(entry.size))?;
-        if binding != manifest {
+        if binding != manifest.as_ref().map(|manifest| manifest.binding) {
             return Err(invalid(
                 "bundle membership is missing or does not match this entry",
             ));
         }
         names.push(name);
     }
-    Ok((names, manifest.is_some()))
+    Ok(BundleInfo {
+        names,
+        complete: manifest.is_some(),
+        name: manifest.and_then(|manifest| manifest.name),
+    })
 }
 
 pub(crate) struct EntryReader<'a, R> {

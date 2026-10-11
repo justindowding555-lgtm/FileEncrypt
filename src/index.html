@@ -22,7 +22,13 @@
           <p class="lede">Your files. Only your key.</p>
         </div>
         <div class="brand-tools">
-          <span class="brand-note"><span class="brand-note-dot" aria-hidden="true"></span> Local file encryption</span>
+          <div id="indexing-progress" class="indexing-progress">
+            <span id="indexing-progress-icon" class="indexing-progress-icon" aria-hidden="true"></span>
+            <div id="indexing-progress-bar" class="indexing-progress-bar" role="progressbar" aria-label="Indexing progress" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0">
+              <span id="indexing-progress-fill" class="indexing-progress-fill"></span>
+            </div>
+            <span id="indexing-progress-count" class="indexing-progress-count" aria-hidden="true">0 / 0</span>
+          </div>
           <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch to dark mode" title="Switch to dark mode">
             <svg class="theme-icon-moon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20.9 13A9 9 0 0 1 11 3.1 9 9 0 1 0 20.9 13Z" /></svg>
             <svg class="theme-icon-sun" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42" /></svg>
@@ -188,7 +194,7 @@
           </section>
         </div>
         <div class="picker-selection"><span id="picker-selection">0 files selected</span><button type="button" id="picker-clear" class="text-button">Clear selection</button><button type="button" id="picker-system" class="text-button">System picker</button><button type="button" id="picker-cancel">Cancel</button><button type="button" id="picker-accept" class="primary">Add files</button></div>
-        <footer class="explorer-statusbar"><p id="picker-status" class="sandbox-status" role="status" aria-live="polite"></p></footer>
+        <footer class="explorer-statusbar"><span id="picker-index-spinner" class="picker-index-spinner" aria-hidden="true" hidden></span><p id="picker-status" class="sandbox-status" role="status" aria-live="polite"></p></footer>
       </dialog>
       <dialog id="sandbox-dialog" class="key-dialog sandbox-dialog" aria-labelledby="sandbox-heading" aria-describedby="sandbox-description">
         <header class="explorer-titlebar">

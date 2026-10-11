@@ -209,6 +209,9 @@ async function initPrivatePreview() {
   previewElement("preview-previous-image").addEventListener("click", () => navigatePrivatePreview(-1));
   previewElement("preview-next-image").addEventListener("click", () => navigatePrivatePreview(1));
   window.addEventListener("message", handlePrivatePreviewMessage);
+  document.addEventListener("contextmenu", (event) => {
+    if (previewWindow.kind === "image") event.preventDefault();
+  }, true);
   // Wheel events inside the opaque frame are handled by its viewer. Cancel
   // browser zoom over the toolbar or loading/error screen as well.
   window.addEventListener("wheel", (event) => {

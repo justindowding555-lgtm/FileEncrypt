@@ -383,6 +383,9 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
   if (media) {
     media.addEventListener("error", fail);
     if (kind === "image") {
+      // Context-menu events stay inside this opaque frame, including menus
+      // opened with the keyboard. Suppress the browser's image actions here.
+      document.addEventListener("contextmenu", (event) => event.preventDefault(), true);
       media.addEventListener("load", loaded);
       if (media.complete) loaded();
       // WebView2 must have native pinch enabled to deliver trackpad gestures.

@@ -32,26 +32,7 @@ pub fn relative_names(
     inputs: &[PathBuf],
     root_hint: Option<&Path>,
 ) -> Result<Vec<String>, CryptoError> {
-    let mut root = root_hint.map(Path::to_path_buf).unwrap_or_else(|| {
-        inputs
-            .first()
-            .and_then(|path| path.parent())
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf()
-    });
-    if inputs.is_empty() {
-        return Err(CryptoError::NotAFile("add at least one file".into()));
-    }
-    if root_hint.is_some() && !inputs.iter().all(|path| path.starts_with(&root)) {
-        return Err(CryptoError::BadEncryptedName);
-    }
-    while !inputs.iter().all(|path| path.starts_with(&root)) {
-        if !root.pop() {
-            return Err(CryptoError::NotAFile(
-                "files must share a filesystem root".into(),
-            ));
-        }
-    }
+    let root = common_root(inputs, root_hint)?;
     inputs
         .iter()
         .map(|path| {
@@ -74,6 +55,62 @@ pub fn relative_names(
             Ok(name)
         })
         .collect()
+}
+
+fn common_root(inputs: &[PathBuf], root_hint: Option<&Path>) -> Result<PathBuf, CryptoError> {
+    let mut root = root_hint.map(Path::to_path_buf).unwrap_or_else(|| {
+        inputs
+            .first()
+            .and_then(|path| path.parent())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    });
+    if inputs.is_empty() {
+        return Err(CryptoError::NotAFile("add at least one file".into()));
+    }
+    if root_hint.is_some() && !inputs.iter().all(|path| path.starts_with(&root)) {
+        return Err(CryptoError::BadEncryptedName);
+    }
+    while !inputs.iter().all(|path| path.starts_with(&root)) {
+        if !root.pop() {
+            return Err(CryptoError::NotAFile(
+                "files must share a filesystem root".into(),
+            ));
+        }
+    }
+    Ok(root)
+}
+
+fn bundle_name(inputs: &[PathBuf], root_hint: Option<&Path>) -> Result<String, CryptoError> {
+    let root = common_root(inputs, root_hint)?;
+    let stem = if root_hint.is_none() && inputs.len() == 1 {
+        inputs[0].file_stem()
+    } else {
+        root.file_name()
+    };
+    let stem = stem
+        .and_then(|name| name.to_str())
+        .unwrap_or("Encrypted files");
+    // Keep the display name within a filename component even for long UTF-8
+    // folder names. This name is metadata; it never selects an output path.
+    let mut end = stem.len().min(200);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = stem[..end].trim_end_matches([' ', '.']);
+    let name = format!(
+        "{}.zip",
+        if stem.is_empty() {
+            "Encrypted files"
+        } else {
+            stem
+        }
+    );
+    Ok(if validate_bundle_name(&name).is_ok() {
+        name
+    } else {
+        "Encrypted files.zip".into()
+    })
 }
 
 fn destination(input: &Path, options: &JobOptions) -> Result<PathBuf, CryptoError> {
@@ -143,6 +180,7 @@ pub fn encrypt_to_zip_with_progress(
         }
     }
     let names = relative_names(inputs, root_hint)?;
+    let display_name = bundle_name(inputs, root_hint)?;
     let mut seen_names = HashSet::new();
     if names
         .iter()
@@ -190,7 +228,7 @@ pub fn encrypt_to_zip_with_progress(
             for source in &held {
                 source.check()?;
             }
-            zip.finish(key, bundle)?;
+            zip.finish(key, bundle, Some(&display_name))?;
             check(progress)
         },
     )?;
@@ -231,7 +269,8 @@ pub fn rotate_zip_with_deletion(
     let source = Source::open(input, options.remove_original)?;
     let mut file = source.file.try_clone()?;
     let entries = archive_read::entries_from_reader(&mut file)?;
-    let authenticated = archive_read::inspect_names_from_reader(&mut file, old_key, &entries)?.1;
+    let info = archive_read::inspect_bundle_from_reader(&mut file, old_key, &entries)?;
+    let authenticated = info.complete;
     drop(file);
     let mut file = std::io::BufReader::new(source.reader()?);
     let output = destination(input, options)?;
@@ -260,7 +299,7 @@ pub fn rotate_zip_with_deletion(
                 })?;
             }
             source.check()?;
-            zip.finish(new_key, bundle)?;
+            zip.finish(new_key, bundle, info.name.as_deref())?;
             check(progress)
         },
     )?;
@@ -282,6 +321,30 @@ pub fn rotate_zip_with_deletion(
 }
 
 pub(crate) const MANIFEST_MAGIC: &[u8; 4] = b"FEB1";
+const NAMED_MANIFEST_MAGIC: &[u8; 4] = b"FEB2";
+const BUNDLE_NAME_SLOT: usize = 512;
+const NAMED_MANIFEST_LEN: usize = 56 + 32 + BUNDLE_NAME_SLOT + 32 + 32;
+
+pub(crate) struct Manifest {
+    pub binding: BundleBinding,
+    pub name: Option<String>,
+}
+
+fn validate_bundle_name(name: &str) -> Result<(), CryptoError> {
+    crypto::validate_relative_name(name)?;
+    if name.contains('/') || !name.ends_with(".zip") {
+        return Err(CryptoError::BadEncryptedName);
+    }
+    Ok(())
+}
+
+fn bundle_name_key(key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut derived = Zeroizing::new([0; 32]);
+    Hkdf::<Sha256>::new(Some(b"FileEncrypt-Bundle-v1"), key)
+        .expand(b"bundle-name", derived.as_mut())
+        .unwrap();
+    derived
+}
 fn manifest_key(key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let mut derived = Zeroizing::new([0; 32]);
     Hkdf::<Sha256>::new(Some(b"FileEncrypt-Bundle-v1"), key)
@@ -303,17 +366,19 @@ pub(crate) fn verify_manifest(
     key: &[u8; 32],
     comment: &[u8],
     entries: &[archive_read::Entry],
-) -> Result<Option<BundleBinding>, CryptoError> {
+) -> Result<Option<Manifest>, CryptoError> {
     if comment.is_empty() {
         return Ok(None);
     }
-    if comment.len() != 88 || &comment[..4] != MANIFEST_MAGIC {
+    let named = comment.len() == NAMED_MANIFEST_LEN && &comment[..4] == NAMED_MANIFEST_MAGIC;
+    if !named && (comment.len() != 88 || &comment[..4] != MANIFEST_MAGIC) {
         return Err(CryptoError::AuthenticationFailed);
     }
+    let mac_start = comment.len() - 32;
     let derived = manifest_key(key);
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(derived.as_slice()).unwrap();
-    mac.update(&comment[..56]);
-    mac.verify_slice(&comment[56..])
+    mac.update(&comment[..mac_start]);
+    mac.verify_slice(&comment[mac_start..])
         .map_err(|_| CryptoError::AuthenticationFailed)?;
     let bundle = BundleBinding {
         id: comment[4..20].try_into().unwrap(),
@@ -324,7 +389,25 @@ pub(crate) fn verify_manifest(
     {
         return Err(CryptoError::AuthenticationFailed);
     }
-    Ok(Some(bundle))
+    let name = if named {
+        let nonce = comment[56..88].try_into().unwrap();
+        let mut slot = Zeroizing::new(comment[88..mac_start].to_vec());
+        crypto::open_sealed(&bundle_name_key(key), nonce, &comment[..56], &mut slot)?;
+        let len = u16::from_be_bytes(slot[..2].try_into().unwrap()) as usize;
+        if len == 0 || len > BUNDLE_NAME_SLOT - 2 || slot[2 + len..].iter().any(|byte| *byte != 0) {
+            return Err(CryptoError::AuthenticationFailed);
+        }
+        let name =
+            std::str::from_utf8(&slot[2..2 + len]).map_err(|_| CryptoError::BadEncryptedName)?;
+        validate_bundle_name(name)?;
+        Some(name.to_owned())
+    } else {
+        None
+    };
+    Ok(Some(Manifest {
+        binding: bundle,
+        name,
+    }))
 }
 struct Entry {
     name: String,
@@ -413,7 +496,12 @@ impl<'a> ZipWriter<'a> {
         });
         Ok(())
     }
-    fn finish(&mut self, key: &[u8; 32], bundle: BundleBinding) -> Result<(), CryptoError> {
+    fn finish(
+        &mut self,
+        key: &[u8; 32],
+        bundle: BundleBinding,
+        name: Option<&str>,
+    ) -> Result<(), CryptoError> {
         let central_offset = self.writer.position;
         let w = &mut self.writer;
         for e in &self.entries {
@@ -451,13 +539,31 @@ impl<'a> ZipWriter<'a> {
         w.write_all(&0u32.to_le_bytes())?;
         w.write_all(&zip64_offset.to_le_bytes())?;
         w.write_all(&1u32.to_le_bytes())?;
-        let mut comment = Vec::with_capacity(88);
-        comment.extend_from_slice(MANIFEST_MAGIC);
+        let mut comment = Vec::with_capacity(if name.is_some() {
+            NAMED_MANIFEST_LEN
+        } else {
+            88
+        });
+        comment.extend_from_slice(if name.is_some() {
+            NAMED_MANIFEST_MAGIC
+        } else {
+            MANIFEST_MAGIC
+        });
         comment.extend_from_slice(&bundle.id);
         comment.extend_from_slice(&bundle.count.to_be_bytes());
         comment.extend_from_slice(&membership(
             self.entries.iter().map(|e| (e.name.clone(), e.size, e.crc)),
         ));
+        if let Some(name) = name {
+            validate_bundle_name(name)?;
+            let mut slot = Zeroizing::new([0; BUNDLE_NAME_SLOT]);
+            slot[..2].copy_from_slice(&(name.len() as u16).to_be_bytes());
+            slot[2..2 + name.len()].copy_from_slice(name.as_bytes());
+            let nonce = crypto::random_key();
+            let sealed = crypto::seal(&bundle_name_key(key), &nonce, &comment, slot.as_slice());
+            comment.extend_from_slice(nonce.as_slice());
+            comment.extend_from_slice(&sealed);
+        }
         let derived = manifest_key(key);
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(derived.as_slice()).unwrap();
         mac.update(&comment);
@@ -660,6 +766,13 @@ mod tests {
         let entries = archive_read::entries(&rotated).unwrap();
         let names = archive_read::inspect_names(&rotated, &new, &entries).unwrap();
         assert_eq!(names, ["child.txt"]);
+        let info = archive_read::inspect_bundle_from_reader(
+            &mut fs::File::open(&rotated).unwrap(),
+            &new,
+            &entries,
+        )
+        .unwrap();
+        assert_eq!(info.name.as_deref(), Some("child.zip"));
         assert!(archive_read::inspect_names(&rotated, &old, &entries).is_err());
         let staged = dir.0.join(&entries[0].name);
         archive_read::extract_entry(&rotated, &entries[0], &staged, None).unwrap();
@@ -690,6 +803,13 @@ mod tests {
                 .unwrap()
                 .path;
         let entries = archive_read::entries(&zipped).unwrap();
+        let info = archive_read::inspect_bundle_from_reader(
+            &mut fs::File::open(&zipped).unwrap(),
+            &key,
+            &entries,
+        )
+        .unwrap();
+        assert_eq!(info.name.as_deref(), Some("selected.zip"));
         assert_eq!(
             archive_read::inspect_names(&zipped, &key, &entries).unwrap(),
             ["nested/only.txt"]
@@ -728,9 +848,112 @@ mod tests {
         assert!(second.exists());
         assert_eq!(fs::read_dir(&second_dir).unwrap().count(), 1);
     }
+
+    #[test]
+    fn bundle_display_names_are_encrypted_authenticated_and_bound_to_the_archive() {
+        let dir = TestDir::new();
+        let root = dir.0.join("Private photos");
+        fs::create_dir(&root).unwrap();
+        let input = root.join("picture.txt");
+        fs::write(&input, b"picture contents").unwrap();
+        let key = [4; 32];
+        let options = JobOptions {
+            overwrite: false,
+            remove_original: false,
+            key_file: None,
+            output_dir: Some(dir.0.join("out")),
+        };
+        let zip =
+            encrypt_to_zip_with_progress(&key, &[input], &options, Some(&root), false, None, None)
+                .unwrap();
+        let entries = archive_read::entries(&zip.path).unwrap();
+        let bytes = fs::read(&zip.path).unwrap();
+        let read = |bytes: &[u8], key: &[u8; 32]| {
+            archive_read::inspect_bundle_from_reader(&mut io::Cursor::new(bytes), key, &entries)
+        };
+        assert_eq!(
+            read(&bytes, &key).unwrap().name.as_deref(),
+            Some("Private photos.zip")
+        );
+        assert!(!bytes
+            .windows(b"Private photos".len())
+            .any(|part| part == b"Private photos"));
+        assert!(read(&bytes, &[5; 32]).is_err());
+        let comment_start = bytes.len() - NAMED_MANIFEST_LEN;
+        for at in [comment_start + 56, comment_start + 88, bytes.len() - 1] {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 1;
+            assert!(read(&damaged, &key).is_err());
+        }
+        // Even a valid membership MAC cannot move a sealed name to a different
+        // bundle identity: the encrypted slot authenticates that identity too.
+        let mut replaced = bytes.clone();
+        replaced[comment_start + 4] ^= 1;
+        let mac_start = replaced.len() - 32;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(manifest_key(&key).as_slice()).unwrap();
+        mac.update(&replaced[comment_start..mac_start]);
+        replaced[mac_start..].copy_from_slice(&mac.finalize().into_bytes());
+        assert!(read(&replaced, &key).is_err());
+    }
+
+    #[test]
+    fn existing_membership_manifests_remain_readable_and_rotate_without_a_name() {
+        let dir = TestDir::new();
+        let input = dir.0.join("source.txt");
+        fs::write(&input, b"source contents").unwrap();
+        let key = [6; 32];
+        let options = JobOptions {
+            overwrite: false,
+            remove_original: false,
+            key_file: None,
+            output_dir: None,
+        };
+        let zip = encrypt_to_zip(&key, &[input], &options).unwrap();
+        let mut bytes = fs::read(&zip.path).unwrap();
+        let comment_start = bytes.len() - NAMED_MANIFEST_LEN;
+        let mut old_comment = bytes[comment_start..comment_start + 56].to_vec();
+        old_comment[..4].copy_from_slice(MANIFEST_MAGIC);
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(manifest_key(&key).as_slice()).unwrap();
+        mac.update(&old_comment);
+        old_comment.extend_from_slice(&mac.finalize().into_bytes());
+        bytes[comment_start - 2..comment_start].copy_from_slice(&88u16.to_le_bytes());
+        bytes.truncate(comment_start);
+        bytes.extend_from_slice(&old_comment);
+        fs::write(&zip.path, bytes).unwrap();
+        let entries = archive_read::entries(&zip.path).unwrap();
+        let info = archive_read::inspect_bundle_from_reader(
+            &mut fs::File::open(&zip.path).unwrap(),
+            &key,
+            &entries,
+        )
+        .unwrap();
+        assert!(info.complete);
+        assert!(info.name.is_none());
+        assert_eq!(info.names, ["source.txt"]);
+        let rotated = rotate_zip_with_progress(&key, &[7; 32], &zip.path, &options, None).unwrap();
+        let entries = archive_read::entries(&rotated).unwrap();
+        let info = archive_read::inspect_bundle_from_reader(
+            &mut fs::File::open(rotated).unwrap(),
+            &[7; 32],
+            &entries,
+        )
+        .unwrap();
+        assert!(info.complete);
+        assert!(info.name.is_none());
+        assert_eq!(info.names, ["source.txt"]);
+    }
     fn strip_manifest(path: &Path) {
         let mut bytes = fs::read(path).unwrap();
-        let eocd = bytes.len() - 110;
+        let eocd = (0..=bytes.len() - 22)
+            .rev()
+            .find(|&at| {
+                &bytes[at..at + 4] == b"PK\x05\x06"
+                    && at
+                        + 22
+                        + u16::from_le_bytes(bytes[at + 20..at + 22].try_into().unwrap()) as usize
+                        == bytes.len()
+            })
+            .unwrap();
         assert_eq!(&bytes[eocd..eocd + 4], b"PK\x05\x06");
         bytes[eocd + 20..eocd + 22].copy_from_slice(&0u16.to_le_bytes());
         bytes.truncate(eocd + 22);
@@ -768,7 +991,7 @@ mod tests {
         };
         let original = encrypt_to_zip(&key, &[left, right], &options).unwrap();
         let bytes = fs::read(&original.path).unwrap();
-        let comment = &bytes[bytes.len() - 88..];
+        let comment = &bytes[bytes.len() - NAMED_MANIFEST_LEN..];
         let entries = archive_read::entries(&original.path).unwrap();
         let e = &entries[0];
         let ciphertext = &bytes[e.data_offset as usize..(e.data_offset + e.size) as usize];
@@ -779,11 +1002,11 @@ mod tests {
                 sink.write_all(ciphertext)?;
                 Ok(())
             })?;
-            zip.finish(&key, binding(1))
+            zip.finish(&key, binding(1), Some("subset.zip"))
         })
         .unwrap();
         let mut rebuilt_bytes = fs::read(&rebuilt).unwrap();
-        let at = rebuilt_bytes.len() - 88;
+        let at = rebuilt_bytes.len() - NAMED_MANIFEST_LEN;
         rebuilt_bytes[at..].copy_from_slice(comment);
         fs::write(&rebuilt, rebuilt_bytes).unwrap();
         let subset = archive_read::entries(&rebuilt).unwrap();
@@ -811,7 +1034,7 @@ mod tests {
                 sink.write_all(&bytes)?;
                 Ok(())
             })?;
-            zip.finish(&key, binding(1))
+            zip.finish(&key, binding(1), None)
         })
         .unwrap();
         strip_manifest(&legacy);

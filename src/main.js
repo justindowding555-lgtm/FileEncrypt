@@ -183,8 +183,7 @@ function updateFileVerification(path) {
     const originalName = status === "verified" ? result?.originalName : null;
     labels.name.textContent = originalName || baseName(path);
     labels.name.title = originalName ? `${originalName} · ${path}` : path;
-    labels.detail.textContent = originalName ? baseName(path)
-      : status === "verified" && /\.zip$/i.test(path) && result.entryCount
+    labels.detail.textContent = status === "verified" && /\.zip$/i.test(path) && result.entryCount
         ? `${result.entryCount} encrypted ${result.entryCount === 1 ? "file" : "files"}` : "";
     labels.detail.hidden = !labels.detail.textContent;
   }
@@ -516,6 +515,7 @@ function selectionActionHint() {
 }
 
 function renderControls() {
+  filePicker.applyActivity();
   const busy = state.busy || state.selectionBusy || emergencyUnlockPending;
   for (const button of fileRemoveButtons) button.disabled = selectionBlocked();
   for (const button of deletionButtons) button.disabled = busy;
@@ -690,7 +690,7 @@ function renderResults(results, operation = state.resultsOperation) {
     const message = document.createElement("div");
     message.className = "result-msg";
     message.textContent = originalName
-      ? `${result.message} · ${result.input}`
+      ? result.message
       : result.output
       ? `${result.message} · ${result.output}`
       : result.message;
@@ -1114,7 +1114,7 @@ const SANDBOX_TYPES = {
 
 function sandboxIcon(kind) {
   const icon = document.createElement("span");
-  const name = ["folder", "lock", "home"].includes(kind) ? kind : SANDBOX_TYPES[kind]?.icon || "file";
+  const name = ["folder", "lock", "home", "indexing"].includes(kind) ? kind : SANDBOX_TYPES[kind]?.icon || "file";
   icon.className = `explorer-type-icon explorer-type-${name}`;
   icon.setAttribute("aria-hidden", "true");
   // Only fixed Lucide symbol names enter markup; file names use textContent.
@@ -1667,6 +1667,7 @@ async function init() {
   $("key-disconnected-icon").innerHTML = EXPLORER_ICONS.unplug;
   try {
     await window.__TAURI__?.event?.listen("file-picker-index-changed", ({ payload }) => filePicker.applyChanges(payload));
+    await window.__TAURI__?.event?.listen("file-picker-warmup-progress", ({ payload }) => filePicker.applyWarmupProgress(payload));
     await window.__TAURI__?.event?.listen("key-status-changed", ({ payload }) => {
       applyStatus(payload, false);
     });
@@ -2026,6 +2027,7 @@ async function init() {
   renderFiles();
   fileVerification.ready = true;
   startAutomaticVerification();
+  filePicker.startWarmup();
 }
 
 async function prepareJob(operation) {

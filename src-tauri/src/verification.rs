@@ -84,13 +84,13 @@ fn authenticate(
                 "The ZIP contains no encrypted files to verify.".into(),
             ));
         }
-        let (_, complete) = archive_read::inspect_names_from_reader(&mut reader, key, &entries)?;
+        let info = archive_read::inspect_bundle_from_reader(&mut reader, key, &entries)?;
         for entry in &entries {
             check(state, revision)?;
             let mut member = archive_read::entry_reader(&mut reader, entry, None)?;
             crypto::verify_named_reader(key, &mut member)?;
         }
-        (entries.len(), complete, None)
+        (entries.len(), info.complete, info.name)
     } else {
         let name = crypto::verify_reader(key, path, &mut reader, &mut io::sink())?;
         (1, true, Some(name))
@@ -228,17 +228,20 @@ mod tests {
         let result = verify(&state, 1, vec![zip.path.display().to_string()]).remove(0);
         assert_eq!(result.state, "verified");
         assert_eq!(result.entry_count, 2);
-        assert!(result.original_name.is_none());
+        let expected_name = format!("{}.zip", dir.0.file_name().unwrap().to_str().unwrap());
+        assert_eq!(
+            result.original_name.as_deref(),
+            Some(expected_name.as_str())
+        );
         assert!(result.complete);
         let entries = archive_read::entries(&zip.path).unwrap();
         let last = &entries[1];
         let mut bytes = fs::read(&zip.path).unwrap();
         bytes[(last.data_offset + last.size - 1) as usize] ^= 1;
         fs::write(&zip.path, bytes).unwrap();
-        assert_eq!(
-            verify(&state, 1, vec![zip.path.display().to_string()])[0].state,
-            "failed"
-        );
+        let damaged = verify(&state, 1, vec![zip.path.display().to_string()]).remove(0);
+        assert_eq!(damaged.state, "failed");
+        assert!(damaged.original_name.is_none());
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), before);
     }
 

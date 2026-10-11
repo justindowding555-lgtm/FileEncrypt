@@ -957,7 +957,7 @@ fn decrypt_named(
     )
 }
 
-fn random_key() -> Zeroizing<[u8; 32]> {
+pub(crate) fn random_key() -> Zeroizing<[u8; 32]> {
     let mut generated = Aes256Gcm::generate_key(OsRng);
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(generated.as_slice());
@@ -988,14 +988,14 @@ fn chunk_nonce(
     Ok(nonce)
 }
 
-fn seal(key: &[u8; 32], nonce: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+pub(crate) fn seal(key: &[u8; 32], nonce: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let mut buf = plaintext.to_vec();
     let tag = Aegis256::<AEGIS_TAG_LEN>::new(key, nonce).encrypt_in_place(&mut buf, aad);
     buf.extend_from_slice(&tag);
     buf
 }
 
-fn open_sealed(
+pub(crate) fn open_sealed(
     key: &[u8; 32],
     nonce: &[u8; 32],
     aad: &[u8],

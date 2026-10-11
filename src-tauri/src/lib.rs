@@ -8,6 +8,7 @@ mod file_guard;
 mod file_picker;
 mod file_selection;
 mod folder_index;
+mod folder_notifications;
 mod key_file;
 mod key_protection;
 mod publication;
@@ -75,6 +76,7 @@ pub fn run() {
             file_picker::browse_file_picker,
             file_picker::classify_file_picker_archives,
             file_picker::classify_file_picker_folders,
+            file_picker::warm_file_picker_folders,
             file_picker::refresh_file_picker_index,
             file_picker::read_file_picker_names,
             file_selection::remember_selected_files,
