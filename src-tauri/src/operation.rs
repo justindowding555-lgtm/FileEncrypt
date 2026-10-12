@@ -90,6 +90,7 @@ impl ShutdownResult for crate::file_picker::PickerWarmup {
         Self {
             processed: 0,
             paused: true,
+            incomplete: 0,
         }
     }
 }

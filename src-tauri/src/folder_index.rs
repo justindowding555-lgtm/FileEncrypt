@@ -378,7 +378,43 @@ impl FolderIndex {
         progress: impl FnMut(usize),
     ) -> PickerWarmup {
         let paused = || busy() || self.foreground.load(Ordering::Acquire) > 0;
-        self.warm_with(paths, ScanBudget::warmup(&paused), &paused, progress)
+        self.warm_continuing_with(paths, ScanBudget::warmup(&paused), &paused, progress)
+    }
+
+    fn warm_continuing_with(
+        &self,
+        paths: Vec<String>,
+        initial_budget: ScanBudget<'_>,
+        paused: &dyn Fn() -> bool,
+        mut progress: impl FnMut(usize),
+    ) -> PickerWarmup {
+        let mut result = self.warm_with(paths.clone(), initial_budget, paused, &mut progress);
+        if result.paused {
+            return result;
+        }
+        // The startup budget is a fast first pass, not the end of indexing.
+        // Finish each remaining folder on this worker with its own scan limit.
+        // Foreground requests still interrupt between filesystem/header reads.
+        for input in paths.into_iter().skip(result.processed) {
+            if paused() {
+                result.paused = true;
+                break;
+            }
+            let mut budget = ScanBudget::background(paused);
+            let folder = self.get_with(input, |input| check_folder_with_budget(input, &mut budget));
+            if paused() || budget.interrupt == Some(ScanInterrupt::Paused) {
+                result.paused = true;
+                break;
+            }
+            if folder.contains_encrypted.is_none() {
+                // A terminal scan limit or unreadable tree is not an empty
+                // folder. Report it separately and continue to other folders.
+                result.incomplete += 1;
+            }
+            result.processed += 1;
+            progress(result.processed);
+        }
+        result
     }
 
     fn warm_with(
@@ -389,17 +425,20 @@ impl FolderIndex {
         mut progress: impl FnMut(usize),
     ) -> PickerWarmup {
         let mut processed = 0;
+        let mut incomplete = 0;
         for input in paths {
             if paused() {
                 return PickerWarmup {
                     processed,
                     paused: true,
+                    incomplete,
                 };
             }
             if budget.checkpoint().is_err() {
                 return PickerWarmup {
                     processed,
                     paused: budget.interrupt == Some(ScanInterrupt::Paused),
+                    incomplete,
                 };
             }
             let result = self.get_with(input, |input| check_folder_with_budget(input, &mut budget));
@@ -415,17 +454,20 @@ impl FolderIndex {
                 return PickerWarmup {
                     processed,
                     paused: true,
+                    incomplete,
                 };
             }
             if budget.interrupt == Some(ScanInterrupt::Budget) {
                 break;
             }
+            incomplete += 1;
             processed += 1;
             progress(processed);
         }
         PickerWarmup {
             processed,
             paused: false,
+            incomplete,
         }
     }
 
@@ -800,6 +842,116 @@ mod tests {
             progress,
             [1, 2],
             "Cached folders also contribute to progress"
+        );
+    }
+
+    #[test]
+    fn background_indexing_finishes_all_16_folders_after_the_first_exhausts_startup_budget() {
+        let dir = TestDir::new();
+        let paths: Vec<_> = (0..16)
+            .map(|n| {
+                let path = dir.0.join(format!("folder-{n}"));
+                fs::create_dir(&path).unwrap();
+                if n == 0 {
+                    for file in 0..4 {
+                        fs::write(path.join(format!("plain-{file}.txt")), b"plain").unwrap();
+                    }
+                } else {
+                    fs::write(path.join("secret.fenc"), b"marker").unwrap();
+                }
+                path.display().to_string()
+            })
+            .collect();
+        let index = monitored_index(&dir.0);
+        let paused = || false;
+        let mut progress = Vec::new();
+        let result = index.warm_continuing_with(
+            paths.clone(),
+            ScanBudget::limited(2, Some(Instant::now() + Duration::from_secs(5)), &paused),
+            &paused,
+            |processed| {
+                assert!(index.work.try_lock().is_ok());
+                progress.push(processed);
+            },
+        );
+        assert_eq!(result.processed, 16);
+        assert_eq!(result.incomplete, 0);
+        assert!(!result.paused);
+        assert_eq!(progress, (1..=16).collect::<Vec<_>>());
+        let entries = lock(&index.index);
+        for (n, input) in paths.iter().enumerate() {
+            let key = normalized(&fs::canonicalize(input).unwrap());
+            assert_eq!(entries.entries[&key].found, Some(n != 0));
+            assert!(entries.entries[&key].checked.is_some());
+        }
+    }
+
+    #[test]
+    fn background_continuation_pauses_and_resumes_after_an_expired_startup_budget() {
+        let dir = TestDir::new();
+        let paths: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|name| {
+                let path = dir.0.join(name);
+                fs::create_dir(&path).unwrap();
+                path.display().to_string()
+            })
+            .collect();
+        let index = monitored_index(&dir.0);
+        let pause = Cell::new(false);
+        let paused = || pause.get();
+        let mut progress = Vec::new();
+        let result = index.warm_continuing_with(
+            paths.clone(),
+            ScanBudget::limited(100, Some(Instant::now() - Duration::from_secs(1)), &paused),
+            &paused,
+            |processed| {
+                progress.push(processed);
+                pause.set(true);
+            },
+        );
+        assert_eq!(result.processed, 1);
+        assert_eq!(result.incomplete, 0);
+        assert!(result.paused);
+        assert_eq!(progress, [1]);
+        let second = normalized(&fs::canonicalize(&paths[1]).unwrap());
+        assert!(!lock(&index.index).entries.contains_key(&second));
+        pause.set(false);
+        progress.clear();
+        let result = index.warm(paths[1..].to_vec(), paused, |processed| {
+            progress.push(processed)
+        });
+        assert_eq!(result.processed, 1);
+        assert!(!result.paused);
+        assert_eq!(progress, [1]);
+        assert_eq!(lock(&index.index).entries[&second].found, Some(false));
+    }
+
+    #[test]
+    fn background_continuation_reports_unreadable_folders_and_checks_later_folders() {
+        let dir = TestDir::new();
+        let readable = dir.0.join("readable");
+        fs::create_dir(&readable).unwrap();
+        fs::write(readable.join("secret.fenc"), b"marker").unwrap();
+        let index = monitored_index(&dir.0);
+        let paused = || false;
+        let mut progress = Vec::new();
+        let result = index.warm_continuing_with(
+            vec![
+                dir.0.join("missing").display().to_string(),
+                readable.display().to_string(),
+            ],
+            ScanBudget::limited(100, Some(Instant::now() - Duration::from_secs(1)), &paused),
+            &paused,
+            |processed| progress.push(processed),
+        );
+        assert_eq!(result.processed, 2);
+        assert_eq!(result.incomplete, 1);
+        assert!(!result.paused);
+        assert_eq!(progress, [1, 2]);
+        assert_eq!(
+            index.get(readable.display().to_string()).contains_encrypted,
+            Some(true)
         );
     }
 

@@ -44,6 +44,7 @@ const savedSelection = { revision: 0, ready: false, pending: true, restoring: fa
 const fileVerification = { ready: false, generation: 0, running: false, entries: new Map(), badges: new Map(), labels: new Map() };
 const archiveClassification = { running: false };
 const selectionMetadata = { ready: false, running: false, entries: new Map() };
+const selectedFileKinds = new Map();
 const KEY_DISCONNECTED_GUIDANCE = "Reconnect your key drive to continue.";
 const KEY_READ_ERROR = "Unable to read the saved key.";
 const MAX_SELECTED_FILES = 10000;
@@ -254,7 +255,7 @@ function updateFileVerification(path) {
   badge.className = `file-verification is-${status}${result?.complete === false && status === "verified" ? " is-partial" : ""}`;
   badge.innerHTML = EXPLORER_ICONS[status] || EXPLORER_ICONS.info;
   badge.title = status === "disconnected" ? "Key disconnected. Reconnect the key to use this file."
-    : unknownArchive ? classification?.state === "unavailable" ? `Archive unavailable: ${classification.error || "Could not inspect this archive."} Use Recheck selected files to retry.` : "Checking archive type."
+    : unknownArchive ? classification?.state === "unavailable" ? `Archive unavailable: ${classification.error || "Could not inspect this archive."} Open file actions to retry.` : "Checking archive type."
     : status === "needsKey" || status === "unencrypted" ? label
     : result?.message ? `${label}: ${result.message}` : label;
   badge.setAttribute("aria-label", badge.title);
@@ -275,8 +276,30 @@ function updateFileVerification(path) {
     const count = status === "verified" && /\.zip$/i.test(path) && result.entryCount
       ? `${result.entryCount} ${result.entryCount === 1 ? "file" : "files"}` : "";
     labels.detail.textContent = [type, typeof metadata?.bytes === "number" ? formatBytes(metadata.bytes) : metadata?.error ? "Size unavailable" : "", count, label].filter(Boolean).join(" · ");
+    if (labels.metadata) labels.metadata.textContent = labels.detail.textContent;
+    if (labels.glyph) {
+      const identity = pathIdentity(path);
+      // Retain only the type icon when authenticated names are cleared.
+      let kind = selectedFileKinds.get(identity) || "file";
+      if (/\.zip$/i.test(path)) kind = "archive";
+      else if (originalName || !encrypted) {
+        kind = /^zip$/i.test(extension) ? "archive"
+          : /^(png|jpe?g|gif|webp|bmp|ico)$/i.test(extension) ? "image"
+          : /^(mp3|wav|ogg|flac|m4a|aac)$/i.test(extension) ? "audio"
+          : /^(mp4|webm|mov|mkv)$/i.test(extension) ? "video"
+          : /^(txt|md|csv|json|html|xml|js|ts|css)$/i.test(extension) ? "text" : "file";
+      }
+      selectedFileKinds.set(identity, kind);
+      labels.glyph.className = `file-glyph file-glyph-${kind}`;
+      labels.glyph.innerHTML = EXPLORER_ICONS[kind];
+    }
     labels.detail.hidden = false;
     labels.detail.classList.toggle("is-verified", status === "verified" && result?.complete !== false);
+    if (labels.retryCheck) {
+      labels.retryCheck.hidden = !["failed", "deferred", "unavailable"].includes(status);
+      labels.retryCheck.textContent = status === "deferred" ? "Finish check" : "Retry check";
+      labels.retryCheck.setAttribute("aria-label", `${labels.retryCheck.textContent} for ${labels.name.textContent}`);
+    }
     if (labels.viewContents) {
       const showContents = status === "verified" && Boolean(result?.entryCount);
       labels.viewContents.hidden = !showContents;
@@ -568,6 +591,8 @@ function applyStatus(status, updatePath) {
   state.keyDisconnected = !state.keyLoaded && (state.emergencyLocked || Boolean(status.startupKeyUnavailable));
   state.keyHasFile = state.keyLoaded && Boolean(status.keyPath);
   state.sandboxAvailable = state.keyHasFile && Boolean(status.sandboxAvailable);
+  if (sandbox.closingPresentation && (keyRevisionChanged || !state.sandboxAvailable
+      || state.keyFingerprint !== sandbox.closingPresentation.fingerprint)) clearSandboxPresentation();
   filePicker.applyStatus();
   for (const path of fileVerification.badges.keys()) updateFileVerification(path);
   if (sandbox.paths.length && (!state.sandboxAvailable || state.keyFingerprint !== sandbox.fingerprint)) {
@@ -799,8 +824,8 @@ function selectionActionHint() {
   if (counts.verified) parts.push(`${files(counts.verified)} verified and ready to view or decrypt.`);
   if (counts.pending) parts.push(`${files(counts.pending)} awaiting verification.`);
   if (counts.failed) parts.push(`${files(counts.failed)} failed verification.`);
-  if (counts.unavailable) parts.push(`${files(counts.unavailable)} could not be inspected. Recheck to retry.`);
-  if (counts.deferred) parts.push(`${files(counts.deferred)} exceeded the automatic verification budget. Use Verify for a foreground check.`);
+  if (counts.unavailable) parts.push(`${files(counts.unavailable)} could not be inspected. Retry from file actions.`);
+  if (counts.deferred) parts.push(`${files(counts.deferred)} exceeded the automatic verification budget. Finish the check from file actions.`);
   return parts.join(" ");
 }
 
@@ -818,7 +843,6 @@ function renderControls() {
   $("encrypt").hidden = ciphertextOnly;
   $("view-sandbox").hidden = encryptedCount === 0;
   $("decrypt").hidden = encryptedCount === 0;
-  $("verify").hidden = encryptedCount === 0;
   $("encrypt").classList.toggle("primary", !ciphertextOnly);
   $("view-sandbox").classList.toggle("primary", ciphertextOnly && state.sandboxAvailable);
   $("decrypt").classList.toggle("primary", ciphertextOnly && !state.sandboxAvailable);
@@ -844,7 +868,6 @@ function renderControls() {
   $("browse-load").classList.toggle("primary", state.keyDisconnected);
   $("encrypt").disabled = blocked || encryptCount === 0;
   $("decrypt").disabled = blocked || encryptedCount === 0;
-  $("verify").disabled = blocked;
   $("view-sandbox").disabled = blocked || !state.sandboxAvailable || encryptedCount === 0;
   $("view-sandbox").title = state.sandboxAvailable
     ? "View without saving decrypted files; the key file must stay readable."
@@ -853,8 +876,9 @@ function renderControls() {
       : "Load a saved key file to use the sandbox. Session-only keys cannot keep it active.";
   $("add-files").disabled = selectionBlocked();
   $("add-folder").disabled = selectionBlocked();
+  $("file-empty").setAttribute("aria-disabled", String(selectionBlocked()));
+  $("file-empty").tabIndex = selectionBlocked() ? -1 : 0;
   $("clear-files").disabled = selectionBlocked() || noFiles;
-  $("recheck-files").disabled = busy || noFiles;
   $("retry-selection-memory").hidden = !savedSelection.saveFailed;
   $("retry-selection-memory").disabled = savedSelection.writing || state.shuttingDown;
   $("generate").disabled = busy;
@@ -926,6 +950,7 @@ function renderFiles() {
   ensureFileMenuListeners();
   if (archiveContentsRequest && !state.fileSet.has(pathIdentity(archiveContentsRequest.path))) closeArchiveContents();
   for (const path of selectionMetadata.entries.keys()) if (!state.fileSet.has(pathIdentity(path))) selectionMetadata.entries.delete(path);
+  for (const identity of selectedFileKinds.keys()) if (!state.fileSet.has(identity)) selectedFileKinds.delete(identity);
   const empty = $("file-empty");
   empty.hidden = state.files.length > 0;
   $("selection-area").classList.toggle("has-files", state.files.length > 0);
@@ -944,7 +969,11 @@ function renderFiles() {
     const badge = document.createElement("span");
     badge.setAttribute("role", "img");
     heading.append(badge, name);
-    text.append(heading);
+    const metadata = document.createElement("div");
+    metadata.className = "file-metadata";
+    const glyph = document.createElement("span");
+    glyph.setAttribute("aria-hidden", "true");
+    text.append(heading, metadata, glyph);
 
     const actions = document.createElement("div");
     actions.className = "file-actions";
@@ -964,7 +993,7 @@ function renderFiles() {
     const detail = document.createElement("div");
     detail.className = "file-detail";
     detail.hidden = true;
-    const labels = { name, detail, menuButton, panel };
+    const labels = { name, detail, menuButton, panel, metadata, glyph };
     fileVerification.labels.set(path, labels);
     fileVerification.badges.set(path, badge);
     panel.append(detail);
@@ -984,6 +1013,16 @@ function renderFiles() {
       archiveViewButtons.push(viewContents);
       panel.append(viewContents);
     }
+
+    const retryCheck = document.createElement("button");
+    retryCheck.type = "button";
+    retryCheck.className = "text-button file-menu-contents";
+    retryCheck.hidden = true;
+    retryCheck.disabled = selectionBlocked();
+    retryCheck.addEventListener("click", () => retryFileCheck(path));
+    labels.retryCheck = retryCheck;
+    archiveViewButtons.push(retryCheck);
+    panel.append(retryCheck);
 
     const remove = document.createElement("button");
     remove.type = "button";
@@ -1504,6 +1543,7 @@ const sandbox = {
   history: [{ folder: "", category: "" }], historyIndex: 0,
   selectedKey: null, openedItemId: null, contextEntry: null, hiddenClosures: 0,
   searchTimer: null, sortedEntries: null, visibleEntries: null, rootLinks: [],
+  closingPresentation: null,
 };
 const sandboxNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const sandboxRootCollator = new Intl.Collator(undefined, { numeric: true });
@@ -1884,8 +1924,17 @@ async function viewSandboxFile(item) {
   }
 }
 
-function resetSandbox() {
+function clearSandboxPresentation() {
+  sandbox.closingPresentation = null;
+  $("sandbox-search").value = "";
+  renderSandboxExplorer();
+  $("sandbox-warnings").textContent = "";
+  $("sandbox-status").textContent = "";
+}
+
+function resetSandbox({ preservePresentation = false } = {}) {
   const sessionId = sandbox.sessionId;
+  sandbox.closingPresentation = null;
   sandbox.generation++;
   sandbox.selection++;
   sandbox.sessionId = null;
@@ -1907,7 +1956,6 @@ function resetSandbox() {
   sandbox.folder = sandbox.category = sandbox.query = "";
   sandbox.history = [{ folder: "", category: "" }];
   sandbox.historyIndex = 0;
-  $("sandbox-search").value = "";
   hideSandboxContextMenu();
   sandbox.contextAnchor = null;
   if ($("sandbox-properties").open) $("sandbox-properties").close();
@@ -1916,10 +1964,38 @@ function resetSandbox() {
   cancelSandboxRecovery();
   clearTimeout(sandbox.timer);
   sandbox.timer = null;
-  renderSandboxExplorer();
-  $("sandbox-warnings").textContent = "";
-  $("sandbox-status").textContent = "";
+  if (!preservePresentation) clearSandboxPresentation();
   if (sessionId) invoke("close_sandbox", { sessionId }).catch(() => {});
+}
+
+function finishSandboxClose() {
+  const dialog = $("sandbox-dialog");
+  const fingerprint = sandbox.fingerprint;
+  const animations = dialog.getAnimations?.().filter((animation) =>
+    ["opacity", "transform", "display", "overlay"].includes(animation.transitionProperty)) || [];
+  const preservePresentation = animations.length > 0 && state.sandboxAvailable
+    && !state.emergencyLocked && state.keyFingerprint === fingerprint;
+  // Revoke access and invalidate pending reads immediately. A voluntary close
+  // retains only the inert presentation until the exit transitions finish.
+  resetSandbox({ preservePresentation });
+  if (preservePresentation) {
+    const presentation = { fingerprint };
+    sandbox.closingPresentation = presentation;
+    Promise.allSettled(animations.map((animation) => animation.finished)).then(() => {
+      if (sandbox.closingPresentation === presentation) clearSandboxPresentation();
+    });
+  }
+}
+
+function closeSandbox() {
+  const dialog = $("sandbox-dialog");
+  if (!dialog.open) return;
+  // Native close events are queued. Handle this close now and consume its
+  // eventual event so it cannot clear a viewer that has already reopened.
+  sandbox.hiddenClosures++;
+  dialog.close();
+  finishSandboxClose();
+  $("view-sandbox").focus();
 }
 
 function lockSandbox(message = "Sandbox locked because key-file access was lost or changed.", canResume = true) {
@@ -2364,19 +2440,10 @@ async function init() {
     renderFiles();
     $("add-files").focus();
   });
-  $("recheck-files").addEventListener("click", () => {
-    if (state.busy || state.selectionBusy) return;
-    selectionMetadata.entries.clear();
-    loadSelectionMetadata();
-    queueFileVerification(state.files.filter((path) => /\.fenc$/i.test(path)), true);
-    for (const path of state.files) if (/\.zip$/i.test(path)) fileVerification.entries.delete(path);
-    classifySelectedArchives(true);
-  });
   $("retry-selection-memory").addEventListener("click", async () => { clearAlert(); await flushSelectedFiles(); });
 
   $("encrypt").addEventListener("click", () => prepareJob("encrypt"));
   $("decrypt").addEventListener("click", () => prepareJob("decrypt"));
-  $("verify").addEventListener("click", () => prepareJob("verify"));
   $("view-sandbox").addEventListener("click", openSandbox);
   $("sandbox-home").addEventListener("click", () => navigateSandbox());
   $("sandbox-reset-filter").addEventListener("click", () => navigateSandbox());
@@ -2461,13 +2528,18 @@ async function init() {
       : Math.max(0, Math.min(sandbox.buttons.length - 1, index + delta));
     sandbox.buttons[next]?.focus();
   });
-  $("close-sandbox").addEventListener("click", () => $("sandbox-dialog").close());
+  $("close-sandbox").addEventListener("click", closeSandbox);
+  $("sandbox-dialog").addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeSandbox();
+  });
   $("sandbox-dialog").addEventListener("close", () => {
     if (sandbox.hiddenClosures) {
       sandbox.hiddenClosures--;
       return;
     }
-    resetSandbox();
+    if ($("sandbox-dialog").open) return;
+    finishSandboxClose();
     $("view-sandbox").focus();
   });
   window.addEventListener("pagehide", () => { void flushSelectedFiles(); resetSandbox(); });
@@ -2527,9 +2599,25 @@ async function init() {
   filePicker.startWarmup();
 }
 
-async function prepareJob(operation) {
+async function retryFileCheck(path) {
+  if (selectionBlocked() || !state.fileSet.has(pathIdentity(path))) return;
+  closeFileMenu();
+  if (fileVerification.entries.get(path)?.state === "deferred") return prepareJob("verify", [path]);
+  selectionMetadata.entries.delete(path);
+  loadSelectionMetadata();
+  if (/\.zip$/i.test(path)) {
+    state.archiveClasses.delete(pathIdentity(path));
+    fileVerification.entries.delete(path);
+    updateFileVerification(path);
+    return classifySelectedArchives();
+  }
+  queueFileVerification([path], true);
+}
+
+async function prepareJob(operation, selectedPaths = null) {
   if (selectionBlocked() || !state.keyLoaded) return;
-  const paths = operation === "encrypt" ? state.files.filter(readyToEncrypt) : state.files.filter(encryptedCandidate);
+  const selection = selectedPaths === null ? state.files : selectedPaths.filter((path) => state.fileSet.has(pathIdentity(path)));
+  const paths = selection.filter(operation === "encrypt" ? readyToEncrypt : encryptedCandidate);
   if (!paths.length) return;
   invalidatePreview();
   const revision = state.planRevision;

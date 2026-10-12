@@ -70,7 +70,7 @@ impl Seek for CheckedReader<'_> {
     }
 }
 
-const AUTO_BUDGET: &str = "Automatic verification reached its 2-second/256-MiB work budget. Use Verify for a foreground check.";
+const AUTO_BUDGET: &str = "Automatic verification reached its 2-second/256-MiB work budget. Open file actions and choose Finish check.";
 struct VerificationBudget<'a> {
     state: &'a AppState,
     revision: u64,

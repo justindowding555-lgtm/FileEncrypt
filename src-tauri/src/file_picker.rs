@@ -27,6 +27,7 @@ pub(crate) enum ScanInterrupt {
 pub(crate) struct ScanBudget<'a> {
     remaining: usize,
     deadline: Option<Instant>,
+    count_archive_headers: bool,
     paused: &'a dyn Fn() -> bool,
     pub(crate) interrupt: Option<ScanInterrupt>,
 }
@@ -40,6 +41,12 @@ impl<'a> ScanBudget<'a> {
         )
     }
 
+    pub(crate) fn background(paused: &'a dyn Fn() -> bool) -> Self {
+        let mut budget = Self::limited(MAX_FOLDER_SCAN_ENTRIES, None, paused);
+        budget.count_archive_headers = true;
+        budget
+    }
+
     pub(crate) fn limited(
         remaining: usize,
         deadline: Option<Instant>,
@@ -48,6 +55,7 @@ impl<'a> ScanBudget<'a> {
         Self {
             remaining,
             deadline,
+            count_archive_headers: deadline.is_some(),
             paused,
             interrupt: None,
         }
@@ -91,6 +99,7 @@ impl<'a> ScanBudget<'a> {
 pub struct PickerWarmup {
     pub(crate) processed: usize,
     pub(crate) paused: bool,
+    pub(crate) incomplete: usize,
 }
 
 #[derive(Clone, Serialize)]
@@ -215,9 +224,9 @@ fn scan_folder(path: &Path, budget: &mut ScanBudget<'_>) -> Result<bool, String>
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
             {
                 match encrypted_archive_with(&path, || {
-                    // Foreground scans keep the original directory-entry
-                    // budget. Warm-up also bounds archive header work.
-                    if budget.deadline.is_some() {
+                    // Background scans also bound archive header work, even
+                    // after the short startup time budget has expired.
+                    if budget.count_archive_headers {
                         budget.step()
                     } else {
                         budget.checkpoint()
@@ -567,7 +576,7 @@ pub async fn warm_file_picker_folders(
         let index = app.state::<crate::folder_index::FolderIndex>();
         let result = index.warm(
             paths,
-            || state.running.load(Ordering::Acquire),
+            || state.running.load(Ordering::Acquire) || state.shutting_down.load(Ordering::Acquire),
             |processed| {
                 let _ = app.emit_to(
                     "main",
@@ -709,6 +718,17 @@ mod tests {
         let result = check_folder_with_budget(folder.display().to_string(), &mut budget);
         assert_eq!(result.contains_encrypted, None);
         assert!(result.error.is_some());
+        let mut background = ScanBudget::background(&|| false);
+        background.remaining = 3;
+        let result = check_folder_with_budget(folder.display().to_string(), &mut background);
+        assert_eq!(result.contains_encrypted, None);
+        assert_eq!(background.interrupt, Some(ScanInterrupt::Budget));
+        let mut background = ScanBudget::background(&|| false);
+        assert_eq!(
+            check_folder_with_budget(folder.display().to_string(), &mut background)
+                .contains_encrypted,
+            Some(true)
+        );
         assert_eq!(
             check_folder(folder.display().to_string()).contains_encrypted,
             Some(true)

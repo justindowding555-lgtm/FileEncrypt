@@ -17,7 +17,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     query: "", encryptedOnly: false, sort: "name", view: "details", error: "", selectionMessage: "", anchor: null, rows: new Map(), resolve: null };
   let keyRevision = null, keyLoaded = false, keyFingerprint = null;
   const warmup = { started: false, running: false, done: false, folders: null, processed: 0, activity: 0,
-    request: 0, requestOffset: 0, progress: 0 };
+    request: 0, requestOffset: 0, progress: 0, incomplete: 0 };
   const headerProgress = { signature: "", dismissed: false, timer: null };
   let indexingPaused = false;
   const virtual = { entries: [], start: -1, end: -1, columns: 1, stride: 56, width: 0 };
@@ -101,11 +101,13 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     const total = warmup.folders?.length || 0;
     const finished = warmup.progress;
     const paused = busyIndexing() && finished < total;
-    const signature = `${finished}/${total}:${paused}:${warmup.started}:${warmup.done}`;
+    const signature = `${finished}/${total}:${paused}:${warmup.started}:${warmup.done}:${warmup.incomplete}`;
     if (signature === headerProgress.signature) return;
     headerProgress.signature = signature;
     const progress = document.getElementById("indexing-progress-bar");
-    const complete = warmup.done && warmup.folders !== null && finished === total;
+    const complete = warmup.done && warmup.folders !== null && finished === total && !warmup.incomplete;
+    const deferred = warmup.done && finished < total;
+    const incomplete = warmup.done && warmup.incomplete > 0;
     if (complete && headerProgress.timer === null && !headerProgress.dismissed) {
       headerProgress.timer = setTimeout(() => {
         headerProgress.dismissed = true;
@@ -114,9 +116,9 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       }, 2500);
     }
     element.classList.toggle("is-complete", complete);
-    progress.hidden = complete;
+    progress.hidden = complete || deferred || incomplete;
     const description = complete ? "Indexing complete" : total ? `${finished} of ${total} items checked${paused ? "; paused during file processing"
-      : warmup.done && finished < total ? "; remaining checks run when browsing" : ""}`
+      : deferred ? "; remaining checks run when browsing" : ""}${warmup.incomplete ? `; ${warmup.incomplete} ${warmup.incomplete === 1 ? "folder" : "folders"} could not be fully checked. Browse them to retry.` : ""}`
       : warmup.done ? "No startup folders to index" : warmup.started ? "Preparing indexing" : "Waiting to index";
     progress.setAttribute("aria-valuemax", String(total || 1));
     progress.setAttribute("aria-valuenow", String(finished));
@@ -124,8 +126,9 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     element.title = complete ? description : `Indexing: ${description}`;
     document.getElementById("indexing-progress-fill").style.width = `${total ? 100 * finished / total : 0}%`;
     const count = document.getElementById("indexing-progress-count");
-    count.textContent = complete ? "Indexing complete" : `${finished} / ${total}`;
-    count.setAttribute("aria-hidden", String(!complete));
+    count.textContent = complete ? "Indexing complete" : incomplete ? `Indexing finished (${warmup.incomplete} incomplete)`
+      : deferred ? `Indexing deferred (${finished} / ${total})` : `${finished} / ${total}`;
+    count.setAttribute("aria-hidden", String(!complete && !deferred && !incomplete));
   }
 
   function applyWarmupProgress(payload) {
@@ -167,11 +170,13 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       warmup.progress = warmup.processed;
       renderIndexProgress();
       const result = await invoke("warm_file_picker_folders", { paths, requestId });
-      warmup.processed += Math.max(0, Math.min(paths.length, Number(result.processed) || 0));
+      const processed = Math.max(0, Math.min(paths.length, Number(result.processed) || 0));
+      warmup.processed += processed;
+      warmup.incomplete += Math.max(0, Math.min(processed, Number(result.incomplete) || 0));
       warmup.progress = warmup.processed;
       paused = result.paused;
-      // A budget-limited warm-up defers the rest to browsing. Only foreground
-      // interruptions resume; never loop repeatedly over an oversized tree.
+      // The backend continues past the startup budget. Only foreground
+      // interruptions resume here; do not repeatedly retry terminal failures.
       warmup.done = !paused || warmup.processed >= warmup.folders.length;
     } catch {
       warmup.done = true; // Unavailable startup folders must not block launch.

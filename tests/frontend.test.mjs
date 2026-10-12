@@ -99,8 +99,11 @@ test("added encrypted files and folder ZIPs verify with an icon before the filen
   const rows = ui.refs.get("file-list").children;
   const heading = rows[0].children[0].children[0];
   assert.match(heading.children[0].className, /is-checking/);
+  assert.match(rows[0].children[0].children[2].className, /file-glyph-file/);
+  assert.match(rows[1].children[0].children[2].className, /file-glyph-archive/);
+  assert.equal(rows[1].children[0].children[2].innerHTML, ui.evaluate('EXPLORER_ICONS.archive'));
   assert.equal(heading.children[1].textContent, "one.fenc");
-  assert.equal(rows[0].children[0].children.length, 1);
+  assert.equal(rows[0].children[0].children.length, 3);
   assert.equal(filePanel(rows[0]).hidden, true);
   assert.equal(rows[2].children[0].children[0].children.length, 2);
   assert.match(rows[2].children[0].children[0].children[0].className, /is-unencrypted/);
@@ -115,14 +118,17 @@ test("added encrypted files and folder ZIPs verify with an icon before the filen
   assert.equal(ui.refs.get("action-hint").textContent, "1 file ready to encrypt. 2 files verified and ready to view or decrypt.");
   assert.equal(heading.children[1].textContent, "private notes.txt");
   assert.match(fileDetail(rows[0]).textContent, /TXT file · Verified/);
+  assert.equal(rows[0].children[0].children[1].textContent, fileDetail(rows[0]).textContent);
+  assert.match(rows[0].children[0].children[2].className, /file-glyph-text/);
   assert.equal(fileMenuButton(rows[0]).attributes.get("aria-label"), "Actions for private notes.txt");
   assert.match(fileMenuButton(rows[0]).innerHTML, /<circle/);
   assert.equal(heading.children[1].title, "private notes.txt · C:/folder/one.fenc");
   assert.equal(fileDetail(rows[1]).textContent, "ZIP file · 2 files · Verified");
+  assert.match(rows[1].children[0].children[2].className, /file-glyph-archive/);
   assert.equal(rows[1].children[0].children[0].children[1].textContent, "Photos.zip");
   assert.equal(rows[1].children[0].children[0].children[1].title, "Photos.zip · C:/folder/bundle.zip");
   assert.equal(ui.refs.get("result-summary").textContent, "1 succeeded, 0 failed");
-  assert.equal(ui.refs.get("verify").disabled, false);
+  assert.equal(ui.evaluate('fileVerification.labels.get("C:/folder/one.fenc").retryCheck.hidden'), true);
   assert.doesNotMatch(fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8"), /Expected result/);
 });
 
@@ -171,13 +177,21 @@ test("ZIP encryption selects the shared archive once and does not re-add removed
 
 test("verified original filenames clear on key loss and stay hidden for failed verification", () => {
   const ui = fixture();
-  ui.evaluate('state.keyLoaded=true; state.keyFingerprint="1234"; state.keyRevision=1; addSelectedFiles(["C:/opaque.fenc"]); fileVerification.entries.set("C:/opaque.fenc",{state:"verified",originalName:"secret.txt"}); updateFileVerification("C:/opaque.fenc")');
+  ui.evaluate('state.keyLoaded=true; state.keyFingerprint="1234"; state.keyRevision=1; state.archiveClasses.set(pathIdentity("C:/bundle.zip"),{state:"recognized"}); addSelectedFiles(["C:/opaque.fenc","C:/bundle.zip","C:/plain.zip"]); fileVerification.entries.set("C:/opaque.fenc",{state:"verified",originalName:"secret.txt"}); updateFileVerification("C:/opaque.fenc"); fileVerification.entries.set("C:/bundle.zip",{state:"verified",originalName:"private.zip"}); updateFileVerification("C:/bundle.zip")');
   const row = ui.refs.get("file-list").children[0];
+  const glyphs = ui.refs.get("file-list").children.map((item) => item.children[0].children[2]);
+  const icons = glyphs.map((glyph) => glyph.innerHTML);
+  assert.match(glyphs[0].className, /file-glyph-text/);
+  assert.match(glyphs[1].className, /file-glyph-archive/);
+  assert.match(glyphs[2].className, /file-glyph-archive/);
   const name = row.children[0].children[0].children[1];
   const detail = fileDetail(row);
   assert.equal(name.textContent, "secret.txt");
   ui.evaluate('applyStatus({keyLoaded:false,startupKeyUnavailable:true,fingerprint:null,keyRevision:2},false)');
   assert.equal(name.textContent, "opaque.fenc");
+  assert.match(row.children[0].children[1].textContent, /Encrypted file/);
+  assert.deepEqual(glyphs.map((glyph) => glyph.innerHTML), icons);
+  assert.match(row.children[0].children[2].className, /file-glyph-text/);
   assert.equal(name.title, "C:/opaque.fenc");
   assert.match(detail.textContent, /Encrypted file · Key disconnected/);
   assert.doesNotMatch(detail.textContent, /secret|TXT/);
@@ -185,6 +199,11 @@ test("verified original filenames clear on key loss and stay hidden for failed v
   assert.equal(name.textContent, "opaque.fenc");
   assert.match(detail.textContent, /Encrypted file · Verification failed/);
   assert.doesNotMatch(detail.textContent, /untrusted|TXT/);
+  assert.deepEqual(glyphs.map((glyph) => glyph.innerHTML), icons);
+  ui.evaluate('renderFiles()');
+  assert.deepEqual(ui.refs.get("file-list").children.map((item) => item.children[0].children[2].innerHTML), icons);
+  ui.evaluate('state.files=[]; state.fileSet.clear(); renderFiles()');
+  assert.equal(ui.evaluate('selectedFileKinds.size'), 0);
 });
 
 test("automatic verification handles large selections in bounded batches", async () => {
@@ -884,8 +903,38 @@ test("an unavailable startup folder falls back to Home and budget-limited work i
   await settle();
   assert.equal(warms, 1);
   assert.equal(ui.refs.get("indexing-progress").hidden, false);
-  assert.equal(ui.refs.get("indexing-progress-count").textContent, "0 / 1", "Budget-limited work must preserve partial progress");
+  assert.equal(ui.refs.get("indexing-progress-count").textContent, "Indexing deferred (0 / 1)", "Stopped work must not look like a running index");
+  assert.equal(ui.refs.get("indexing-progress-bar").hidden, true);
   assert.match(ui.refs.get("indexing-progress-bar").attributes.get("aria-valuetext"), /remaining checks run when browsing/);
+});
+
+test("background indexing keeps incomplete results across pauses and does not report false completion", async () => {
+  const requests = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/likely", ["a", "b", "c"].map((name) => pickerEntry(`C:/likely/${name}`, { folder: true })));
+    if (command === "warm_file_picker_folders") return new Promise((resolve) => requests.push({ args, resolve }));
+  });
+  ui.evaluate("filePicker.startWarmup()");
+  await settle();
+  ui.evaluate("state.busy=true; renderControls()");
+  requests[0].resolve({ processed: 1, paused: true, incomplete: 1 });
+  await settle();
+  assert.equal(ui.refs.get("indexing-progress-count").textContent, "1 / 3");
+  assert.equal(ui.timers.size, 0);
+  ui.evaluate("state.busy=false; renderControls()");
+  await settle();
+  assert.deepEqual([...requests[1].args.paths], ["C:/likely/b", "C:/likely/c"]);
+  requests[1].resolve({ processed: 2, paused: false, incomplete: 0 });
+  await settle();
+  const count = ui.refs.get("indexing-progress-count");
+  assert.equal(count.textContent, "Indexing finished (1 incomplete)");
+  assert.equal(count.attributes.get("aria-hidden"), "false");
+  assert.equal(ui.refs.get("indexing-progress-bar").hidden, true);
+  assert.match(ui.refs.get("indexing-progress").title, /3 of 3 items checked; 1 folder could not be fully checked/);
+  assert.equal(ui.timers.size, 0, "Incomplete indexing must keep its explanation visible");
+  ui.evaluate("renderControls(); renderControls()");
+  await settle();
+  assert.equal(requests.length, 2, "Terminal failures must not be retried in a loop");
 });
 
 test("startup warm-up yields to an opened picker without delaying its directory read", async () => {
@@ -2253,6 +2302,130 @@ test("a delayed close event from hiding the sandbox cannot clear a restored view
   assert.equal(ui.evaluate("sandbox.hiddenClosures"), 0);
   assert.equal(ui.evaluate("sandbox.sessionId"), "2");
   assert.equal(ui.evaluate("sandbox.openedItemId"), 1);
+  ui.evaluate("resetSandbox()");
+});
+
+test("closing the sandbox revokes access immediately and keeps its layout until exit finishes", async () => {
+  const { ui, calls } = await recoveryFixture();
+  let finishOpacity, finishTransform;
+  const opacity = new Promise((resolve) => { finishOpacity = resolve; });
+  const transform = new Promise((resolve) => { finishTransform = resolve; });
+  ui.refs.get("sandbox-dialog").getAnimations = () => [
+    { transitionProperty: "opacity", finished: opacity },
+    { transitionProperty: "transform", finished: transform },
+  ];
+  const rows = ui.refs.get("sandbox-list").children;
+  ui.refs.get("close-sandbox").handlers.get("click")();
+  assert.equal(ui.refs.get("sandbox-dialog").open, false);
+  assert.equal(ui.evaluate("sandbox.sessionId"), null);
+  assert.equal(ui.evaluate("sandbox.items.length"), 0);
+  assert.equal(ui.evaluate("sandbox.recovery"), null);
+  assert.equal(ui.timers.size, 0);
+  assert.equal(ui.refs.get("sandbox-list").children, rows);
+  assert.ok(calls.some(({ command, args }) => command === "close_sandbox" && args.sessionId === "1"));
+  finishOpacity();
+  await settle();
+  assert.equal(ui.refs.get("sandbox-list").children, rows);
+  finishTransform();
+  await settle();
+  assert.equal(ui.refs.get("sandbox-list").children.length, 0);
+  assert.equal(ui.evaluate("sandbox.closingPresentation"), null);
+});
+
+test("Escape closes the sandbox immediately and keeps the presentation until exit finishes", async () => {
+  const { ui, calls } = await recoveryFixture();
+  let finish;
+  const finished = new Promise((resolve) => { finish = resolve; });
+  ui.refs.get("sandbox-dialog").getAnimations = () => [{ transitionProperty: "transform", finished }];
+  let prevented = false;
+  ui.refs.get("sandbox-dialog").handlers.get("cancel")({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(ui.refs.get("sandbox-dialog").open, false);
+  assert.equal(ui.evaluate("sandbox.sessionId"), null);
+  assert.equal(ui.refs.get("sandbox-list").children.length, 2);
+  assert.ok(calls.some(({ command, args }) => command === "close_sandbox" && args.sessionId === "1"));
+  finish();
+  await settle();
+  assert.equal(ui.refs.get("sandbox-list").children.length, 0);
+});
+
+test("key loss or replacement clears a closing sandbox before its animation finishes", async () => {
+  for (const status of [disconnectedKeyStatus, { ...savedKeyStatus, fingerprint: "different-key" },
+    { ...disconnectedKeyStatus, emergencyLocked: true }, savedKeyStatus]) {
+    const { ui, change } = await recoveryFixture();
+    let finish;
+    const finished = new Promise((resolve) => { finish = resolve; });
+    ui.refs.get("sandbox-dialog").getAnimations = () => [{ transitionProperty: "transform", finished }];
+    ui.refs.get("close-sandbox").handlers.get("click")();
+    assert.equal(ui.refs.get("sandbox-list").children.length, 2);
+    change({ ...status, keyRevision: 2 });
+    assert.equal(ui.refs.get("sandbox-list").children.length, 0);
+    assert.equal(ui.refs.get("sandbox-folders").children.length, 0);
+    assert.equal(ui.refs.get("sandbox-search").value, "");
+    assert.equal(ui.evaluate("sandbox.closingPresentation"), null);
+    assert.equal(ui.evaluate("sandbox.recovery"), null);
+    finish();
+    await settle();
+    assert.equal(ui.refs.get("sandbox-list").children.length, 0);
+  }
+});
+
+test("finishing or cancelling an old close animation cannot erase a reopened sandbox", async () => {
+  for (const cancel of [false, true]) {
+    const { ui } = await recoveryFixture();
+    let finish, reject;
+    const finished = new Promise((resolve, fail) => { finish = resolve; reject = fail; });
+    ui.refs.get("sandbox-dialog").getAnimations = () => [{ transitionProperty: "transform", finished }];
+    ui.refs.get("close-sandbox").handlers.get("click")();
+    await ui.evaluate("openSandbox()");
+    const rows = ui.refs.get("sandbox-list").children;
+    if (cancel) reject(new Error("Transition cancelled"));
+    else finish();
+    await settle();
+    assert.equal(ui.refs.get("sandbox-dialog").open, true);
+    assert.equal(ui.evaluate("sandbox.sessionId"), "2");
+    assert.equal(ui.refs.get("sandbox-list").children, rows);
+    assert.equal(rows.length, 2);
+    ui.evaluate("resetSandbox()");
+  }
+});
+
+test("a queued voluntary close event cannot reset a sandbox that already reopened", async () => {
+  const { ui, calls } = await recoveryFixture();
+  const dialog = ui.refs.get("sandbox-dialog");
+  const closed = dialog.handlers.get("close");
+  dialog.close = function () { this.open = false; };
+  ui.refs.get("close-sandbox").handlers.get("click")();
+  assert.equal(ui.evaluate("sandbox.sessionId"), null, "Revocation must not wait for the native close event");
+  assert.ok(calls.some(({ command, args }) => command === "close_sandbox" && args.sessionId === "1"));
+  await ui.evaluate("openSandbox()");
+  closed();
+  assert.equal(ui.evaluate("sandbox.sessionId"), "2");
+  assert.equal(ui.refs.get("sandbox-list").children.length, 2);
+  ui.evaluate("resetSandbox()");
+});
+
+test("a sandbox without exit transitions clears immediately even with unrelated animations", async () => {
+  for (const animations of [[], [{ finished: new Promise(() => {}) }]]) {
+    const { ui } = await recoveryFixture();
+    ui.refs.get("sandbox-dialog").getAnimations = () => animations;
+    ui.refs.get("close-sandbox").handlers.get("click")();
+    assert.equal(ui.refs.get("sandbox-list").children.length, 0);
+    assert.equal(ui.evaluate("sandbox.closingPresentation"), null);
+    assert.equal(ui.evaluate("sandbox.sessionId"), null);
+    assert.equal(ui.timers.size, 0);
+  }
+});
+
+test("disconnecting the key clears the sandbox immediately even when exit transitions are running", async () => {
+  const { ui, change } = await recoveryFixture();
+  ui.refs.get("sandbox-dialog").getAnimations = () => [{ transitionProperty: "transform", finished: new Promise(() => {}) }];
+  change({ ...disconnectedKeyStatus, keyRevision: 2 });
+  assert.equal(ui.refs.get("sandbox-dialog").open, false);
+  assert.equal(ui.refs.get("sandbox-list").children.length, 0);
+  assert.equal(ui.evaluate("sandbox.sessionId"), null);
+  assert.equal(ui.evaluate("sandbox.closingPresentation"), null);
+  assert.equal(ui.evaluate("sandbox.recovery.itemId"), 1);
   ui.evaluate("resetSandbox()");
 });
 
@@ -4080,7 +4253,9 @@ test("main selection classifies ordinary and unavailable ZIPs without treating t
   assert.match(ui.refs.get("action-hint").textContent, /could not be inspected/);
   assert.doesNotMatch(ui.refs.get("action-hint").textContent, /failed verification/);
   available = true;
-  ui.refs.get("recheck-files").handlers.get("click")();
+  const retry = ui.evaluate('fileVerification.labels.get("C:/bundle.zip").retryCheck');
+  assert.equal(retry.hidden, false);
+  retry.handlers.get("click")();
   await settle();
   assert.deepEqual(checks, [["C:/bundle.zip"]]);
   assert.match(ui.refs.get("action-hint").textContent, /1 file verified/);
@@ -4207,7 +4382,7 @@ test("non-image enlargement and theme messages preserve the active opaque frame"
 test("automatic verification defers oversized work without repeated background retries", async () => {
   let calls = 0;
   const ui = fixture(async (command, args) => {
-    if (command === "verify_selected_files") { calls++; return args.paths.map((input) => ({ input, state: "deferred", message: "Use Verify for a foreground check." })); }
+    if (command === "verify_selected_files") { calls++; return args.paths.map((input) => ({ input, state: "deferred", message: "Open file actions and choose Finish check." })); }
   }, "main", true);
   ui.evaluate('state.keyLoaded=true; fileVerification.ready=true; addSelectedFiles(["C:/large.fenc"])');
   await settle();
@@ -4216,6 +4391,48 @@ test("automatic verification defers oversized work without repeated background r
   assert.equal(calls, 1);
   assert.match(ui.refs.get("action-hint").textContent, /automatic verification budget/);
   assert.match(ui.refs.get("file-list").children[0].children[0].children[0].children[0].className, /is-deferred/);
+});
+
+test("a deferred file can finish its check from its menu without checking unrelated files or deleting originals", async () => {
+  const requests = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "preview_job") {
+      requests.push(JSON.parse(JSON.stringify(args.request)));
+      return { canRun: true, items: [{ input: "C:/large.fenc", output: "Verification only" }], warnings: [], totalBytes: 300000000 };
+    }
+  });
+  ui.evaluate('state.keyLoaded=true; addSelectedFiles(["C:/large.fenc","C:/other.fenc"]); fileVerification.entries.set("C:/large.fenc",{state:"deferred"}); fileVerification.entries.set("C:/other.fenc",{state:"verified"}); updateFileVerification("C:/large.fenc"); updateFileVerification("C:/other.fenc"); $("review-first").checked=true; $("overwrite").checked=true; $("remove-original").checked=true');
+  const retry = ui.evaluate('fileVerification.labels.get("C:/large.fenc").retryCheck');
+  assert.equal(retry.hidden, false);
+  assert.equal(retry.textContent, "Finish check");
+  assert.equal(ui.evaluate('fileVerification.labels.get("C:/other.fenc").retryCheck.hidden'), true);
+  await retry.handlers.get("click")();
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].paths, ["C:/large.fenc"]);
+  assert.equal(requests[0].operation, "verify");
+  assert.equal(requests[0].overwrite, false);
+  assert.equal(requests[0].removeOriginal, false);
+  ui.evaluate('state.fileSet.delete(pathIdentity("C:/large.fenc"))');
+  await retry.handlers.get("click")();
+  assert.equal(requests.length, 1);
+});
+
+test("a failed file retries its automatic check from the menu and hides the retry after success", async () => {
+  const requests = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "verify_selected_files") {
+      requests.push([...args.paths]);
+      return args.paths.map(input => ({ input, state: "verified", complete: true }));
+    }
+  }, "main", true);
+  ui.evaluate('state.keyLoaded=true; addSelectedFiles(["C:/retry.fenc","C:/other.fenc"]); fileVerification.entries.set("C:/retry.fenc",{state:"failed"}); fileVerification.entries.set("C:/other.fenc",{state:"verified"}); updateFileVerification("C:/retry.fenc"); updateFileVerification("C:/other.fenc"); fileVerification.ready=true');
+  const retry = ui.evaluate('fileVerification.labels.get("C:/retry.fenc").retryCheck');
+  assert.equal(retry.hidden, false);
+  assert.equal(retry.textContent, "Retry check");
+  await retry.handlers.get("click")();
+  await settle();
+  assert.deepEqual(requests, [["C:/retry.fenc"]]);
+  assert.equal(retry.hidden, true);
 });
 
 test("update installation uses the displayed version and cancellation ends before installation", async () => {

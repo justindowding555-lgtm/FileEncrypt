@@ -34,7 +34,10 @@
             <svg class="theme-icon-sun" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42" /></svg>
             <span id="theme-toggle-label">Dark mode</span>
           </button>
-          <button type="button" id="open-settings" class="text-button" aria-haspopup="dialog" aria-controls="settings-dialog">Settings</button>
+          <button type="button" id="open-settings" class="toolbar-button" aria-haspopup="dialog" aria-controls="settings-dialog">
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 7h16M4 17h16" /><circle cx="9" cy="7" r="3" fill="var(--panel)" /><circle cx="15" cy="17" r="3" fill="var(--panel)" /></svg>
+            Settings
+          </button>
         </div>
       </header>
 
@@ -44,9 +47,9 @@
           <section id="key-panel" class="panel key-panel" aria-labelledby="key-heading">
             <div class="key-main">
               <div class="key-intro">
-                <span class="step">STEP 01</span>
+                <span class="step">YOUR KEY</span>
                 <h2 id="key-heading">Encryption key</h2>
-                <p class="sub section-description">Create a key or open an existing one.</p>
+                <p class="sub section-description">Create a key for new files, or load the key used to encrypt them.</p>
               </div>
               <div class="key-status">
                 <div class="key-status-heading">
@@ -59,8 +62,8 @@
               <div class="key-toolbar">
                 <button type="button" class="text-button key-options-button" id="open-key-options" aria-haspopup="dialog" aria-controls="key-dialog">Key options <span aria-hidden="true">↗</span></button>
                 <div class="key-actions">
-                  <button type="button" class="primary" id="generate">Generate and save</button>
-                  <button type="button" id="browse-load">Browse and load</button>
+                  <button type="button" class="primary" id="generate">Create a key</button>
+                  <button type="button" id="browse-load">Load a key</button>
                 </div>
               </div>
             </div>
@@ -74,25 +77,38 @@
               </div>
               <div class="row">
                 <button type="button" class="text-button" id="clear-files" disabled>Clear list</button>
-                <button type="button" id="add-files"><span aria-hidden="true">+</span> Add files</button>
-                <button type="button" id="add-folder">Add folder</button>
+                <button type="button" id="add-files"><svg class="button-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg> Add files</button>
+                <button type="button" id="add-folder"><svg class="button-icon" aria-hidden="true"><use href="explorer-icons.svg#folder" /></svg> Add folder</button>
               </div>
             </div>
             <div class="files-body">
+              <div class="file-workspace">
               <div id="selection-area" class="selection-area">
                 <div id="file-empty" class="empty" role="button" tabindex="0" aria-label="Choose files or drop files here">
                   <div class="empty-icon">
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                      <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8M8 17h5" />
+                      <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M12 17v-5m-3 2 3-3 3 3" />
                     </svg>
                   </div>
                   <div class="empty-copy">
-                    <p>Choose files or drop them here</p>
-                    <span>Add a folder with the button above</span>
+                    <p>Drop your files here</p>
+                    <span>or click to browse files</span>
+                    <small>Use Add folder to include its subfolders.</small>
                   </div>
                 </div>
                 <ul id="file-list" class="file-list" aria-label="Selected files"></ul>
                 <nav id="file-pages" class="list-pages" aria-label="Selected file pages" hidden></nav>
+              </div>
+              <div class="action-bar">
+                <div class="actions" role="group" aria-label="File actions">
+                  <button type="button" class="primary" id="encrypt" disabled>Encrypt files</button>
+                  <button type="button" class="primary" id="view-sandbox" disabled hidden>View in sandbox</button>
+                  <button type="button" class="primary" id="decrypt" disabled hidden>Decrypt files</button>
+                  <label id="review-option" class="check review-option"><input id="review-first" type="checkbox" />Review plan first</label>
+                  <button type="button" class="text-button" id="retry-selection-memory" hidden>Retry saving selection</button>
+                </div>
+                <p id="action-hint" class="action-hint" aria-live="polite" aria-atomic="true">Load a key and add files to get started.</p>
+              </div>
               </div>
               <div id="task-settings" class="settings-group">
                 <div id="output-options">
@@ -102,8 +118,8 @@
                     <span id="output-context" class="output-context" hidden>For decrypted copies</span>
                   </div>
                   <div class="destination-selector" role="group" aria-label="Output folder location">
-                    <button type="button" id="clear-output" aria-pressed="true">Original folders</button>
-                    <button type="button" id="choose-output" aria-pressed="false">Choose folder</button>
+                    <button type="button" id="clear-output" aria-pressed="true"><svg aria-hidden="true"><use href="explorer-icons.svg#folder" /></svg><span><strong>Original folders</strong><small>Beside each source</small></span></button>
+                    <button type="button" id="choose-output" aria-pressed="false"><svg aria-hidden="true"><use href="explorer-icons.svg#forward" /></svg><span><strong>Choose folder</strong><small>A single destination</small></span></button>
                   </div>
                   <div id="output-path-row" class="row output-row" hidden>
                     <input id="output-dir" type="text" spellcheck="false" autocomplete="off" placeholder="Same folder as each file" aria-describedby="output-hint" />
@@ -121,7 +137,7 @@
                     </label>
                 </div>
                 <details id="advanced-options" class="advanced-options">
-                  <summary>Advanced options <span id="advanced-state" class="advanced-state"></span></summary>
+                  <summary><span>Advanced options</span> <span id="advanced-state" class="advanced-state"></span><svg class="disclosure-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7" /></svg></summary>
                   <div class="options-grid">
                     <label class="option-card">
                       <input id="overwrite" type="checkbox" />
@@ -137,16 +153,6 @@
                 </div>
               </div>
             </div>
-            <div class="actions">
-              <button type="button" class="primary" id="encrypt" disabled>Encrypt files</button>
-              <button type="button" class="primary" id="view-sandbox" disabled hidden>View in sandbox</button>
-              <button type="button" class="primary" id="decrypt" disabled hidden>Decrypt files</button>
-              <button type="button" class="text-button" id="verify" disabled hidden>Verify files</button>
-              <label id="review-option" class="check review-option"><input id="review-first" type="checkbox" />Review plan first</label>
-              <button type="button" class="text-button" id="recheck-files" disabled>Recheck selected files</button>
-              <button type="button" class="text-button" id="retry-selection-memory" hidden>Retry saving selection</button>
-            </div>
-            <p id="action-hint" class="action-hint" aria-live="polite">Load a key and add files to get started.</p>
             <section id="preview-panel" class="preview-panel" aria-label="Job preview" hidden>
               <h3 id="preview-heading">Review operation</h3>
               <p id="preview-summary" class="sub"></p>
@@ -374,7 +380,7 @@
                   <input id="first-run-key-path" type="text" spellcheck="false" autocomplete="off" />
                   <button type="button" id="choose-first-run-location">Choose location</button>
                 </details>
-                <button type="button" id="prepare-key-protection">Update access</button>
+                <button type="button" class="primary" id="prepare-key-protection">Update access</button>
                 <button type="button" id="recover-key-protection" hidden>Set new emergency password</button>
               </div>
               <div id="access-recovery-result" class="access-recovery-result" hidden>
@@ -448,16 +454,17 @@
         </div>
       </dialog>
       <footer>
-        <p class="footer-security">Processed on your device <span aria-hidden="true">&middot;</span> AEGIS-256 encryption</p>
+        <p class="footer-security"><svg aria-hidden="true"><use href="explorer-icons.svg#shield" /></svg> Processed on your device <span aria-hidden="true">&middot;</span> AEGIS-256 encryption</p>
       </footer>
       <dialog id="settings-dialog" class="key-dialog settings-dialog" aria-labelledby="settings-heading">
-        <div class="dialog-head"><div><h2 id="settings-heading">Settings</h2><p class="sub">Keep FileEncrypt up to date.</p></div><button type="button" id="close-settings" class="dialog-close" aria-label="Close settings">&times;</button></div>
+        <div class="dialog-head"><div><span class="step">FILEENCRYPT</span><h2 id="settings-heading">Settings</h2><p class="sub">Keep FileEncrypt up to date.</p></div><button type="button" id="close-settings" class="dialog-close" aria-label="Close settings">&times;</button></div>
         <div class="settings-dialog-body">
+          <div class="settings-app"><img src="icon.svg" width="48" height="48" alt="" /><div><strong>FileEncrypt</strong><p>Your files. Only your key.</p></div><svg aria-hidden="true"><use href="explorer-icons.svg#shield" /></svg></div>
           <h3>Software updates</h3>
           <p class="sub">Check for a signed FileEncrypt update.</p>
           <div class="row settings-update-actions">
-          <button type="button" id="check-update" class="text-button" disabled>Check for updates</button>
-          <button type="button" id="install-update" class="text-button" hidden>Install update</button>
+          <button type="button" id="check-update" disabled>Check for updates</button>
+          <button type="button" id="install-update" class="primary" hidden>Install update</button>
           <button type="button" id="cancel-update" class="text-button" hidden>Cancel update</button>
           </div>
           <p id="update-status" class="sub" aria-live="polite"></p>
@@ -477,7 +484,7 @@
         <ul id="archive-contents-list" class="archive-contents-list"></ul>
       </dialog>
     </div>
-    <dialog id="selection-save-dialog" aria-labelledby="selection-save-heading">
+    <dialog id="selection-save-dialog" class="key-dialog selection-save-dialog" aria-labelledby="selection-save-heading">
       <h2 id="selection-save-heading">File selection was not saved</h2>
       <p id="selection-save-error" role="alert"></p>
       <p>Keep this window open to retry, or close without remembering the latest selection.</p>
