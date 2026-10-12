@@ -18,29 +18,57 @@ pub(crate) const WARMUP_FOLDERS: usize = 16;
 const WARMUP_SCAN_ENTRIES: usize = 2_000;
 const WARMUP_TIME: Duration = Duration::from_millis(250);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanInterrupt {
+    Paused,
+    Budget,
+}
+
 pub(crate) struct ScanBudget<'a> {
     remaining: usize,
     deadline: Option<Instant>,
     paused: &'a dyn Fn() -> bool,
+    pub(crate) interrupt: Option<ScanInterrupt>,
 }
 
 impl<'a> ScanBudget<'a> {
     pub(crate) fn warmup(paused: &'a dyn Fn() -> bool) -> Self {
-        Self {
-            remaining: WARMUP_SCAN_ENTRIES,
-            deadline: Some(Instant::now() + WARMUP_TIME),
+        Self::limited(
+            WARMUP_SCAN_ENTRIES,
+            Some(Instant::now() + WARMUP_TIME),
             paused,
+        )
+    }
+
+    pub(crate) fn limited(
+        remaining: usize,
+        deadline: Option<Instant>,
+        paused: &'a dyn Fn() -> bool,
+    ) -> Self {
+        Self {
+            remaining,
+            deadline,
+            paused,
+            interrupt: None,
         }
     }
 
-    pub(crate) fn checkpoint(&self) -> Result<(), String> {
+    fn note(&mut self, reason: ScanInterrupt) {
+        if self.interrupt.is_none() {
+            self.interrupt = Some(reason);
+        }
+    }
+
+    pub(crate) fn checkpoint(&mut self) -> Result<(), String> {
         if (self.paused)() {
+            self.note(ScanInterrupt::Paused);
             return Err("Indexing paused for foreground work.".into());
         }
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
+            self.note(ScanInterrupt::Budget);
             return Err("Background indexing reached its time budget.".into());
         }
         Ok(())
@@ -49,6 +77,7 @@ impl<'a> ScanBudget<'a> {
     fn step(&mut self) -> Result<(), String> {
         self.checkpoint()?;
         if self.remaining == 0 {
+            self.note(ScanInterrupt::Budget);
             return Err(
                 "This folder tree exceeds the scan limit. Browse a smaller subfolder.".into(),
             );
@@ -124,11 +153,7 @@ pub struct PickerFolder {
 // accumulating descendant paths, and report incomplete scans separately from
 // empty folders so an unreadable subtree cannot hide encrypted files.
 fn folder_contains_encrypted(path: &Path, limit: usize) -> Result<bool, String> {
-    let mut budget = ScanBudget {
-        remaining: limit,
-        deadline: None,
-        paused: &|| false,
-    };
+    let mut budget = ScanBudget::limited(limit, None, &|| false);
     scan_folder(path, &mut budget)
 }
 
@@ -612,20 +637,19 @@ mod tests {
             fs::write(folder.join("one.txt"), b"plain").unwrap();
             fs::write(folder.join("two.txt"), b"plain").unwrap();
         }
-        let mut budget = ScanBudget {
-            remaining: 3,
-            deadline: Some(Instant::now() + Duration::from_secs(5)),
-            paused: &|| false,
-        };
+        let mut budget =
+            ScanBudget::limited(3, Some(Instant::now() + Duration::from_secs(5)), &|| false);
         assert_eq!(
             check_folder_with_budget(a.display().to_string(), &mut budget).contains_encrypted,
             Some(false)
         );
         assert_eq!(budget.remaining, 1);
+        assert_eq!(budget.interrupt, None);
         let incomplete = check_folder_with_budget(b.display().to_string(), &mut budget);
         assert_eq!(incomplete.contains_encrypted, None);
         assert!(incomplete.error.is_some());
         assert_eq!(budget.remaining, 0);
+        assert_eq!(budget.interrupt, Some(ScanInterrupt::Budget));
 
         budget.remaining = 100;
         budget.deadline = Some(Instant::now() - Duration::from_secs(1));
@@ -636,6 +660,7 @@ mod tests {
         let result = check_folder_with_budget(a.display().to_string(), &mut paused);
         assert_eq!(result.contains_encrypted, None);
         assert!(result.error.unwrap().contains("paused"));
+        assert_eq!(paused.interrupt, Some(ScanInterrupt::Paused));
     }
 
     #[test]
@@ -679,11 +704,8 @@ mod tests {
             },
         )
         .unwrap();
-        let mut budget = ScanBudget {
-            remaining: 3,
-            deadline: Some(Instant::now() + Duration::from_secs(5)),
-            paused: &|| false,
-        };
+        let mut budget =
+            ScanBudget::limited(3, Some(Instant::now() + Duration::from_secs(5)), &|| false);
         let result = check_folder_with_budget(folder.display().to_string(), &mut budget);
         assert_eq!(result.contains_encrypted, None);
         assert!(result.error.is_some());

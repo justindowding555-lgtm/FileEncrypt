@@ -463,6 +463,19 @@
           <p id="update-status" class="sub" aria-live="polite"></p>
         </div>
       </dialog>
+      <dialog id="archive-contents-dialog" class="key-dialog archive-contents-dialog" aria-labelledby="archive-contents-heading">
+        <div class="dialog-head">
+          <div>
+            <h2 id="archive-contents-heading">Archive contents</h2>
+            <p id="archive-contents-summary" class="sub"></p>
+          </div>
+          <button type="button" id="close-archive-contents" class="dialog-close" aria-label="Close archive contents">&times;</button>
+        </div>
+        <div class="archive-contents-search">
+          <input id="archive-contents-search" type="search" placeholder="Search files" aria-label="Search files in this archive" spellcheck="false" autocomplete="off" />
+        </div>
+        <ul id="archive-contents-list" class="archive-contents-list"></ul>
+      </dialog>
     </div>
     <dialog id="selection-save-dialog" aria-labelledby="selection-save-heading">
       <h2 id="selection-save-heading">File selection was not saved</h2>

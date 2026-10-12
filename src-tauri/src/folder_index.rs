@@ -13,7 +13,7 @@ use tauri::{Emitter, Manager};
 
 use crate::commands::lock;
 use crate::file_picker::{
-    check_folder, check_folder_with_budget, PickerFolder, PickerWarmup, ScanBudget,
+    check_folder, check_folder_with_budget, PickerFolder, PickerWarmup, ScanBudget, ScanInterrupt,
 };
 use crate::folder_notifications::{NotificationDebouncer, NotificationSender};
 
@@ -375,10 +375,19 @@ impl FolderIndex {
         &self,
         paths: Vec<String>,
         busy: impl Fn() -> bool,
-        mut progress: impl FnMut(usize),
+        progress: impl FnMut(usize),
     ) -> PickerWarmup {
         let paused = || busy() || self.foreground.load(Ordering::Acquire) > 0;
-        let mut budget = ScanBudget::warmup(&paused);
+        self.warm_with(paths, ScanBudget::warmup(&paused), &paused, progress)
+    }
+
+    fn warm_with(
+        &self,
+        paths: Vec<String>,
+        mut budget: ScanBudget<'_>,
+        paused: &dyn Fn() -> bool,
+        mut progress: impl FnMut(usize),
+    ) -> PickerWarmup {
         let mut processed = 0;
         for input in paths {
             if paused() {
@@ -388,16 +397,28 @@ impl FolderIndex {
                 };
             }
             if budget.checkpoint().is_err() {
-                break;
+                return PickerWarmup {
+                    processed,
+                    paused: budget.interrupt == Some(ScanInterrupt::Paused),
+                };
             }
             let result = self.get_with(input, |input| check_folder_with_budget(input, &mut budget));
-            if result.contains_encrypted.is_none() && paused() {
-                // Interrupted scans remain dirty and resume after the file
-                // job. Never turn a budget/priority interruption into false.
+            if result.contains_encrypted.is_some() {
+                processed += 1;
+                progress(processed);
+                continue;
+            }
+            // Pause and a shared entry/time budget leave no cached answer.
+            // Counting them, or the folders after an exhausted budget, reports
+            // work that browsing still has to do. An unreadable folder is done.
+            if paused() || budget.interrupt == Some(ScanInterrupt::Paused) {
                 return PickerWarmup {
                     processed,
                     paused: true,
                 };
+            }
+            if budget.interrupt == Some(ScanInterrupt::Budget) {
+                break;
             }
             processed += 1;
             progress(processed);
@@ -779,6 +800,101 @@ mod tests {
             progress,
             [1, 2],
             "Cached folders also contribute to progress"
+        );
+    }
+
+    #[test]
+    fn warmup_entry_budget_does_not_count_the_partial_folder_or_anything_after_it() {
+        let dir = TestDir::new();
+        let finished = dir.0.join("finished");
+        let partial = dir.0.join("partial");
+        let untouched = dir.0.join("untouched");
+        fs::create_dir(&finished).unwrap();
+        fs::create_dir(&partial).unwrap();
+        fs::create_dir(&untouched).unwrap();
+        fs::write(finished.join("one.txt"), b"plain").unwrap();
+        for n in 0..4 {
+            fs::write(partial.join(format!("file-{n}.txt")), b"plain").unwrap();
+        }
+        fs::write(untouched.join("secret.fenc"), b"marker").unwrap();
+        let index = monitored_index(&dir.0);
+        let paused = || false;
+        let mut progress = Vec::new();
+        let result = index.warm_with(
+            vec![
+                finished.display().to_string(),
+                partial.display().to_string(),
+                untouched.display().to_string(),
+            ],
+            ScanBudget::limited(2, Some(Instant::now() + Duration::from_secs(5)), &paused),
+            &paused,
+            |processed| progress.push(processed),
+        );
+        assert!(!result.paused);
+        assert_eq!(result.processed, 1);
+        assert_eq!(progress, [1]);
+        let entries = lock(&index.index);
+        let finished_key = normalized(&fs::canonicalize(&finished).unwrap());
+        assert_eq!(entries.entries[&finished_key].found, Some(false));
+        assert!(entries.entries[&finished_key].checked.is_some());
+        let partial_key = normalized(&fs::canonicalize(&partial).unwrap());
+        let partial_entry = &entries.entries[&partial_key];
+        assert_eq!(partial_entry.found, None);
+        assert!(partial_entry.checked.is_none());
+        let untouched_key = normalized(&fs::canonicalize(&untouched).unwrap());
+        assert!(!entries.entries.contains_key(&untouched_key));
+    }
+
+    #[test]
+    fn warmup_time_budget_does_not_count_a_folder_it_never_starts() {
+        let dir = TestDir::new();
+        let folder = dir.0.join("later");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("secret.fenc"), b"marker").unwrap();
+        let index = monitored_index(&dir.0);
+        let paused = || false;
+        let result = index.warm_with(
+            vec![folder.display().to_string()],
+            ScanBudget::limited(100, Some(Instant::now() - Duration::from_secs(1)), &paused),
+            &paused,
+            |_| panic!("An expired budget must not report progress"),
+        );
+        assert_eq!(result.processed, 0);
+        assert!(!result.paused);
+        assert!(lock(&index.index).entries.is_empty());
+    }
+
+    #[test]
+    fn warmup_counts_an_unreadable_folder_and_continues() {
+        let dir = TestDir::new();
+        let first = dir.0.join("first");
+        let third = dir.0.join("third");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&third).unwrap();
+        let index = monitored_index(&dir.0);
+        let paused = || false;
+        let mut progress = Vec::new();
+        let result = index.warm_with(
+            vec![
+                first.display().to_string(),
+                dir.0.join("missing").display().to_string(),
+                third.display().to_string(),
+            ],
+            ScanBudget::limited(20, Some(Instant::now() + Duration::from_secs(5)), &paused),
+            &paused,
+            |processed| progress.push(processed),
+        );
+        assert!(!result.paused);
+        assert_eq!(result.processed, 3);
+        assert_eq!(progress, [1, 2, 3]);
+        let entries = lock(&index.index);
+        assert_eq!(
+            entries.entries[&normalized(&fs::canonicalize(&first).unwrap())].found,
+            Some(false)
+        );
+        assert_eq!(
+            entries.entries[&normalized(&fs::canonicalize(&third).unwrap())].found,
+            Some(false)
         );
     }
 

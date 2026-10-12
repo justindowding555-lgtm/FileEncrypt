@@ -263,6 +263,11 @@ function updateFileVerification(path) {
     const originalName = status === "verified" ? result?.originalName : null;
     labels.name.textContent = originalName || baseName(path);
     labels.name.title = originalName ? `${originalName} · ${path}` : path;
+    if (labels.menuButton) {
+      const actionLabel = `Actions for ${labels.name.textContent}`;
+      labels.menuButton.setAttribute("aria-label", actionLabel);
+      labels.panel.setAttribute("aria-label", actionLabel);
+    }
     const extension = (originalName || baseName(path)).split(".").pop();
     const type = encrypted && !originalName && !/\.zip$/i.test(path) ? "Encrypted file"
       : extension && extension !== (originalName || baseName(path)) ? `${extension.toUpperCase()} file` : "File";
@@ -272,16 +277,13 @@ function updateFileVerification(path) {
     labels.detail.textContent = [type, typeof metadata?.bytes === "number" ? formatBytes(metadata.bytes) : metadata?.error ? "Size unavailable" : "", count, label].filter(Boolean).join(" · ");
     labels.detail.hidden = false;
     labels.detail.classList.toggle("is-verified", status === "verified" && result?.complete !== false);
-    if (labels.archive) {
-      labels.archive.hidden = status !== "verified" || !result?.entryCount;
-      if (labels.archive.hidden) {
-        labels.archive.open = false;
-        labels.contents.replaceChildren();
-        labels.pages.hidden = true;
-        labels.archiveLoaded = false;
-        pagedLists.delete(labels.contents.id);
-      }
+    if (labels.viewContents) {
+      const showContents = status === "verified" && Boolean(result?.entryCount);
+      labels.viewContents.hidden = !showContents;
+      labels.viewContents.setAttribute("aria-label", `View contents of ${labels.name.textContent}`);
+      if (!showContents && archiveContentsRequest?.path === path) closeArchiveContents();
     }
+    if (openFileMenu?.labels === labels) placeFileMenu(openFileMenu.panel, openFileMenu.button);
   }
 }
 
@@ -310,34 +312,74 @@ async function loadSelectionMetadata() {
   }
 }
 
-async function expandArchiveContents(path, labels) {
-  if (!labels.archive.open || labels.archiveLoaded || !state.keyLoaded || selectionBlocked()) return;
+let archiveContentsRequest = null;
+
+function closeArchiveContents() {
+  const dialog = $("archive-contents-dialog");
+  if (dialog.open) dialog.close();
+  else if (archiveContentsRequest) finishArchiveContentsClose();
+}
+
+function finishArchiveContentsClose() {
+  const path = archiveContentsRequest?.path;
+  archiveContentsRequest = null;
+  $("archive-contents-search").value = "";
+  $("archive-contents-list").replaceChildren();
+  $("archive-contents-summary").textContent = "";
+  if (path && state.fileSet.has(pathIdentity(path))) {
+    fileMenuButtons.find((button) => button.selectionPath === pathIdentity(path))?.focus();
+  }
+}
+
+function renderArchiveContentsList() {
+  const entries = archiveContentsRequest?.entries;
+  if (!entries) return;
+  const query = $("archive-contents-search").value.trim().toLowerCase();
+  const visible = query ? entries.filter((entry) => entry.name.toLowerCase().includes(query)) : entries;
+  const fragment = document.createDocumentFragment();
+  for (const entry of visible) {
+    const row = document.createElement("li");
+    row.textContent = `${entry.name} · ${formatBytes(entry.bytes)}`;
+    row.title = entry.name;
+    fragment.append(row);
+  }
+  $("archive-contents-list").replaceChildren(fragment);
+  $("archive-contents-summary").textContent = !query
+    ? `${entries.length} ${entries.length === 1 ? "file" : "files"}`
+    : visible.length ? `${visible.length} of ${entries.length} ${entries.length === 1 ? "file" : "files"}` : "No matching files";
+}
+
+async function openArchiveContents(path, labels) {
+  if (!labels?.viewContents || labels.viewContents.hidden || !state.keyLoaded || selectionBlocked()) return;
   const token = fileVerification.entries.get(path);
   if (token?.state !== "verified") return;
   const revision = state.keyRevision;
-  labels.archiveLoaded = true;
-  const message = document.createElement("li");
-  message.textContent = "Loading contents…";
-  labels.contents.replaceChildren(message);
+  const request = { path, token, revision };
+  archiveContentsRequest = request;
+  const dialog = $("archive-contents-dialog");
+  $("archive-contents-heading").textContent = labels.name.textContent;
+  $("archive-contents-summary").textContent = "Loading contents…";
+  $("archive-contents-search").value = "";
+  $("archive-contents-list").replaceChildren();
+  if (!dialog.open) dialog.showModal();
+  $("archive-contents-search").focus();
   try {
     // Preview only inspects authenticated names; it never writes output files.
     const preview = await invoke("preview_job", { request: { operation: "decrypt", paths: [path], folderRoots: {}, outputDir: "", overwrite: false, removeOriginal: false, zip: false, compress: false } });
-    if (revision !== state.keyRevision || !state.keyLoaded || fileVerification.entries.get(path) !== token || fileVerification.labels.get(path) !== labels) return;
+    if (archiveContentsRequest !== request || revision !== state.keyRevision || !state.keyLoaded || fileVerification.entries.get(path) !== token || !state.fileSet.has(pathIdentity(path))) return;
     const parent = path.replace(/\\/g, "/").replace(/[^/]+$/, "");
     const parentIdentity = pathIdentity(parent);
     const prefix = parentIdentity.endsWith("/") ? parentIdentity : `${parentIdentity}/`;
-    renderPaged(labels.contents.id, labels.pages.id, preview.items, (entry) => {
-      const row = document.createElement("li");
-      const output = entry.output.replace(/\\/g, "/");
+    request.entries = (preview?.items || []).map((entry) => {
+      const output = String(entry.output || "").replace(/\\/g, "/");
       const name = pathIdentity(output).startsWith(prefix) ? output.slice(parent.length) : baseName(output);
-      row.textContent = `${name} · ${formatBytes(entry.bytes)}`;
-      row.title = name;
-      return row;
-    }, 50);
+      return { name, bytes: entry.bytes };
+    });
+    renderArchiveContentsList();
   } catch (error) {
-    if (revision !== state.keyRevision || !state.keyLoaded || fileVerification.entries.get(path) !== token) return;
-    message.textContent = `Could not load contents: ${normalizeError(error)}. Collapse and expand to retry.`;
-    labels.archiveLoaded = false;
+    if (archiveContentsRequest !== request || revision !== state.keyRevision || !state.keyLoaded || fileVerification.entries.get(path) !== token) return;
+    $("archive-contents-list").replaceChildren();
+    $("archive-contents-summary").textContent = `Could not load contents: ${normalizeError(error)}.`;
   }
 }
 
@@ -612,6 +654,63 @@ function applyStatus(status, updatePath) {
 }
 
 let fileRemoveButtons = [];
+let fileMenuButtons = [];
+let archiveViewButtons = [];
+let openFileMenu = null;
+let fileMenuListenersReady = false;
+let fileMenuId = 0;
+
+function closeFileMenu() {
+  if (!openFileMenu) return;
+  openFileMenu.panel.hidden = true;
+  openFileMenu.button.setAttribute("aria-expanded", "false");
+  openFileMenu = null;
+}
+
+function placeFileMenu(panel, button) {
+  const origin = button.getBoundingClientRect();
+  const width = panel.offsetWidth || 260;
+  const height = panel.offsetHeight || 80;
+  const viewportWidth = window.innerWidth || 1200;
+  const viewportHeight = window.innerHeight || 800;
+  panel.style.left = `${Math.max(8, Math.min(origin.right - width, viewportWidth - width - 8))}px`;
+  panel.style.top = `${Math.max(8, Math.min(origin.bottom + 4, viewportHeight - height - 8))}px`;
+}
+
+function openFileActions(path, labels, button, panel) {
+  if (openFileMenu?.panel === panel) {
+    closeFileMenu();
+    return;
+  }
+  closeFileMenu();
+  panel.hidden = false;
+  button.setAttribute("aria-expanded", "true");
+  openFileMenu = { panel, button, labels, path };
+  placeFileMenu(panel, button);
+}
+
+function ensureFileMenuListeners() {
+  if (fileMenuListenersReady) return;
+  fileMenuListenersReady = true;
+  // Click is unused elsewhere. Escape stays on the file list so it does not replace the document emergency shortcut.
+  document.addEventListener("click", (event) => {
+    if (!openFileMenu) return;
+    const target = event?.target;
+    if (target && (openFileMenu.panel.contains(target) || openFileMenu.button.contains(target))) return;
+    closeFileMenu();
+  });
+  $("file-list").addEventListener("scroll", () => closeFileMenu());
+  $("file-list").addEventListener("keydown", (event) => {
+    if (event?.key !== "Escape" || !openFileMenu) return;
+    event.preventDefault?.();
+    const button = openFileMenu.button;
+    closeFileMenu();
+    button.focus();
+  });
+  $("close-archive-contents").addEventListener("click", () => $("archive-contents-dialog").close());
+  $("archive-contents-dialog").addEventListener("close", finishArchiveContentsClose);
+  $("archive-contents-search").addEventListener("input", renderArchiveContentsList);
+}
 let deletionButtons = [];
 let pendingDeletionTimer = null;
 let pendingDeletionCheckRunning = false;
@@ -619,7 +718,6 @@ let pendingDeletionCursor = 0;
 let pendingDeletionDelay = 1000;
 const PENDING_DELETION_BATCH_SIZE = 100;
 const pagedLists = new Map();
-let archiveContentsId = 0;
 const filePicker = createFilePicker({ invoke, getState: () => state,
   isBlocked: () => emergencyUnlockPending || state.accessSetupRequired || (state.busy && state.keyLoaded),
   icon: sandboxIcon, baseName, document });
@@ -642,6 +740,9 @@ function renderPaged(listId, pagerId, items, renderRow, pageSize = PAGE_SIZE, be
       const start = view.page * view.pageSize;
       if (listId === "file-list") {
         fileRemoveButtons = [];
+        fileMenuButtons = [];
+        archiveViewButtons = [];
+        closeFileMenu();
         fileVerification.badges.clear();
         fileVerification.labels.clear();
       }
@@ -659,7 +760,7 @@ function renderPaged(listId, pagerId, items, renderRow, pageSize = PAGE_SIZE, be
         if (listId === "sandbox-list") $("sandbox-file-scroll").scrollTop = 0;
       }
       view.drawnPage = view.page;
-      if (focusKey) (listId === "file-list" ? fileRemoveButtons : listId === "sandbox-list" ? sandbox.buttons : [])
+      if (focusKey) (listId === "file-list" ? fileMenuButtons : listId === "sandbox-list" ? sandbox.buttons : [])
         .find((button) => (button.selectionPath || button.sandboxEntryKey) === focusKey)?.focus({ preventScroll: true });
       $(pagerId).hidden = count <= 1;
       previous.disabled = view.page === 0;
@@ -707,6 +808,7 @@ function renderControls() {
   filePicker.applyActivity();
   const busy = state.shuttingDown || state.busy || state.selectionBusy || emergencyUnlockPending;
   for (const button of fileRemoveButtons) button.disabled = selectionBlocked();
+  for (const button of archiveViewButtons) button.disabled = selectionBlocked();
   for (const button of deletionButtons) button.disabled = busy;
   const noFiles = state.files.length === 0;
   const blocked = busy || state.accessSetupRequired || !state.keyLoaded || noFiles;
@@ -821,8 +923,9 @@ function renderOutputHint() {
 }
 
 function renderFiles() {
+  ensureFileMenuListeners();
+  if (archiveContentsRequest && !state.fileSet.has(pathIdentity(archiveContentsRequest.path))) closeArchiveContents();
   for (const path of selectionMetadata.entries.keys()) if (!state.fileSet.has(pathIdentity(path))) selectionMetadata.entries.delete(path);
-  for (const id of pagedLists.keys()) if (id.startsWith("archive-contents-")) pagedLists.delete(id);
   const empty = $("file-empty");
   empty.hidden = state.files.length > 0;
   $("selection-area").classList.toggle("has-files", state.files.length > 0);
@@ -836,54 +939,67 @@ function renderFiles() {
     name.className = "file-name";
     name.textContent = baseName(path);
     name.title = path;
-    const detail = document.createElement("div");
-    detail.className = "file-detail";
-    detail.hidden = true;
-    const labels = { name, detail };
-    fileVerification.labels.set(path, labels);
     const heading = document.createElement("div");
     heading.className = "file-name-row";
     const badge = document.createElement("span");
     badge.setAttribute("role", "img");
-    fileVerification.badges.set(path, badge);
-    updateFileVerification(path);
-    heading.append(badge);
-    heading.append(name);
+    heading.append(badge, name);
     text.append(heading);
-    text.append(detail);
+
+    const actions = document.createElement("div");
+    actions.className = "file-actions";
+    const menuButton = document.createElement("button");
+    menuButton.type = "button";
+    menuButton.className = "file-menu-button";
+    menuButton.selectionPath = pathIdentity(path);
+    menuButton.innerHTML = EXPLORER_ICONS.menu.replace("<svg ", "<svg aria-hidden=\"true\" ");
+    menuButton.setAttribute("aria-haspopup", "dialog");
+    menuButton.setAttribute("aria-expanded", "false");
+    const panel = document.createElement("div");
+    panel.className = "file-menu";
+    panel.id = `file-menu-${++fileMenuId}`;
+    panel.hidden = true;
+    panel.setAttribute("role", "dialog");
+    menuButton.setAttribute("aria-controls", panel.id);
+    const detail = document.createElement("div");
+    detail.className = "file-detail";
+    detail.hidden = true;
+    const labels = { name, detail, menuButton, panel };
+    fileVerification.labels.set(path, labels);
+    fileVerification.badges.set(path, badge);
+    panel.append(detail);
     if (/\.zip$/i.test(path)) {
-      const archive = document.createElement("details");
-      archive.className = "archive-contents";
-      const summary = document.createElement("summary");
-      summary.textContent = "Preview contents";
-      const contents = document.createElement("ul");
-      contents.id = `archive-contents-${++archiveContentsId}`;
-      const pages = document.createElement("nav");
-      pages.id = `archive-pages-${archiveContentsId}`;
-      pages.className = "list-pages";
-      pages.setAttribute("aria-label", `Contents pages for ${baseName(path)}`);
-      pages.hidden = true;
-      archive.append(summary, contents, pages);
-      Object.assign(labels, { archive, contents, pages, archiveLoaded: false });
-      archive.addEventListener("toggle", () => expandArchiveContents(path, labels));
-      text.append(archive);
-      updateFileVerification(path);
+      const viewContents = document.createElement("button");
+      viewContents.type = "button";
+      viewContents.className = "text-button file-menu-contents";
+      viewContents.textContent = "View contents";
+      viewContents.hidden = true;
+      viewContents.disabled = selectionBlocked();
+      viewContents.addEventListener("click", (event) => {
+        event?.stopPropagation?.();
+        closeFileMenu();
+        return openArchiveContents(path, labels);
+      });
+      labels.viewContents = viewContents;
+      archiveViewButtons.push(viewContents);
+      panel.append(viewContents);
     }
 
     const remove = document.createElement("button");
     remove.type = "button";
-    remove.className = "text-button";
+    remove.className = "text-button file-menu-remove";
     remove.selectionPath = pathIdentity(path);
     remove.textContent = "Remove";
     remove.disabled = selectionBlocked();
     remove.setAttribute("aria-label", `Remove ${baseName(path)}`);
     fileRemoveButtons.push(remove);
+    fileMenuButtons.push(menuButton);
     remove.addEventListener("click", () => {
       if (selectionBlocked()) return;
       const index = state.files.indexOf(path);
       if (index < 0) return;
       state.files.splice(index, 1);
-      const hadFocus = document.activeElement === remove;
+      const hadFocus = document.activeElement === remove || document.activeElement === menuButton;
       state.fileSet.delete(pathIdentity(path));
       state.folderRoots.delete(path);
       fileVerification.entries.delete(path);
@@ -903,12 +1019,18 @@ function renderFiles() {
         if (adjacent) {
           const view = pagedLists.get("file-list");
           view.page = Math.floor(state.files.indexOf(adjacent) / view.pageSize); view.draw();
-          fileRemoveButtons.find((button) => button.selectionPath === pathIdentity(adjacent))?.focus();
+          fileMenuButtons.find((button) => button.selectionPath === pathIdentity(adjacent))?.focus();
         } else $("add-files").focus();
       }
     });
-
-    item.append(text, remove);
+    menuButton.addEventListener("click", (event) => {
+      event?.stopPropagation?.();
+      return openFileActions(path, labels, menuButton, panel);
+    });
+    panel.append(remove);
+    actions.append(menuButton, panel);
+    updateFileVerification(path);
+    item.append(text, actions);
     return item;
   });
   renderControls();
