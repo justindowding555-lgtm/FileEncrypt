@@ -56,7 +56,7 @@ try {
     try {
         $env:TAURI_SIGNING_PRIVATE_KEY = (Get-Content -LiteralPath $private -Raw).Trim()
         if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) { throw 'The signing private key is empty.' }
-        npm run tauri build -- --locked --config src-tauri/tauri.release.conf.json --bundles nsis
+        npm run tauri build -- --config src-tauri/tauri.release.conf.json --bundles nsis -- --locked
         if ($LASTEXITCODE -ne 0) { throw "Tauri release build failed ($LASTEXITCODE)." }
     } finally {
         Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue

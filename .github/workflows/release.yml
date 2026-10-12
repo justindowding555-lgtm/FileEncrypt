@@ -53,7 +53,7 @@ jobs:
           if (-not $env:TAURI_SIGNING_PRIVATE_KEY -or -not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
             throw 'Set both signing secrets on the protected release environment.'
           }
-          npm run tauri build -- --locked --config src-tauri/tauri.release.conf.json --bundles nsis
+          npm run tauri build -- --config src-tauri/tauri.release.conf.json --bundles nsis -- --locked
           if ($LASTEXITCODE -ne 0) { throw 'Tauri release build failed.' }
       - name: Record and validate build provenance
         shell: pwsh

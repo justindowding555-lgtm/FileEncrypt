@@ -76,9 +76,9 @@ test("CI and release enforce the same pinned, complete gate before signing", () 
   const steps = release.split(/^ {6}- /m).slice(1);
   const secretSteps = steps.filter((step) => /secrets\.TAURI_SIGNING_PRIVATE_KEY/.test(step));
   assert.equal(secretSteps.length, 1, "Signing secrets must be scoped to exactly one step");
-  assert.match(secretSteps[0], /npm run tauri build -- --locked/);
+  assert.match(secretSteps[0], /npm run tauri build -- --config[^\n]+--bundles nsis -- --locked/);
   assert.ok(!release.split("    steps:")[0].includes("secrets."), "Job environment must not expose signing secrets");
-  ordered(release, "node scripts/quality-gate.mjs", "npm run tauri build -- --locked", "release-provenance.mjs record", "release-provenance.mjs verify", "gh release create");
+  ordered(release, "node scripts/quality-gate.mjs", "npm run tauri build -- --config", "release-provenance.mjs record", "release-provenance.mjs verify", "gh release create");
   assert.match(steps.at(-1), /"\$installer\.provenance\.json"/);
 });
 
@@ -89,10 +89,27 @@ test("local signing clears inherited secrets while checking source and publishin
   for (const name of ["TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PATH", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"]) {
     assert.ok(build.indexOf(`Remove-Item Env:${name}`) < gate, `${name} must be removed before tests and dependency audits`);
   }
-  ordered(build, "git status --porcelain", "node scripts/quality-gate.mjs", "$env:TAURI_SIGNING_PRIVATE_KEY = (Get-Content", "npm run tauri build -- --locked", "release-provenance.mjs record");
+  ordered(build, "git status --porcelain", "node scripts/quality-gate.mjs", "$env:TAURI_SIGNING_PRIVATE_KEY = (Get-Content", "npm run tauri build -- --config", "release-provenance.mjs record");
   ordered(publish, "git status --porcelain", "release-provenance.mjs verify", "verify-update.mjs", "git credential fill", "Invoke-RestMethod -Method Post");
   assert.match(publish, /\$artifactPaths = @\([^\n]*"\$installer\.provenance\.json"\)/);
   assert.equal((publish.match(/foreach \(\$path in \$artifactPaths\)/g) ?? []).length, 2, "All four assets require upload and final digest validation");
+});
+
+test("both release commands pass the installed Tauri parser and forward locking to Cargo", () => {
+  const cli = fileURLToPath(new URL("../node_modules/@tauri-apps/cli/tauri.js", import.meta.url));
+  for (const path of ["scripts/build-release.ps1", ".github/workflows/release.yml"]) {
+    const line = read(path).match(/npm run tauri build ([^\r\n]+)/)?.[1];
+    assert.ok(line, `Missing release command in ${path}`);
+    const npmArgs = line.trim().split(/\s+/);
+    assert.equal(npmArgs.shift(), "--");
+    const boundary = npmArgs.indexOf("--");
+    assert.ok(boundary > 0, "Cargo locking needs its own argument boundary");
+    assert.deepEqual(npmArgs.slice(boundary + 1), ["--locked"]);
+    // Help exits in Tauri's parser, before its hooks, compiler or bundler run.
+    const result = spawnSync(process.execPath, [cli, "build", ...npmArgs.slice(0, boundary), "--help", ...npmArgs.slice(boundary)], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    assert.match(result.stdout, /Command line arguments passed to the runner/);
+  }
 });
 
 test("release PowerShell scripts parse without running signing or publication", { skip: process.platform !== "win32" }, () => {
