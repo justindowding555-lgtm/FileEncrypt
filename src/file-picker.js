@@ -18,7 +18,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
   let keyRevision = null, keyLoaded = false, keyFingerprint = null;
   const warmup = { started: false, running: false, done: false, folders: null, processed: 0, activity: 0,
     request: 0, requestOffset: 0, progress: 0 };
-  const headerProgress = { signature: "" };
+  const headerProgress = { signature: "", dismissed: false, timer: null };
   let indexingPaused = false;
   const virtual = { entries: [], start: -1, end: -1, columns: 1, stride: 56, width: 0 };
   const pendingChanges = { metadata: false, directory: false, reset: false };
@@ -96,7 +96,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
 
   function renderIndexProgress() {
     const element = document.getElementById("indexing-progress");
-    element.hidden = picker.active;
+    element.hidden = picker.active || headerProgress.dismissed || !warmup.started || warmup.done && !warmup.folders?.length;
     if (picker.active) return;
     const total = warmup.folders?.length || 0;
     const finished = warmup.progress;
@@ -106,6 +106,13 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     headerProgress.signature = signature;
     const progress = document.getElementById("indexing-progress-bar");
     const complete = warmup.done && warmup.folders !== null && finished === total;
+    if (complete && headerProgress.timer === null && !headerProgress.dismissed) {
+      headerProgress.timer = setTimeout(() => {
+        headerProgress.dismissed = true;
+        headerProgress.timer = null;
+        element.hidden = true;
+      }, 2500);
+    }
     element.classList.toggle("is-complete", complete);
     progress.hidden = complete;
     const description = complete ? "Indexing complete" : total ? `${finished} of ${total} items checked${paused ? "; paused during file processing"

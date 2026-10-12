@@ -43,6 +43,7 @@ const keyProtection = { token: null, generation: 0, firstRun: false, firstRunVis
 const savedSelection = { revision: 0, ready: false, pending: true, restoring: false, timer: null, writing: false, dirty: false, inFlight: null, saveFailed: false };
 const fileVerification = { ready: false, generation: 0, running: false, entries: new Map(), badges: new Map(), labels: new Map() };
 const archiveClassification = { running: false };
+const selectionMetadata = { ready: false, running: false, entries: new Map() };
 const KEY_DISCONNECTED_GUIDANCE = "Reconnect your key drive to continue.";
 const KEY_READ_ERROR = "Unable to read the saved key.";
 const MAX_SELECTED_FILES = 10000;
@@ -224,6 +225,7 @@ function invalidateSelectedFiles({ paths = [], reset = false } = {}) {
     const identity = pathIdentity(path);
     return identity === source || identity.startsWith(source.endsWith("/") ? source : `${source}/`);
   }));
+  for (const path of affected) selectionMetadata.entries.delete(path);
   for (const path of affected) if (/\.zip$/i.test(path)) {
     state.archiveClasses.delete(pathIdentity(path));
     fileVerification.entries.delete(path);
@@ -231,6 +233,7 @@ function invalidateSelectedFiles({ paths = [], reset = false } = {}) {
   }
   queueFileVerification(affected.filter((path) => /\.fenc$/i.test(path)), true);
   classifySelectedArchives();
+  loadSelectionMetadata();
 }
 
 function updateFileVerification(path) {
@@ -260,9 +263,81 @@ function updateFileVerification(path) {
     const originalName = status === "verified" ? result?.originalName : null;
     labels.name.textContent = originalName || baseName(path);
     labels.name.title = originalName ? `${originalName} · ${path}` : path;
-    labels.detail.textContent = status === "verified" && /\.zip$/i.test(path) && result.entryCount
-        ? `${result.entryCount} encrypted ${result.entryCount === 1 ? "file" : "files"}` : "";
-    labels.detail.hidden = !labels.detail.textContent;
+    const extension = (originalName || baseName(path)).split(".").pop();
+    const type = encrypted && !originalName && !/\.zip$/i.test(path) ? "Encrypted file"
+      : extension && extension !== (originalName || baseName(path)) ? `${extension.toUpperCase()} file` : "File";
+    const metadata = selectionMetadata.entries.get(path);
+    const count = status === "verified" && /\.zip$/i.test(path) && result.entryCount
+      ? `${result.entryCount} ${result.entryCount === 1 ? "file" : "files"}` : "";
+    labels.detail.textContent = [type, typeof metadata?.bytes === "number" ? formatBytes(metadata.bytes) : metadata?.error ? "Size unavailable" : "", count, label].filter(Boolean).join(" · ");
+    labels.detail.hidden = false;
+    labels.detail.classList.toggle("is-verified", status === "verified" && result?.complete !== false);
+    if (labels.archive) {
+      labels.archive.hidden = status !== "verified" || !result?.entryCount;
+      if (labels.archive.hidden) {
+        labels.archive.open = false;
+        labels.contents.replaceChildren();
+        labels.pages.hidden = true;
+        labels.archiveLoaded = false;
+        pagedLists.delete(labels.contents.id);
+      }
+    }
+  }
+}
+
+async function loadSelectionMetadata() {
+  if (!selectionMetadata.ready || selectionMetadata.running || state.shuttingDown) return;
+  const paths = [...fileVerification.labels.keys()].filter((path) => !selectionMetadata.entries.has(path)).slice(0, 100);
+  if (!paths.length) return;
+  const tokens = paths.map((path) => { const token = {}; selectionMetadata.entries.set(path, token); return token; });
+  selectionMetadata.running = true;
+  try {
+    const results = await invoke("get_selected_file_metadata", { paths });
+    paths.forEach((path, index) => {
+      if (!state.fileSet.has(pathIdentity(path)) || selectionMetadata.entries.get(path) !== tokens[index]) return;
+      Object.assign(tokens[index], results?.find((result) => pathIdentity(result.input) === pathIdentity(path)) || { error: "Unavailable" });
+      updateFileVerification(path);
+    });
+  } catch {
+    paths.forEach((path, index) => {
+      if (selectionMetadata.entries.get(path) !== tokens[index]) return;
+      tokens[index].error = "Unavailable";
+      updateFileVerification(path);
+    });
+  } finally {
+    selectionMetadata.running = false;
+    loadSelectionMetadata();
+  }
+}
+
+async function expandArchiveContents(path, labels) {
+  if (!labels.archive.open || labels.archiveLoaded || !state.keyLoaded || selectionBlocked()) return;
+  const token = fileVerification.entries.get(path);
+  if (token?.state !== "verified") return;
+  const revision = state.keyRevision;
+  labels.archiveLoaded = true;
+  const message = document.createElement("li");
+  message.textContent = "Loading contents…";
+  labels.contents.replaceChildren(message);
+  try {
+    // Preview only inspects authenticated names; it never writes output files.
+    const preview = await invoke("preview_job", { request: { operation: "decrypt", paths: [path], folderRoots: {}, outputDir: "", overwrite: false, removeOriginal: false, zip: false, compress: false } });
+    if (revision !== state.keyRevision || !state.keyLoaded || fileVerification.entries.get(path) !== token || fileVerification.labels.get(path) !== labels) return;
+    const parent = path.replace(/\\/g, "/").replace(/[^/]+$/, "");
+    const parentIdentity = pathIdentity(parent);
+    const prefix = parentIdentity.endsWith("/") ? parentIdentity : `${parentIdentity}/`;
+    renderPaged(labels.contents.id, labels.pages.id, preview.items, (entry) => {
+      const row = document.createElement("li");
+      const output = entry.output.replace(/\\/g, "/");
+      const name = pathIdentity(output).startsWith(prefix) ? output.slice(parent.length) : baseName(output);
+      row.textContent = `${name} · ${formatBytes(entry.bytes)}`;
+      row.title = name;
+      return row;
+    }, 50);
+  } catch (error) {
+    if (revision !== state.keyRevision || !state.keyLoaded || fileVerification.entries.get(path) !== token) return;
+    message.textContent = `Could not load contents: ${normalizeError(error)}. Collapse and expand to retry.`;
+    labels.archiveLoaded = false;
   }
 }
 
@@ -544,6 +619,7 @@ let pendingDeletionCursor = 0;
 let pendingDeletionDelay = 1000;
 const PENDING_DELETION_BATCH_SIZE = 100;
 const pagedLists = new Map();
+let archiveContentsId = 0;
 const filePicker = createFilePicker({ invoke, getState: () => state,
   isBlocked: () => emergencyUnlockPending || state.accessSetupRequired || (state.busy && state.keyLoaded),
   icon: sandboxIcon, baseName, document });
@@ -577,6 +653,7 @@ function renderPaged(listId, pagerId, items, renderRow, pageSize = PAGE_SIZE, be
         fragment.append(view.renderRow(view.items[index], index));
       }
       $(listId).replaceChildren(fragment);
+      if (listId === "file-list") loadSelectionMetadata();
       if (view.drawnPage !== view.page) {
         $(listId).scrollTop = 0;
         if (listId === "sandbox-list") $("sandbox-file-scroll").scrollTop = 0;
@@ -634,13 +711,39 @@ function renderControls() {
   const noFiles = state.files.length === 0;
   const blocked = busy || state.accessSetupRequired || !state.keyLoaded || noFiles;
   const encryptCount = state.files.filter(readyToEncrypt).length;
+  const encryptedCount = state.files.filter(encryptedCandidate).length;
+  const ciphertextOnly = encryptedCount > 0 && encryptCount === 0;
+  $("encrypt").hidden = ciphertextOnly;
+  $("view-sandbox").hidden = encryptedCount === 0;
+  $("decrypt").hidden = encryptedCount === 0;
+  $("verify").hidden = encryptedCount === 0;
+  $("encrypt").classList.toggle("primary", !ciphertextOnly);
+  $("view-sandbox").classList.toggle("primary", ciphertextOnly && state.sandboxAvailable);
+  $("decrypt").classList.toggle("primary", ciphertextOnly && !state.sandboxAvailable);
+  $("review-first").disabled = busy;
+  $("bundle-options").hidden = ciphertextOnly;
+  $("output-context").hidden = !ciphertextOnly;
+  $("compression-option").hidden = !$("zip").checked;
+  const deleting = state.originalDeletionSupported && $("remove-original").checked;
+  $("deletion-warning").hidden = !deleting;
+  $("deletion-warning").textContent = ciphertextOnly
+    ? "Decryption will delete encrypted originals after success. Viewing keeps originals. Normal deletion does not securely erase data."
+    : "Originals will be deleted after successful encryption or decryption. Normal deletion does not securely erase data.";
+  $("advanced-state").textContent = [$("overwrite").checked ? "Overwrite on" : "", deleting ? "Deletion on" : ""].filter(Boolean).join(" · ");
+  $("key-panel").classList.toggle("is-compact", state.keyLoaded);
+  $("key-panel").setAttribute("aria-labelledby", state.keyLoaded ? "fingerprint" : "key-heading");
+  $("open-key-options").textContent = state.keyLoaded ? "Change key" : "Key options";
+  const customOutput = $("output-dir").value.trim() !== "";
+  $("output-path-row").hidden = !customOutput && document.activeElement !== $("output-dir");
+  $("clear-output").setAttribute("aria-pressed", String(!customOutput));
+  $("choose-output").setAttribute("aria-pressed", String(customOutput));
   $("encrypt").textContent = encryptCount === 1 ? "Encrypt file" : "Encrypt files";
   $("generate").classList.toggle("primary", !state.keyLoaded && !state.keyDisconnected);
   $("browse-load").classList.toggle("primary", state.keyDisconnected);
   $("encrypt").disabled = blocked || encryptCount === 0;
-  $("decrypt").disabled = blocked;
+  $("decrypt").disabled = blocked || encryptedCount === 0;
   $("verify").disabled = blocked;
-  $("view-sandbox").disabled = blocked || !state.sandboxAvailable;
+  $("view-sandbox").disabled = blocked || !state.sandboxAvailable || encryptedCount === 0;
   $("view-sandbox").title = state.sandboxAvailable
     ? "View without saving decrypted files; the key file must stay readable."
     : state.keyDisconnected
@@ -653,6 +756,8 @@ function renderControls() {
   $("retry-selection-memory").hidden = !savedSelection.saveFailed;
   $("retry-selection-memory").disabled = savedSelection.writing || state.shuttingDown;
   $("generate").disabled = busy;
+  $("dialog-generate-key").disabled = busy;
+  $("dialog-browse-key").disabled = busy;
   $("load").disabled = busy;
   $("unload").disabled = busy || !state.keyLoaded;
   $("choose-recovery-key").disabled = false;
@@ -675,7 +780,6 @@ function renderControls() {
   $("clear-output").disabled = busy || $("output-dir").value.trim() === "";
   $("zip").disabled = busy;
   $("compress").disabled = busy || !$("zip").checked;
-  $("review-first").disabled = busy;
   $("overwrite").disabled = busy;
   $("remove-original").disabled = busy || !state.originalDeletionSupported;
   if (!state.originalDeletionSupported) $("remove-original").checked = false;
@@ -705,7 +809,9 @@ function renderControls() {
 
 function renderOutputHint() {
   const dir = $("output-dir").value.trim();
-  if ($("zip").checked) {
+  if (state.files.length && state.files.every(encryptedCandidate)) {
+    $("output-hint").textContent = `Decrypt restores original names ${dir ? "in the chosen folder" : "beside each encrypted file"}. Viewing does not save decrypted copies.`;
+  } else if ($("zip").checked) {
     const where = dir ? "to the chosen folder" : "beside the first selected file";
     $("output-hint").textContent = `One randomly named ZIP is saved ${where}. Add it later to decrypt its files.`;
   } else {
@@ -715,6 +821,8 @@ function renderOutputHint() {
 }
 
 function renderFiles() {
+  for (const path of selectionMetadata.entries.keys()) if (!state.fileSet.has(pathIdentity(path))) selectionMetadata.entries.delete(path);
+  for (const id of pagedLists.keys()) if (id.startsWith("archive-contents-")) pagedLists.delete(id);
   const empty = $("file-empty");
   empty.hidden = state.files.length > 0;
   $("selection-area").classList.toggle("has-files", state.files.length > 0);
@@ -731,7 +839,8 @@ function renderFiles() {
     const detail = document.createElement("div");
     detail.className = "file-detail";
     detail.hidden = true;
-    fileVerification.labels.set(path, { name, detail });
+    const labels = { name, detail };
+    fileVerification.labels.set(path, labels);
     const heading = document.createElement("div");
     heading.className = "file-name-row";
     const badge = document.createElement("span");
@@ -742,6 +851,24 @@ function renderFiles() {
     heading.append(name);
     text.append(heading);
     text.append(detail);
+    if (/\.zip$/i.test(path)) {
+      const archive = document.createElement("details");
+      archive.className = "archive-contents";
+      const summary = document.createElement("summary");
+      summary.textContent = "Preview contents";
+      const contents = document.createElement("ul");
+      contents.id = `archive-contents-${++archiveContentsId}`;
+      const pages = document.createElement("nav");
+      pages.id = `archive-pages-${archiveContentsId}`;
+      pages.className = "list-pages";
+      pages.setAttribute("aria-label", `Contents pages for ${baseName(path)}`);
+      pages.hidden = true;
+      archive.append(summary, contents, pages);
+      Object.assign(labels, { archive, contents, pages, archiveLoaded: false });
+      archive.addEventListener("toggle", () => expandArchiveContents(path, labels));
+      text.append(archive);
+      updateFileVerification(path);
+    }
 
     const remove = document.createElement("button");
     remove.type = "button";
@@ -761,6 +888,7 @@ function renderFiles() {
       state.folderRoots.delete(path);
       fileVerification.entries.delete(path);
       state.archiveClasses.delete(pathIdentity(path));
+      selectionMetadata.entries.delete(path);
       if (sandbox.recovery?.paths.includes(path)) {
         sandbox.recovery.paths = sandbox.recovery.paths.filter((source) => source !== path);
         sandbox.recovery.itemId = null;
@@ -1771,7 +1899,7 @@ async function checkSandboxKey() {
 }
 
 async function openSandbox(options = {}) {
-  const paths = options.paths || [...state.files];
+  const paths = options.paths || state.files.filter(encryptedCandidate);
   if (state.busy || state.selectionBusy || !state.sandboxAvailable || !paths.length) return;
   resetSandbox();
   sandbox.paths = [...paths];
@@ -1969,6 +2097,8 @@ async function init() {
   $("browse-load").addEventListener("click", () => {
     run(() => invoke("browse_key"), true);
   });
+  $("dialog-browse-key").addEventListener("click", () => runKeyOption(() => invoke("browse_key"), true));
+  $("dialog-generate-key").addEventListener("click", () => runKeyOption(() => invoke("generate_key", { path: $("key-path").value }), true));
 
   $("generate").addEventListener("click", () => {
     run(
@@ -2052,6 +2182,10 @@ async function init() {
     renderControls();
   });
 
+  $("open-settings").addEventListener("click", () => $("settings-dialog").showModal());
+  $("close-settings").addEventListener("click", () => $("settings-dialog").close());
+  $("settings-dialog").addEventListener("close", () => $("open-settings").focus());
+
   $("zip").addEventListener("change", () => {
     invalidatePreview();
     renderFiles();
@@ -2060,7 +2194,7 @@ async function init() {
   $("compress").addEventListener("change", invalidatePreview);
 
   for (const id of ["overwrite", "remove-original"]) {
-    $(id).addEventListener("change", invalidatePreview);
+    $(id).addEventListener("change", () => { invalidatePreview(); renderControls(); });
   }
 
   $("choose-output").addEventListener("click", () => {
@@ -2100,6 +2234,7 @@ async function init() {
     state.fileSet.clear();
     state.folderRoots.clear();
     state.archiveClasses.clear();
+    selectionMetadata.entries.clear();
     resetFileVerification();
     cancelSandboxRecovery();
     invalidatePreview();
@@ -2109,6 +2244,8 @@ async function init() {
   });
   $("recheck-files").addEventListener("click", () => {
     if (state.busy || state.selectionBusy) return;
+    selectionMetadata.entries.clear();
+    loadSelectionMetadata();
     queueFileVerification(state.files.filter((path) => /\.fenc$/i.test(path)), true);
     for (const path of state.files) if (/\.zip$/i.test(path)) fileVerification.entries.delete(path);
     classifySelectedArchives(true);
@@ -2262,13 +2399,15 @@ async function init() {
   else await maybeRestoreSelectedFiles();
   renderFiles();
   fileVerification.ready = true;
+  selectionMetadata.ready = true;
+  loadSelectionMetadata();
   startAutomaticVerification();
   filePicker.startWarmup();
 }
 
 async function prepareJob(operation) {
   if (selectionBlocked() || !state.keyLoaded) return;
-  const paths = operation === "encrypt" ? state.files.filter(readyToEncrypt) : [...state.files];
+  const paths = operation === "encrypt" ? state.files.filter(readyToEncrypt) : state.files.filter(encryptedCandidate);
   if (!paths.length) return;
   invalidatePreview();
   const revision = state.planRevision;
@@ -2276,10 +2415,10 @@ async function prepareJob(operation) {
       paths,
       folderRoots: Object.fromEntries(state.folderRoots),
       outputDir: $("output-dir").value,
-      overwrite: $("overwrite").checked,
-      removeOriginal: state.originalDeletionSupported && $("remove-original").checked,
-      zip: $("zip").checked,
-      compress: $("zip").checked && $("compress").checked,
+      overwrite: operation !== "verify" && $("overwrite").checked,
+      removeOriginal: operation !== "verify" && state.originalDeletionSupported && $("remove-original").checked,
+      zip: operation === "encrypt" && $("zip").checked,
+      compress: operation === "encrypt" && $("zip").checked && $("compress").checked,
       operation,
   };
   const preview = await run(() => invoke("preview_job", { request }), false);

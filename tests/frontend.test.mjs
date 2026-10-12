@@ -107,9 +107,9 @@ test("added encrypted files and folder ZIPs verify with an icon before the filen
   assert.equal(ui.count(), before);
   assert.equal(ui.refs.get("action-hint").textContent, "1 file ready to encrypt. 2 files verified and ready to view or decrypt.");
   assert.equal(heading.children[1].textContent, "private notes.txt");
-  assert.equal(rows[0].children[0].children[1].hidden, true);
+  assert.match(rows[0].children[0].children[1].textContent, /TXT file · Verified/);
   assert.equal(heading.children[1].title, "private notes.txt · C:/folder/one.fenc");
-  assert.equal(rows[1].children[0].children[1].textContent, "2 encrypted files");
+  assert.equal(rows[1].children[0].children[1].textContent, "ZIP file · 2 files · Verified");
   assert.equal(rows[1].children[0].children[0].children[1].textContent, "Photos.zip");
   assert.equal(rows[1].children[0].children[0].children[1].title, "Photos.zip · C:/folder/bundle.zip");
   assert.equal(ui.refs.get("result-summary").textContent, "1 succeeded, 0 failed");
@@ -170,10 +170,12 @@ test("verified original filenames clear on key loss and stay hidden for failed v
   ui.evaluate('applyStatus({keyLoaded:false,startupKeyUnavailable:true,fingerprint:null,keyRevision:2},false)');
   assert.equal(name.textContent, "opaque.fenc");
   assert.equal(name.title, "C:/opaque.fenc");
-  assert.equal(detail.hidden, true);
+  assert.match(detail.textContent, /Encrypted file · Key disconnected/);
+  assert.doesNotMatch(detail.textContent, /secret|TXT/);
   ui.evaluate('state.keyLoaded=true; state.keyDisconnected=false; fileVerification.entries.set("C:/opaque.fenc",{state:"failed",originalName:"untrusted.txt"}); updateFileVerification("C:/opaque.fenc")');
   assert.equal(name.textContent, "opaque.fenc");
-  assert.equal(detail.hidden, true);
+  assert.match(detail.textContent, /Encrypted file · Verification failed/);
+  assert.doesNotMatch(detail.textContent, /untrusted|TXT/);
 });
 
 test("automatic verification handles large selections in bounded batches", async () => {
@@ -738,7 +740,7 @@ test("launch warm-up uses the restored starting folder, stays bounded, and does 
   assert.equal(warmup.args.paths.length, 16);
   assert.ok(warmup.args.paths.every((path) => path.startsWith("C:/likely/folder-")));
   assert.notEqual(ui.refs.get("picker-dialog").open, true);
-  assert.deepEqual(calls.map(({ command }) => command), ["get_status", "restore_selected_files", "browse_file_picker", "warm_file_picker_folders"]);
+  assert.deepEqual(calls.map(({ command }) => command), ["get_status", "restore_selected_files", "get_selected_file_metadata", "browse_file_picker", "warm_file_picker_folders"]);
   finishWarmup({ processed: 16, paused: false });
   await settle();
   ui.evaluate("renderControls(); filePicker.startWarmup()");
@@ -789,7 +791,7 @@ test("the header indicator receives live startup progress, preserves final and p
   assert.equal(count.textContent, "Indexing complete");
   assert.equal(bar.hidden, true);
   assert.equal(ui.refs.get("indexing-progress-fill").style.width, "100%");
-  assert.equal(ui.timers.size, 0, "The header retains completed progress without a dismissal timer");
+  assert.equal(ui.timers.size, 1, "Completed indexing schedules one dismissal");
   assert.equal(indicator.hidden, false);
   emit(requests[1].args.requestId, 0);
   ui.evaluate("renderControls()");
@@ -801,6 +803,10 @@ test("the header indicator receives live startup progress, preserves final and p
   ui.refs.get("picker-cancel").handlers.get("click")();
   assert.equal(indicator.hidden, false, "The final count returns to its header position after closing the picker");
   assert.equal(count.textContent, "Indexing complete");
+  ui.fireDelay(2500);
+  assert.equal(indicator.hidden, true);
+  ui.evaluate("renderControls()");
+  assert.equal(indicator.hidden, true, "Completed indexing stays dismissed on later renders");
 });
 
 test("startup warm-up waits for a file job and resumes only the unfinished folders", async () => {
@@ -994,7 +1000,7 @@ test("the header indicator hides throughout picker work and returns after closin
   warms[1].resolve({ processed: 1, paused: false });
   await settle();
   assert.equal(ui.refs.get("indexing-progress-count").textContent, "Indexing complete");
-  assert.equal(ui.timers.size, 0);
+  assert.equal(ui.timers.size, 1);
   ui.evaluate("filePicker.open('files')");
   assert.equal(indicator.hidden, true);
   await settle();
@@ -1680,10 +1686,10 @@ test("startup restores remembered paths and folder roots when a saved key is loa
   assert.equal(ui.refs.get("file-count").textContent, "(2)");
   assert.equal(ui.refs.get("view-sandbox").disabled, false);
   assert.equal(ui.evaluate("state.pendingJob"), null);
-  assert.deepEqual(calls, ["get_status", "restore_selected_files", "browse_file_picker"]);
+  assert.deepEqual(calls, ["get_status", "restore_selected_files", "get_selected_file_metadata", "browse_file_picker"]);
   ui.events.get("key-status-changed")({ payload: { ...savedKeyStatus, keyRevision: 2 } });
   await settle();
-  assert.deepEqual(calls, ["get_status", "restore_selected_files", "browse_file_picker"], "later status changes do not reload the list");
+  assert.deepEqual(calls, ["get_status", "restore_selected_files", "get_selected_file_metadata", "browse_file_picker"], "later status changes do not reload the list");
 });
 
 test("a remembered list waits for an unavailable or protected file key and restores after it is loaded", async () => {
@@ -1701,7 +1707,7 @@ test("a remembered list waits for an unavailable or protected file key and resto
     await ui.evaluate("run(async()=>unlocked,true)");
     await settle();
     assert.equal(ui.evaluate("JSON.stringify(state.files)"), '["E:/private.fenc"]');
-    assert.deepEqual(calls, ["get_status", "browse_file_picker", "restore_selected_files"]);
+    assert.deepEqual(calls, ["get_status", "browse_file_picker", "restore_selected_files", "get_selected_file_metadata"]);
   }
 });
 
@@ -1867,7 +1873,7 @@ test("key reconnection keeps file selection and options without restarting work 
   assert.equal(ui.refs.get("overwrite").checked, true);
   assert.equal(ui.refs.get("remove-original").checked, true);
   assert.equal(ui.refs.get("output-dir").value, "C:/restored");
-  assert.deepEqual(calls, ["get_status", "restore_selected_files", "browse_file_picker", "remember_selected_files"]);
+  assert.deepEqual(calls, ["get_status", "restore_selected_files", "browse_file_picker", "get_selected_file_metadata", "remember_selected_files"]);
   changed({ payload: { ...disconnectedKeyStatus, keyRevision: 4 } });
   ui.refs.get("startup-key-dialog").close();
   ui.refs.get("clear-files").handlers.get("click")();
@@ -1876,7 +1882,7 @@ test("key reconnection keeps file selection and options without restarting work 
   assert.equal(ui.evaluate("state.files.length"), 0);
   assert.equal(ui.refs.get("decrypt").disabled, true);
   assert.equal(ui.refs.has("key-recovery-files"), false);
-  assert.deepEqual(calls, ["get_status", "restore_selected_files", "browse_file_picker", "remember_selected_files", "remember_selected_files"]);
+  assert.deepEqual(calls, ["get_status", "restore_selected_files", "browse_file_picker", "get_selected_file_metadata", "remember_selected_files", "remember_selected_files"]);
 });
 
 test("a preview finishing after disconnect and reconnect cannot reveal stale names or start a job", async () => {
@@ -1935,7 +1941,11 @@ test("optional job review summarizes the effective destructive policies and opti
   await ui.evaluate('prepareJob("encrypt")');
   assert.equal(requests.at(-1).removeOriginal, false);
   assert.match(ui.refs.get("preview-summary").textContent, /Originals: retained/);
+  ui.evaluate('addSelectedFiles(["C:/one.fenc"])');
   await ui.evaluate('prepareJob("verify")');
+  assert.deepEqual([...requests.at(-1).paths], ["C:/one.fenc"]);
+  assert.equal(requests.at(-1).removeOriginal, false);
+  assert.equal(requests.at(-1).overwrite, false);
   assert.doesNotMatch(ui.refs.get("preview-summary").textContent, /Existing outputs|Originals/);
 });
 
@@ -4238,6 +4248,122 @@ test("platform deletion policy is visible and removes ineffective deletion reque
   assert.equal(request.removeOriginal, false);
   assert.equal(ui.refs.get("remove-original").disabled, true);
   assert.match(ui.refs.get("original-deletion-hint").textContent, /Originals are retained/);
+});
+
+test("selection changes adapt actions without a task selector or losing output preferences", async () => {
+  const ui = fixture();
+  ui.evaluate('state.keyLoaded=true; state.sandboxAvailable=true; $("output-dir").value="C:/output"; $("zip").checked=true; addSelectedFiles(["C:/notes.txt"])');
+  assert.equal(ui.refs.get("encrypt").hidden, false);
+  assert.equal(ui.refs.get("view-sandbox").hidden, true);
+  assert.equal(ui.refs.get("decrypt").hidden, true);
+  assert.equal(ui.refs.get("compression-option").hidden, false);
+  ui.evaluate('replaceEncryptedInputs([{input:"C:/notes.txt",output:"C:/notes.fenc",ok:true}])');
+  await settle();
+  assert.equal(ui.refs.get("encrypt").hidden, true);
+  assert.equal(ui.refs.get("view-sandbox").hidden, false);
+  assert.equal(ui.refs.get("decrypt").hidden, false);
+  assert.equal(ui.refs.get("bundle-options").hidden, true);
+  assert.equal(ui.refs.get("output-dir").value, "C:/output");
+  assert.equal(ui.refs.get("zip").checked, true);
+  assert.match(ui.refs.get("output-hint").textContent, /Viewing does not save/);
+  ui.evaluate('addSelectedFiles(["C:/another.txt"])');
+  assert.equal(ui.refs.get("encrypt").hidden, false);
+  assert.equal(ui.refs.get("view-sandbox").hidden, false);
+  assert.equal(ui.refs.get("bundle-options").hidden, false);
+  const html = fs.readFileSync(new URL("../src/index.html", import.meta.url), "utf8");
+  assert.doesNotMatch(html, /task-selector|id="task-(encrypt|view|decrypt)"/);
+});
+
+test("mixed decryption only submits encrypted files and omits hidden ZIP options", async () => {
+  let request;
+  const ui = fixture(async (command, args) => {
+    if (command === "preview_job") { request = args.request; return { canRun: false, items: [], warnings: [], totalBytes: 0 }; }
+  });
+  ui.evaluate('state.keyLoaded=true; addSelectedFiles(["C:/plain.txt","C:/private.fenc"]); $("zip").checked=true; $("compress").checked=true');
+  await ui.evaluate('prepareJob("decrypt")');
+  assert.deepEqual([...request.paths], ["C:/private.fenc"]);
+  assert.equal(request.zip, false);
+  assert.equal(request.compress, false);
+});
+
+test("file sizes load only visible pages and stale results cannot populate a removed file", async () => {
+  const requests = [];
+  const ui = fixture((command, args) => {
+    if (command === "get_selected_file_metadata") return new Promise((resolve) => requests.push({ paths: [...args.paths], resolve }));
+  });
+  ui.evaluate('selectionMetadata.ready=true; addSelectedFiles(Array.from({length:230},(_,index)=>`C:/file-${index}.txt`))');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].paths.length, 100);
+  const removed = ui.refs.get("file-list").children[0].children[1];
+  removed.handlers.get("click")();
+  requests[0].resolve(requests[0].paths.map((input) => ({ input, bytes: 2048 })));
+  await settle();
+  assert.equal(ui.evaluate('selectionMetadata.entries.has("C:/file-0.txt")'), false);
+  requests[1].resolve(requests[1].paths.map((input) => ({ input, bytes: 4096 })));
+  await settle();
+  assert.match(ui.refs.get("file-list").children[0].children[0].children[1].textContent, /TXT file · 2.0 KB/);
+  ui.refs.get("file-pages").children[2].handlers.get("click")();
+  assert.equal(requests[2].paths.length, 100);
+  assert.ok(requests[2].paths.every((path) => !requests[0].paths.includes(path)));
+  requests[2].resolve(requests[2].paths.map((input) => ({ input, error: "Device unavailable" })));
+  await settle();
+  assert.match(ui.refs.get("file-list").children[0].children[0].children[1].textContent, /Size unavailable/);
+});
+
+test("archive contents are paged and cleared on key loss including delayed responses", async () => {
+  const previews = [];
+  const ui = fixture(async (command) => {
+    if (command === "get_status") return savedKeyStatus;
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "preview_job") return new Promise((resolve) => previews.push(resolve));
+  });
+  ui.context.savedKeyStatus = savedKeyStatus;
+  await ui.evaluate("init()");
+  ui.evaluate('addSelectedFiles(["C:/bundle.zip"])');
+  await settle();
+  ui.evaluate('fileVerification.entries.set("C:/bundle.zip",{state:"verified",entryCount:120,complete:true}); updateFileVerification("C:/bundle.zip")');
+  const labels = ui.evaluate('fileVerification.labels.get("C:/bundle.zip")');
+  labels.archive.open = true;
+  const loading = labels.archive.handlers.get("toggle")();
+  await settle();
+  previews[0]({ items: Array.from({ length: 120 }, (_, index) => ({ output: `C:/Folder/private-${index}.txt`, bytes: 1 })) });
+  await loading;
+  assert.equal(labels.contents.children.length, 50);
+  assert.equal(labels.contents.children[0].textContent, "Folder/private-0.txt · 1 B");
+  assert.equal(labels.pages.hidden, false);
+  labels.pages.children[2].handlers.get("click")();
+  assert.equal(labels.contents.children[0].textContent, "Folder/private-50.txt · 1 B");
+  ui.evaluate('applyStatus({...savedKeyStatus,keyLoaded:false,startupKeyUnavailable:true,keyRevision:1},false)');
+  assert.equal(labels.archive.hidden, true);
+  assert.equal(labels.contents.children.length, 0);
+  assert.equal(ui.evaluate('pagedLists.has(fileVerification.labels.get("C:/bundle.zip").contents.id)'), false);
+  ui.evaluate('applyStatus({...savedKeyStatus,keyRevision:2},false)');
+  await settle();
+  labels.archive.open = true;
+  const delayed = labels.archive.handlers.get("toggle")();
+  await settle();
+  ui.evaluate('applyStatus({...savedKeyStatus,keyLoaded:false,startupKeyUnavailable:true,keyRevision:3},false)');
+  previews[1]({ items: [{ output: "C:/private-late.txt", bytes: 1 }] });
+  await delayed;
+  assert.equal(labels.contents.children.length, 0);
+  assert.equal(labels.archive.hidden, true);
+});
+
+test("deletion stays visible when advanced options close and updates live in Settings", async () => {
+  const ui = fixture(async (command) => {
+    if (command === "get_status") return savedKeyStatus;
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+  });
+  await ui.evaluate("init()");
+  ui.evaluate('$("remove-original").checked=true; $("advanced-options").open=false; renderControls()');
+  assert.equal(ui.refs.get("deletion-warning").hidden, false);
+  assert.match(ui.refs.get("advanced-state").textContent, /Deletion on/);
+  ui.refs.get("open-settings").handlers.get("click")();
+  assert.equal(ui.refs.get("settings-dialog").open, true);
+  assert.match(ui.refs.get("update-status").textContent, /not configured/);
+  ui.refs.get("close-settings").handlers.get("click")();
+  assert.equal(ui.refs.get("settings-dialog").open, false);
+  assert.equal(ui.evaluate('document.activeElement === $("open-settings")'), true);
 });
 
 test("light warning text meets the small-text contrast threshold", () => {

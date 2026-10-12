@@ -22,7 +22,7 @@
           <p class="lede">Your files. Only your key.</p>
         </div>
         <div class="brand-tools">
-          <div id="indexing-progress" class="indexing-progress">
+          <div id="indexing-progress" class="indexing-progress" hidden>
             <span id="indexing-progress-icon" class="indexing-progress-icon" aria-hidden="true"></span>
             <div id="indexing-progress-bar" class="indexing-progress-bar" role="progressbar" aria-label="Indexing progress" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0">
               <span id="indexing-progress-fill" class="indexing-progress-fill"></span>
@@ -34,13 +34,14 @@
             <svg class="theme-icon-sun" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42" /></svg>
             <span id="theme-toggle-label">Dark mode</span>
           </button>
+          <button type="button" id="open-settings" class="text-button" aria-haspopup="dialog" aria-controls="settings-dialog">Settings</button>
         </div>
       </header>
 
       <main>
         <div id="alert" class="alert" role="alert" hidden></div>
         <div class="workspace">
-          <section class="panel key-panel" aria-labelledby="key-heading">
+          <section id="key-panel" class="panel key-panel" aria-labelledby="key-heading">
             <div class="key-main">
               <div class="key-intro">
                 <span class="step">STEP 01</span>
@@ -51,9 +52,9 @@
                 <div class="key-status-heading">
                   <span id="current-key-icon" class="key-status-icon" aria-hidden="true"></span>
                   <p id="fingerprint" class="fingerprint" aria-live="polite">No key loaded</p>
+                  <p id="key-filename" class="key-filename" hidden></p>
                 </div>
                 <p id="key-message" class="message" aria-live="polite"></p>
-                <p id="key-filename" class="key-filename" hidden></p>
               </div>
               <div class="key-toolbar">
                 <button type="button" class="text-button key-options-button" id="open-key-options" aria-haspopup="dialog" aria-controls="key-dialog">Key options <span aria-hidden="true">↗</span></button>
@@ -68,11 +69,11 @@
           <section class="panel files-panel" aria-labelledby="files-heading">
             <div class="files-head">
               <div>
-                <span class="step">STEP 02</span>
                 <h2 id="files-heading">Files <span id="file-count"></span></h2>
                 <p class="sub">Choose the files you want to protect, view, or restore.</p>
               </div>
               <div class="row">
+                <button type="button" class="text-button" id="clear-files" disabled>Clear list</button>
                 <button type="button" id="add-files"><span aria-hidden="true">+</span> Add files</button>
                 <button type="button" id="add-folder">Add folder</button>
               </div>
@@ -93,20 +94,34 @@
                 <ul id="file-list" class="file-list" aria-label="Selected files"></ul>
                 <nav id="file-pages" class="list-pages" aria-label="Selected file pages" hidden></nav>
               </div>
-              <div class="settings-group">
+              <div id="task-settings" class="settings-group">
+                <div id="output-options">
                 <div class="output-settings">
                   <div class="section-head output-heading">
-                    <label class="field-label" for="output-dir">Save to</label>
-                    <button type="button" class="text-button" id="clear-output" disabled>Reset to original folders</button>
+                    <label class="field-label" for="output-dir">Output folder</label>
+                    <span id="output-context" class="output-context" hidden>For decrypted copies</span>
                   </div>
-                  <div class="row output-row">
+                  <div class="destination-selector" role="group" aria-label="Output folder location">
+                    <button type="button" id="clear-output" aria-pressed="true">Original folders</button>
+                    <button type="button" id="choose-output" aria-pressed="false">Choose folder</button>
+                  </div>
+                  <div id="output-path-row" class="row output-row" hidden>
                     <input id="output-dir" type="text" spellcheck="false" autocomplete="off" placeholder="Same folder as each file" aria-describedby="output-hint" />
-                    <button type="button" id="choose-output">Choose folder</button>
                   </div>
                   <p id="output-hint" class="sub output-hint">Encrypted files get a random name. Decryption restores the original name.</p>
                 </div>
-                <div class="checks">
-                  <h3>Options</h3>
+                <div id="bundle-options" class="checks">
+                    <label class="option-card">
+                      <input id="zip" type="checkbox" />
+                      <span class="option-copy"><span class="option-title">Bundle into one ZIP</span><span class="option-detail">Keep files and folder paths together.</span></span>
+                    </label>
+                    <label id="compression-option" class="option-card compression-option" hidden>
+                      <input id="compress" type="checkbox" />
+                      <span class="option-copy"><span class="option-title">Compress before encryption</span><span class="option-detail">Reduce the size of the ZIP bundle.</span></span>
+                    </label>
+                </div>
+                <details id="advanced-options" class="advanced-options">
+                  <summary>Advanced options <span id="advanced-state" class="advanced-state"></span></summary>
                   <div class="options-grid">
                     <label class="option-card">
                       <input id="overwrite" type="checkbox" />
@@ -116,25 +131,18 @@
                       <input id="remove-original" type="checkbox" />
                       <span class="option-copy"><span class="option-title">Delete originals after success</span><span id="original-deletion-hint" class="option-detail">Normal deletion, not secure erasure.</span></span>
                     </label>
-                    <label class="option-card">
-                      <input id="zip" type="checkbox" />
-                      <span class="option-copy"><span class="option-title">Bundle into one ZIP</span><span class="option-detail">Keeps folder paths; older ZIPs still open.</span></span>
-                    </label>
-                    <label class="option-card">
-                      <input id="compress" type="checkbox" />
-                      <span class="option-copy"><span class="option-title">Compress before encryption</span><span class="option-detail">Available only with ZIP bundles.</span></span>
-                    </label>
                   </div>
+                </details>
+                <p id="deletion-warning" class="deletion-warning" role="status" hidden>Originals will be deleted after success. Normal deletion does not securely erase data.</p>
                 </div>
               </div>
             </div>
             <div class="actions">
               <button type="button" class="primary" id="encrypt" disabled>Encrypt files</button>
-              <button type="button" id="view-sandbox" disabled>View in sandbox</button>
-              <button type="button" id="decrypt" disabled>Decrypt files</button>
-              <button type="button" id="verify" disabled>Verify</button>
-              <label class="check review-option"><input id="review-first" type="checkbox" />Review plan first</label>
-              <button type="button" class="text-button" id="clear-files" disabled>Clear list</button>
+              <button type="button" class="primary" id="view-sandbox" disabled hidden>View in sandbox</button>
+              <button type="button" class="primary" id="decrypt" disabled hidden>Decrypt files</button>
+              <button type="button" class="text-button" id="verify" disabled hidden>Verify files</button>
+              <label id="review-option" class="check review-option"><input id="review-first" type="checkbox" />Review plan first</label>
               <button type="button" class="text-button" id="recheck-files" disabled>Recheck selected files</button>
               <button type="button" class="text-button" id="retry-selection-memory" hidden>Retry saving selection</button>
             </div>
@@ -323,6 +331,10 @@
           </div>
         </div>
         <div id="key-management-view" class="dialog-view">
+          <div class="row dialog-key-actions">
+            <button type="button" id="dialog-browse-key">Browse and load key</button>
+            <button type="button" id="dialog-generate-key">Generate and save key</button>
+          </div>
           <div class="dialog-section">
             <h3>Backup and rotation</h3>
             <p class="sub">Keep a backup in a separate location. A lost key cannot be recovered.</p>
@@ -437,13 +449,20 @@
       </dialog>
       <footer>
         <p class="footer-security">Processed on your device <span aria-hidden="true">&middot;</span> AEGIS-256 encryption</p>
-        <div class="footer-updates">
+      </footer>
+      <dialog id="settings-dialog" class="key-dialog settings-dialog" aria-labelledby="settings-heading">
+        <div class="dialog-head"><div><h2 id="settings-heading">Settings</h2><p class="sub">Keep FileEncrypt up to date.</p></div><button type="button" id="close-settings" class="dialog-close" aria-label="Close settings">&times;</button></div>
+        <div class="settings-dialog-body">
+          <h3>Software updates</h3>
+          <p class="sub">Check for a signed FileEncrypt update.</p>
+          <div class="row settings-update-actions">
           <button type="button" id="check-update" class="text-button" disabled>Check for updates</button>
           <button type="button" id="install-update" class="text-button" hidden>Install update</button>
           <button type="button" id="cancel-update" class="text-button" hidden>Cancel update</button>
-          <span id="update-status" aria-live="polite"></span>
+          </div>
+          <p id="update-status" class="sub" aria-live="polite"></p>
         </div>
-      </footer>
+      </dialog>
     </div>
     <dialog id="selection-save-dialog" aria-labelledby="selection-save-heading">
       <h2 id="selection-save-heading">File selection was not saved</h2>

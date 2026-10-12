@@ -13,6 +13,49 @@ use crate::commands::{lock, AppState};
 const MAX_FILES: usize = 10_000;
 const MAX_SAVED_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Serialize)]
+pub struct SelectedFileMetadata {
+    input: String,
+    bytes: Option<u64>,
+    error: Option<String>,
+}
+
+/// Fetch sizes for the current visible selection without reading file contents.
+#[tauri::command]
+pub async fn get_selected_file_metadata(
+    window: tauri::WebviewWindow,
+    paths: Vec<String>,
+) -> Result<Vec<SelectedFileMetadata>, String> {
+    if window.label() != "main" || paths.len() > 100 {
+        return Err("Read up to 100 selected file sizes from the main window.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|input| {
+                let result = fs::symlink_metadata(&input).and_then(|metadata| {
+                    crate::file_guard::regular(&metadata)?;
+                    Ok(metadata.len())
+                });
+                match result {
+                    Ok(bytes) => SelectedFileMetadata {
+                        input,
+                        bytes: Some(bytes),
+                        error: None,
+                    },
+                    Err(error) => SelectedFileMetadata {
+                        input,
+                        bytes: None,
+                        error: Some(error.to_string()),
+                    },
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
 #[derive(Default)]
 pub struct SelectionStore {
     revision: Mutex<u64>,

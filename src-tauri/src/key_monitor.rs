@@ -10,7 +10,6 @@ use tauri::{Emitter, Manager};
 use crate::commands::{self, lock};
 
 const FALLBACK: Duration = Duration::from_secs(1);
-const DISCONNECTED_FALLBACK: Duration = Duration::from_secs(30);
 const RETRIES: [Duration; 4] = [
     Duration::from_millis(100),
     Duration::from_millis(250),
@@ -113,16 +112,17 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    fn interval(&self, notifications_active: bool) -> Option<Duration> {
+    fn interval(&self) -> Option<Duration> {
         if self.armed {
             Some(Duration::from_millis(250))
         } else if self.sandbox_active {
             Some(Duration::from_millis(500))
         } else if self.path.is_none() {
             None
-        } else if self.waiting && notifications_active {
-            Some(DISCONNECTED_FALLBACK)
         } else {
+            // Arrival can precede a readable mount, and directory watches can
+            // disappear silently. Keep recovery checks fast after retries end;
+            // notifications supplement this fallback rather than replace it.
             Some(FALLBACK)
         }
     }
@@ -415,7 +415,7 @@ pub(crate) fn start(app: tauri::AppHandle) {
             }
             schedule.update(
                 Instant::now(),
-                after.interval(signal.notifications_active()),
+                after.interval(),
                 after.waiting,
                 events.external(),
             );
@@ -441,20 +441,19 @@ mod tests {
     }
 
     #[test]
-    fn notifications_reduce_disconnected_reads_without_weakening_security_intervals() {
+    fn recovery_keeps_a_fast_fallback_without_weakening_security_intervals() {
         let mut settings = settings();
-        assert_eq!(settings.interval(true), Some(Duration::from_secs(30)));
-        assert_eq!(settings.interval(false), Some(Duration::from_secs(1)));
+        assert_eq!(settings.interval(), Some(Duration::from_secs(1)));
         settings.sandbox_active = true;
-        assert_eq!(settings.interval(true), Some(Duration::from_millis(500)));
+        assert_eq!(settings.interval(), Some(Duration::from_millis(500)));
         settings.armed = true;
-        assert_eq!(settings.interval(true), Some(Duration::from_millis(250)));
+        assert_eq!(settings.interval(), Some(Duration::from_millis(250)));
         settings.armed = false;
         settings.sandbox_active = false;
         settings.waiting = false;
-        assert_eq!(settings.interval(true), Some(Duration::from_secs(1)));
+        assert_eq!(settings.interval(), Some(Duration::from_secs(1)));
         settings.path = None;
-        assert_eq!(settings.interval(true), None);
+        assert_eq!(settings.interval(), None);
     }
 
     #[test]
@@ -490,25 +489,54 @@ mod tests {
     fn arrival_retries_are_bounded_and_do_not_restart_on_state_wakeups() {
         let now = Instant::now();
         let mut schedule = Schedule::default();
-        let interval = Some(DISCONNECTED_FALLBACK);
+        let interval = settings().interval();
         schedule.update(now, interval, true, true);
-        let mut elapsed = Duration::ZERO;
-        for delay in RETRIES {
-            elapsed += delay;
+        // The periodic check at 1,000 ms runs between arrival retries.
+        for millis in [100, 350, 850, 1000, 1850] {
+            let elapsed = Duration::from_millis(millis);
             assert_eq!(schedule.deadline(), Some(now + elapsed));
             schedule.update(now + elapsed, interval, true, false);
         }
         assert!(schedule.retry.is_none());
-        assert_eq!(schedule.deadline(), Some(now + DISCONNECTED_FALLBACK));
+        assert_eq!(schedule.deadline(), Some(now + Duration::from_secs(2)));
         schedule.update(now + Duration::from_secs(2), interval, true, false);
         assert!(schedule.retry.is_none());
+        assert_eq!(schedule.deadline(), Some(now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn delayed_mount_and_missing_arrival_recover_on_the_fast_fallback() {
+        let now = Instant::now();
+        for arrival in [true, false] {
+            for readable_at in [Duration::from_secs(2), Duration::from_millis(5200)] {
+                let mut schedule = Schedule::default();
+                let interval = settings().interval();
+                schedule.update(now, interval, true, arrival);
+                let detected_at = loop {
+                    let check_at = schedule.deadline().unwrap();
+                    if check_at >= now + readable_at {
+                        break check_at.duration_since(now);
+                    }
+                    schedule.update(check_at, interval, true, false);
+                };
+                assert!(detected_at - readable_at <= Duration::from_secs(1));
+                assert_eq!(
+                    detected_at,
+                    if readable_at == Duration::from_secs(2) {
+                        Duration::from_secs(2)
+                    } else {
+                        Duration::from_secs(6)
+                    }
+                );
+            }
+        }
     }
 
     #[test]
     fn successfully_loading_or_unloading_cancels_arrival_retries() {
         let now = Instant::now();
         let mut schedule = Schedule::default();
-        schedule.update(now, Some(DISCONNECTED_FALLBACK), true, true);
+        schedule.update(now, Some(FALLBACK), true, true);
         schedule.update(now, Some(FALLBACK), false, false);
         assert!(schedule.retry.is_none());
         schedule.update(now, None, false, false);

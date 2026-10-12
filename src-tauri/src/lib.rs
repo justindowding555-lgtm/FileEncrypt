@@ -99,6 +99,7 @@ pub fn run() {
             file_picker::read_file_picker_names,
             file_selection::remember_selected_files,
             file_selection::restore_selected_files,
+            file_selection::get_selected_file_metadata,
             verification::verify_selected_files,
             commands::pick_save_path,
             commands::pick_output_dir,
