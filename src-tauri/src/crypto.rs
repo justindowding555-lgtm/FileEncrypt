@@ -1350,7 +1350,7 @@ fn ensure_no_linked_parent(root: &Path, output: &Path) -> Result<(), CryptoError
     {
         parent.push(part);
         match fs::symlink_metadata(&parent) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            Ok(meta) if crate::file_guard::is_link(&meta) || !meta.is_dir() => {
                 return Err(CryptoError::NotAFile(format!(
                     "unsafe output folder: {}",
                     parent.display()

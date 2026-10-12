@@ -202,6 +202,15 @@ fn scan_folder(path: &Path, budget: &mut ScanBudget<'_>) -> Result<bool, String>
             continue;
         }
         if kind.is_dir() {
+            let path = entry.path();
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if crate::file_guard::is_link(&metadata) => continue,
+                Ok(_) => {}
+                Err(error) => {
+                    incomplete = Some(error.to_string());
+                    continue;
+                }
+            }
             if directories.len() >= 1024 {
                 return Err(
                     "This folder tree is too deep to check. Browse a smaller subfolder.".into(),
@@ -233,7 +242,9 @@ fn scan_folder(path: &Path, budget: &mut ScanBudget<'_>) -> Result<bool, String>
                     }
                 }) {
                     Ok(true) => return Ok(true),
-                    Err(crypto::CryptoError::Io(error)) => incomplete = Some(error.to_string()),
+                    Err(error @ (crypto::CryptoError::Io(_) | crypto::CryptoError::Truncated)) => {
+                        incomplete = Some(error.to_string())
+                    }
                     _ => {}
                 }
             }
@@ -312,7 +323,24 @@ fn encrypted_archive_with(
 
 fn linked(metadata: &fs::Metadata) -> bool {
     // Match normal selection: cloud files remain usable, links are not followed.
-    metadata.file_type().is_symlink()
+    crate::file_guard::is_link(metadata)
+}
+
+fn appears_as_folder(metadata: &fs::Metadata) -> bool {
+    if metadata.is_dir() {
+        return true;
+    }
+    // Current Rust reports junctions as symlinks, which clears is_dir().
+    // They still belong with folders in the listing, and remain unselectable.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        metadata.file_type().is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn directory(path: &Path) -> Result<PickerDirectory, String> {
@@ -331,9 +359,10 @@ fn directory(path: &Path) -> Result<PickerDirectory, String> {
         }
         let entry = entry.map_err(|error| error.to_string())?;
         let path = entry.path();
-        let kind = entry.file_type().map_err(|error| error.to_string())?;
-        let folder = kind.is_dir();
-        let selectable = !kind.is_symlink() && (folder || kind.is_file());
+        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        let link = crate::file_guard::is_link(&metadata);
+        let folder = appears_as_folder(&metadata);
+        let selectable = !link && (folder || metadata.is_file());
         let encrypted = !folder
             && path
                 .extension()
@@ -925,5 +954,121 @@ mod tests {
         state.emergency_locked.store(true, Ordering::Release);
         assert!(read_names(&state, 2, vec![encrypted.display().to_string()]).is_err());
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    fn stored_zip(name: &str, payload: &[u8]) -> Vec<u8> {
+        let name = name.as_bytes();
+        let size = u32::try_from(payload.len()).unwrap();
+        let name_len = u16::try_from(name.len()).unwrap();
+        let push_u16 = |buf: &mut Vec<u8>, value: u16| buf.extend_from_slice(&value.to_le_bytes());
+        let push_u32 = |buf: &mut Vec<u8>, value: u32| buf.extend_from_slice(&value.to_le_bytes());
+        let mut zip = Vec::new();
+        push_u32(&mut zip, 0x0403_4b50);
+        push_u16(&mut zip, 20);
+        for _ in 0..4 {
+            push_u16(&mut zip, 0);
+        }
+        push_u32(&mut zip, 0);
+        push_u32(&mut zip, size);
+        push_u32(&mut zip, size);
+        push_u16(&mut zip, name_len);
+        push_u16(&mut zip, 0);
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(payload);
+        let offset = u32::try_from(zip.len()).unwrap();
+        push_u32(&mut zip, 0x0201_4b50);
+        push_u16(&mut zip, 20);
+        push_u16(&mut zip, 20);
+        for _ in 0..4 {
+            push_u16(&mut zip, 0);
+        }
+        push_u32(&mut zip, 0);
+        push_u32(&mut zip, size);
+        push_u32(&mut zip, size);
+        push_u16(&mut zip, name_len);
+        push_u16(&mut zip, 0);
+        push_u16(&mut zip, 0);
+        push_u16(&mut zip, 0);
+        push_u16(&mut zip, 0);
+        push_u32(&mut zip, 0);
+        push_u32(&mut zip, 0);
+        zip.extend_from_slice(name);
+        let central_size = u32::try_from(zip.len()).unwrap() - offset;
+        push_u32(&mut zip, 0x0605_4b50);
+        push_u16(&mut zip, 0);
+        push_u16(&mut zip, 0);
+        push_u16(&mut zip, 1);
+        push_u16(&mut zip, 1);
+        push_u32(&mut zip, central_size);
+        push_u32(&mut zip, offset);
+        push_u16(&mut zip, 0);
+        zip
+    }
+
+    #[test]
+    fn a_truncated_encrypted_entry_is_not_cached_as_an_ordinary_zip() {
+        let dir = TestDir::new();
+        let short = dir.0.join("short");
+        fs::create_dir(&short).unwrap();
+        fs::write(
+            short.join("bundle.zip"),
+            stored_zip("0123456789abcdef0123456789abcdef.fenc", b"abcd"),
+        )
+        .unwrap();
+        assert!(folder_contains_encrypted(&short, 100).is_err());
+        let ordinary = dir.0.join("ordinary");
+        fs::create_dir(&ordinary).unwrap();
+        let mut empty = vec![0x50, 0x4b, 0x05, 0x06];
+        empty.resize(22, 0);
+        fs::write(ordinary.join("notes.zip"), empty).unwrap();
+        assert!(!folder_contains_encrypted(&ordinary, 100).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directory_junctions_are_not_followed_or_used_as_output_parents() {
+        let dir = TestDir::new();
+        let selected = dir.0.join("selected");
+        let outside = dir.0.join("outside");
+        fs::create_dir(&selected).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(selected.join("local.txt"), b"local").unwrap();
+        fs::write(outside.join("hidden.fenc"), b"secret").unwrap();
+        let junction = selected.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let metadata = fs::symlink_metadata(&junction).unwrap();
+        assert!(crate::file_guard::is_link(&metadata));
+        assert!(appears_as_folder(&metadata));
+        assert!(!folder_contains_encrypted(&selected, 100).unwrap());
+        let listing = directory(&selected).unwrap();
+        let link = listing
+            .entries
+            .iter()
+            .find(|entry| entry.name == "link")
+            .unwrap();
+        assert!(link.folder);
+        assert!(!link.selectable);
+        let output = junction.join("out.fenc");
+        assert!(crate::file_guard::pin_output_parents(&output).is_err());
+        assert!(fs::read_dir(&outside)
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() != "out.fenc"));
+        let cycle = selected.join("cycle");
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&cycle)
+            .arg(&selected)
+            .status()
+            .unwrap()
+            .success());
+        assert!(!folder_contains_encrypted(&selected, 100).unwrap());
+        fs::remove_dir(&cycle).unwrap();
+        fs::remove_dir(&junction).unwrap();
     }
 }

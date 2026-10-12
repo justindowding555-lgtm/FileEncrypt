@@ -132,13 +132,13 @@ button.primary {
   box-shadow: inset 0 1px 0 #ffffff24, 0 4px 12px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 button.primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: linear-gradient(180deg, var(--accent-hover), var(--accent-hover));
   border-color: var(--accent-hover);
 }
-button.primary:active:not(:disabled) { background: var(--accent-hover); }
+button.primary:active:not(:disabled) { background: linear-gradient(180deg, var(--accent-hover), var(--accent-hover)); }
 :root[data-theme="dark"] button.primary { background: var(--accent); box-shadow: inset 0 1px 0 #ffffff18, 0 2px 4px #00000018; }
 :root[data-theme="dark"] button.primary:hover:not(:disabled),
-:root[data-theme="dark"] button.primary:active:not(:disabled) { background: var(--accent-hover); }
+:root[data-theme="dark"] button.primary:active:not(:disabled) { background: linear-gradient(180deg, var(--accent-hover), var(--accent-hover)); }
 .button-icon { display: block; width: 1.15rem; height: 1.15rem; flex: none; }
 .text-button {
   min-height: 2.5rem;
@@ -320,10 +320,13 @@ h3 { margin-bottom: 0; font-size: 0.9rem; letter-spacing: -0.01em; }
   box-shadow: inset 0 1px 0 var(--highlight), 0 32px 100px #030b244d, 0 8px 24px #030b2420;
 }
 .key-dialog::backdrop { background: var(--scrim); -webkit-backdrop-filter: blur(5px); backdrop-filter: blur(5px); }
-.dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding: 1.8rem 2rem 1.4rem; border-bottom: 1px solid var(--line); background: linear-gradient(135deg, color-mix(in srgb, var(--focus) 5%, var(--surface-top)), transparent); }
+.dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 1.8rem 2rem 1.4rem; border-bottom: 1px solid var(--line); background: linear-gradient(135deg, color-mix(in srgb, var(--focus) 5%, var(--surface-top)), transparent); }
+.dialog-head > div { min-width: 0; }
 .dialog-head h2 { font-size: 1.75rem; font-weight: 600; letter-spacing: -.04em; }
 .dialog-head .sub { margin-top: 4px; }
-.dialog-close { width: 2.3rem; min-height: 2.3rem; padding: 0; flex: none; border: 1px solid var(--line); border-radius: 50%; background: var(--control-bg); box-shadow: none; color: var(--muted); font-size: 1.35rem; font-weight: 400; }
+.dialog-close { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; min-height: 34px; padding: 0; flex: none; border: 0; border-radius: 9px; background: transparent; box-shadow: none; color: var(--muted); }
+.dialog-close svg { display: block; width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.dialog-close:hover:not(:disabled), .dialog-close:active:not(:disabled) { background: var(--danger-bg); color: var(--danger); box-shadow: none; transform: none; }
 .selection-save-dialog { padding: 1.75rem; }
 .selection-save-dialog > p { color: var(--muted); }
 .selection-save-dialog .row { margin-top: 1.5rem; }
@@ -535,12 +538,15 @@ body.drag-over .selection-area {
   color: var(--muted);
   box-shadow: none;
 }
-.file-menu-button:hover:not(:disabled),
-.file-menu-button[aria-expanded="true"] {
+.file-menu-button:hover:not(:disabled) {
   border-color: transparent;
-  background: var(--inset);
+  background: transparent;
   box-shadow: none;
   color: var(--text);
+}
+.file-menu-button:active:not(:disabled) {
+  background: transparent;
+  transform: none;
 }
 .file-menu-button svg { width: 16px; height: 16px; }
 .file-menu {
@@ -558,7 +564,9 @@ body.drag-over .selection-area {
 .file-menu .file-detail,
 .file-menu .file-detail.is-verified {
   margin: 0;
-  padding: 4px 6px 8px;
+  padding: 4px 10px 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--line);
   color: var(--muted);
   font-size: .76rem;
   white-space: normal;
@@ -568,36 +576,38 @@ body.drag-over .selection-area {
 .file-menu .file-menu-remove {
   width: 100%;
   justify-content: flex-start;
-  min-height: 32px;
-  margin-top: 6px;
-  padding: 8px 6px;
-  border-color: transparent;
-  border-top-color: var(--line);
-  border-radius: 0;
-}
-.file-menu .file-menu-contents:hover:not(:disabled) {
-  border-color: transparent;
-  border-top-color: var(--line);
-  background: var(--inset);
+  min-height: 36px;
+  margin-top: 2px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: .5rem;
+  background: transparent;
   box-shadow: none;
   color: var(--text);
+  font-size: .85rem;
+  font-weight: 500;
+}
+.file-menu .file-menu-contents:hover:not(:disabled) {
+  background: var(--inset);
 }
 .file-menu .file-menu-remove { color: var(--danger); }
 .file-menu .file-menu-remove:hover:not(:disabled) {
-  border-color: transparent;
-  border-top-color: var(--line);
   background: var(--danger-bg);
-  box-shadow: none;
   color: var(--danger);
 }
-.archive-contents-dialog[open] {
-  display: flex;
+.file-menu button:active:not(:disabled) { transform: none; }
+.file-menu button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.file-menu-icon { display: inline-flex; width: 16px; height: 16px; flex: none; }
+.file-menu-icon svg { display: block; width: 100%; height: 100%; }
+.archive-contents-dialog {
   flex-direction: column;
   width: min(520px, calc(100% - 32px));
   max-height: min(720px, calc(100vh - 40px));
   overflow: hidden;
 }
-.archive-contents-search { padding: 0 24px 12px; }
+.archive-contents-dialog[open] { display: flex; }
+.archive-contents-dialog .dialog-head { flex: none; padding: 24px; }
+.archive-contents-search { flex: none; padding: 16px 24px 12px; }
 .archive-contents-search input {
   width: 100%;
   min-width: 0;
@@ -613,17 +623,18 @@ body.drag-over .selection-area {
   min-height: 120px;
   max-height: min(60vh, 520px);
   margin: 0;
-  padding: 4px 24px 16px;
+  padding: 0 24px 24px;
   overflow: auto;
   list-style: none;
   font-size: 0.84rem;
 }
 .archive-contents-list li {
-  padding: 7px 0;
+  padding: 9px 0;
   border-bottom: 1px solid var(--line);
   overflow-wrap: anywhere;
 }
 .archive-contents-list li:last-child { border-bottom: 0; }
+.archive-contents-dialog .list-pages { flex: none; padding: 8px 24px 16px; }
 
 .picker-address input { flex: 1; min-width: 0; padding: 5px; border: 0; background: transparent; font-size: 0.8rem; }
 .picker-dialog #picker-list { display: block; position: relative; margin: 0; padding: 0; list-style: none; --picker-row-height: 53; --picker-row-gap: 3; --picker-column-min: 112; }
@@ -1090,22 +1101,40 @@ input[type="text"], input[type="password"], textarea, .explorer-search, .explore
   }
   .key-dialog[open] { opacity: 1; transform: translateY(0) scale(1); }
   .key-dialog:not([open]) { pointer-events: none; }
-  #sandbox-dialog::backdrop {
+  .file-menu {
+    opacity: 0;
+    transform: translateY(.45rem) scale(.985);
+    transform-origin: top right;
+    transition: opacity 160ms ease-out, transform 180ms ease-out, display 180ms allow-discrete;
+  }
+  .file-menu:not([hidden]) { opacity: 1; transform: translateY(0) scale(1); }
+  .file-menu[hidden] { pointer-events: none; }
+  #sandbox-dialog {
+    opacity: 0;
+    transform: translateY(.45rem) scale(.985);
+    transition: opacity 160ms ease-out, transform 180ms ease-out,
+      display 180ms allow-discrete, overlay 180ms allow-discrete;
+  }
+  #sandbox-dialog[open] { opacity: 1; transform: translateY(0) scale(1); }
+  #sandbox-dialog:not([open]) { pointer-events: none; }
+  .key-dialog::backdrop {
     opacity: 0;
     transition: opacity 180ms ease-out, display 180ms allow-discrete, overlay 180ms allow-discrete;
   }
-  #sandbox-dialog[open]::backdrop { opacity: 1; }
+  .key-dialog[open]::backdrop { opacity: 1; }
   @starting-style {
     .key-dialog[open] { opacity: 0; transform: translateY(.45rem) scale(.985); }
-    #sandbox-dialog[open]::backdrop { opacity: 0; }
+    .file-menu:not([hidden]) { opacity: 0; transform: translateY(.45rem) scale(.985); }
+    #sandbox-dialog[open] { opacity: 0; transform: translateY(.45rem) scale(.985); }
+    .key-dialog[open]::backdrop { opacity: 0; }
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .key-dialog, button, .empty-icon, .selection-area, .indexing-progress-fill, .file-row, .disclosure-icon { transition: none; }
-  .key-dialog, button:active:not(:disabled), .empty:active .empty-icon { transform: none !important; }
-  .key-dialog { opacity: 1; }
-  #sandbox-dialog::backdrop { transition: none; opacity: 1; }
+  .key-dialog, #sandbox-dialog, .file-menu, button, .empty-icon, .selection-area, .indexing-progress-fill, .file-row, .disclosure-icon { transition: none; }
+  .key-dialog, #sandbox-dialog, .file-menu, button:active:not(:disabled), .empty:active .empty-icon { transform: none !important; }
+  .key-dialog, #sandbox-dialog, .file-menu { opacity: 1; }
+  .key-dialog::backdrop { transition: none; opacity: 1; }
 }
 
 @media (prefers-reduced-transparency: reduce) {

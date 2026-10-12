@@ -55,6 +55,24 @@ pub fn regular(metadata: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
+/// A symlink, directory junction, or volume mount point.
+/// Cloud placeholder files also use the reparse attribute, and those stay usable.
+pub fn is_link(metadata: &Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub fn configure_read(options: &mut OpenOptions, delete: bool) {
     options.read(true);
     #[cfg(windows)]
@@ -439,7 +457,7 @@ pub(crate) fn pin_output_parents(output: &Path) -> io::Result<Vec<File>> {
             .filter(|path| !path.as_os_str().is_empty())
         {
             let metadata = fs::symlink_metadata(path)?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            if is_link(&metadata) || !metadata.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Output parents must be regular folders, without links.",
@@ -457,7 +475,7 @@ pub(crate) fn pin_output_parents(output: &Path) -> io::Result<Vec<File>> {
                     format!("Cannot protect output folder {}: {error}", path.display()),
                 )
             })?;
-            if file.metadata()?.file_type().is_symlink() {
+            if is_link(&file.metadata()?) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Output folder changed to a link.",

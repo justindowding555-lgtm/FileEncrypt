@@ -478,7 +478,7 @@ impl FolderIndex {
         let valid = path.is_absolute()
             && metadata
                 .as_ref()
-                .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
+                .is_ok_and(|metadata| metadata.is_dir() && !crate::file_guard::is_link(metadata));
         if !valid {
             return scan(input);
         }
@@ -1388,10 +1388,22 @@ mod tests {
         let target = folder.join("nested/bundle.zip");
         fs::copy(zip, &target).unwrap();
         let index = FolderIndex::default();
-        assert_eq!(
-            index.get(folder.display().to_string()).contains_encrypted,
-            Some(true)
-        );
+        let settled = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let result = index.get(folder.display().to_string());
+                let overlapped = result
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("changed while it was being checked"));
+                if result.contains_encrypted.is_some() || !overlapped {
+                    return result;
+                }
+                assert!(Instant::now() < deadline, "native events did not settle");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert_eq!(settled().contains_encrypted, Some(true));
         let key = normalized(&fs::canonicalize(&folder).unwrap());
         fs::write(&target, b"now an ordinary, unencrypted file").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1408,10 +1420,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(
-            index.get(folder.display().to_string()).contains_encrypted,
-            Some(false)
-        );
+        assert_eq!(settled().contains_encrypted, Some(false));
         index.stop();
     }
 

@@ -16,6 +16,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     generation: 0, nameGeneration: 0, folderGeneration: 0, archiveGeneration: 0, loading: false, refreshing: false, navigationFailed: false, reading: false, checkingFolders: false, accepting: false,
     query: "", encryptedOnly: false, sort: "name", view: "details", error: "", selectionMessage: "", anchor: null, rows: new Map(), resolve: null };
   let keyRevision = null, keyLoaded = false, keyFingerprint = null;
+  let closingPresentation = null, hiddenClosures = 0;
   const warmup = { started: false, running: false, done: false, folders: null, processed: 0, activity: 0,
     request: 0, requestOffset: 0, progress: 0, incomplete: 0 };
   const headerProgress = { signature: "", dismissed: false, timer: null };
@@ -202,7 +203,18 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     renderIndexProgress();
   }
 
-  function clear() {
+  function clearPresentation() {
+    closingPresentation = null;
+    $("index-spinner").hidden = true;
+    $("list").replaceChildren();
+    $("list").style.height = "0px";
+    $("scroll").scrollTop = 0;
+    $("locations").replaceChildren();
+    $("search").value = $("path").value = "";
+    $("status").textContent = $("location-name").textContent = "";
+  }
+
+  function clear({ preservePresentation = false } = {}) {
     clearTimeout(renderTimer); clearTimeout(searchTimer);
     renderTimer = searchTimer = null;
     clearChanges();
@@ -224,13 +236,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     picker.query = "";
     picker.error = "";
     picker.reading = picker.checkingFolders = picker.loading = picker.refreshing = picker.accepting = false;
-    $("index-spinner").hidden = true;
-    $("list").replaceChildren();
-    $("list").style.height = "0px";
-    $("scroll").scrollTop = 0;
-    $("locations").replaceChildren();
-    $("search").value = $("path").value = "";
-    $("status").textContent = $("location-name").textContent = "";
+    if (!preservePresentation) clearPresentation();
     renderIndexProgress();
   }
 
@@ -238,8 +244,26 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     if (!picker.active) return;
     const resolve = picker.resolve;
     picker.resolve = null;
-    clear();
-    if ($("dialog").open) $("dialog").close();
+    picker.active = false;
+    const dialog = $("dialog");
+    if (dialog.open) {
+      // Consume the queued native event even if the picker reopens first.
+      hiddenClosures++;
+      dialog.close();
+    }
+    const animations = dialog.getAnimations?.().filter((animation) =>
+      ["opacity", "transform", "display", "overlay"].includes(animation.transitionProperty)) || [];
+    const state = getState();
+    const preservePresentation = animations.length > 0 && !state.emergencyLocked && !state.keyDisconnected;
+    // Invalidate pending work immediately; keep only the inert exit presentation.
+    clear({ preservePresentation });
+    if (preservePresentation) {
+      const presentation = {};
+      closingPresentation = presentation;
+      Promise.allSettled(animations.map((animation) => animation.finished)).then(() => {
+        if (closingPresentation === presentation) clearPresentation();
+      });
+    }
     resolve?.(selection);
     resumeWarmup();
   }
@@ -400,11 +424,24 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
         else { selectEntries([entry]); if (picker.selected.has(pathKey(entry.path))) accept(); else renderSelection(); }
       };
       button.addEventListener("dblclick", open);
+      const rowDisabled = (row) => {
+        const entry = virtual.entries[row];
+        return !entry || selectionBlocked() || !entry.selectable || (picker.mode === "folder" && !entry.folder);
+      };
       button.addEventListener("keydown", (event) => {
         if (event.key === "Enter") { event.preventDefault(); open(); }
-        const target = { ArrowDown: index + columns, ArrowUp: index - columns,
-          ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: virtual.entries.length - 1 }[event.key];
-        if (target === undefined || target < 0 || target >= virtual.entries.length) return;
+        let target;
+        if (event.key === "Home" || event.key === "End") {
+          const direction = event.key === "Home" ? 1 : -1;
+          target = event.key === "Home" ? 0 : virtual.entries.length - 1;
+          while (target >= 0 && target < virtual.entries.length && rowDisabled(target)) target += direction;
+        } else {
+          const step = { ArrowDown: columns, ArrowUp: -columns, ArrowRight: 1, ArrowLeft: -1 }[event.key];
+          if (!step) return;
+          target = index + step;
+          while (target >= 0 && target < virtual.entries.length && rowDisabled(target)) target += step;
+        }
+        if (target < 0 || target >= virtual.entries.length || rowDisabled(target)) return;
         event.preventDefault();
         const top = Math.floor(target / columns) * stride;
         if (top < scroll.scrollTop) scroll.scrollTop = top;
@@ -421,7 +458,22 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       fragment.append(row);
     }
     list.replaceChildren(fragment);
-    if (focused) (picker.rows.get(focused) || scroll).focus({ preventScroll: true });
+    if (focused) {
+      const current = picker.rows.get(focused);
+      if (current) current.focus({ preventScroll: true });
+      else {
+        const previous = virtual.entries.findIndex((entry) => entry.path === focused);
+        const direction = previous < start ? 1 : -1;
+        let cursor = previous < start ? start : end - 1;
+        let landed = null;
+        while (cursor >= start && cursor < end) {
+          const button = picker.rows.get(virtual.entries[cursor].path);
+          if (button && !button.disabled) { landed = button; break; }
+          cursor += direction;
+        }
+        (landed || scroll).focus({ preventScroll: true });
+      }
+    }
   }
 
   async function classifyArchives() {
@@ -445,7 +497,16 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
         readNames();
       }
     } catch (error) {
-      if (picker.active && generation === picker.generation && epoch === picker.archiveGeneration) { picker.error = String(error); renderStatus(); }
+      // Match folder checks: a failed batch is an unavailable result, not a
+      // permanent "still indexing" state and not a reason to hide the archive.
+      if (!(picker.active && generation === picker.generation && epoch === picker.archiveGeneration)) return;
+      for (const entry of archives) {
+        if (entry.encryptedArchive !== undefined) continue;
+        entry.encryptedArchive = null;
+        entry.archiveError = String(error);
+        updateCompletion(entry);
+      }
+      scheduleRender(picker.sort === "type", picker.encryptedOnly);
     }
   }
 
@@ -731,6 +792,8 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
 
   function applyStatus() {
     const state = getState();
+    if (closingPresentation && (state.emergencyLocked || state.keyDisconnected
+        || keyRevision !== state.keyRevision || keyLoaded !== state.keyLoaded || keyFingerprint !== state.keyFingerprint)) clearPresentation();
     if (keyRevision === state.keyRevision && keyLoaded === state.keyLoaded && keyFingerprint === state.keyFingerprint) return;
     keyRevision = state.keyRevision;
     keyLoaded = state.keyLoaded;
@@ -747,6 +810,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
 
   function open(mode) {
     if (picker.active) return Promise.resolve({ paths: [], roots: {} });
+    clearPresentation();
     picker.active = true;
     renderIndexProgress();
     picker.mode = mode;
@@ -774,7 +838,10 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     $("close").addEventListener("click", () => finish());
     $("cancel").addEventListener("click", () => finish());
     $("dialog").addEventListener("cancel", (event) => { event.preventDefault(); finish(); });
-    $("dialog").addEventListener("close", () => finish());
+    $("dialog").addEventListener("close", () => {
+      if (hiddenClosures) { hiddenClosures--; return; }
+      finish();
+    });
     $("accept").addEventListener("click", () => accept());
     $("system").addEventListener("click", () => accept(true));
     $("refresh").addEventListener("click", () => refreshDirectory(true));

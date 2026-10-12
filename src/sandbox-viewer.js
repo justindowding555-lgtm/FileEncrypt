@@ -349,11 +349,23 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
         fill.setAttribute("aria-label", filled ? "Fit entire video" : "Fill viewing area");
         fill.setAttribute("title", filled ? "Fit entire video" : "Fill viewing area (crops edges)");
       });
-      overlay.addEventListener("click", togglePlayback);
-      media.addEventListener("click", togglePlayback);
-      media.addEventListener("dblclick", player.mediaKeys.toggleFocus);
+      let surfaceClick = null;
+      const scheduleSurfaceToggle = (event) => {
+        if ((event?.detail || 1) > 1) return;
+        clearTimeout(surfaceClick);
+        surfaceClick = setTimeout(() => { surfaceClick = null; togglePlayback(); }, 250);
+      };
+      const focusFromDoubleClick = (event) => {
+        event?.preventDefault?.();
+        clearTimeout(surfaceClick);
+        surfaceClick = null;
+        player.mediaKeys.toggleFocus();
+      };
+      overlay.addEventListener("click", scheduleSurfaceToggle);
+      media.addEventListener("click", scheduleSurfaceToggle);
+      screen.addEventListener("dblclick", focusFromDoubleClick);
       document.getElementById("video-close").addEventListener("click", () => send("close"));
-      window.addEventListener("pagehide", () => { playbackRequest++; media.pause(); });
+      window.addEventListener("pagehide", () => { clearTimeout(surfaceClick); surfaceClick = null; playbackRequest++; media.pause(); });
     }
     paint();
   }

@@ -291,7 +291,7 @@
         </footer>
       </dialog>
       <dialog id="sandbox-properties" class="key-dialog explorer-properties" aria-labelledby="sandbox-properties-heading">
-        <div class="dialog-head"><div><span class="step">FILE INFORMATION</span><h2 id="sandbox-properties-heading">Properties</h2></div><button type="button" id="close-sandbox-properties" class="dialog-close" aria-label="Close file information">&times;</button></div>
+        <div class="dialog-head"><div><span class="step">FILE INFORMATION</span><h2 id="sandbox-properties-heading">Properties</h2></div><button type="button" id="close-sandbox-properties" class="dialog-close" aria-label="Close file information"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button></div>
         <div class="explorer-properties-body"><span id="sandbox-property-icon"></span><h3 id="sandbox-property-name"></h3><dl><div><dt>Type</dt><dd id="sandbox-property-type"></dd></div><div><dt>Location</dt><dd id="sandbox-property-location"></dd></div><div><dt>Access</dt><dd>Read only</dd></div></dl><p class="sub">Double-click a file to open it in a private preview window.</p></div>
       </dialog>
       <dialog id="key-dialog" class="key-dialog" aria-labelledby="key-dialog-heading" aria-describedby="key-dialog-description">
@@ -301,7 +301,7 @@
             <h2 id="key-dialog-heading">Key options</h2>
             <p id="key-dialog-description" class="sub">Manage the key file used for this workspace.</p>
           </div>
-          <button type="button" class="dialog-close" id="close-key-options" aria-label="Close key options">×</button>
+          <button type="button" class="dialog-close" id="close-key-options" aria-label="Close key options"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button>
         </div>
         <div id="key-dialog-alert" class="alert" role="alert" hidden></div>
         <div id="access-setup-warning" class="alert" role="status" aria-live="polite" hidden></div>
@@ -457,7 +457,7 @@
         <p class="footer-security"><svg aria-hidden="true"><use href="explorer-icons.svg#shield" /></svg> Processed on your device <span aria-hidden="true">&middot;</span> AEGIS-256 encryption</p>
       </footer>
       <dialog id="settings-dialog" class="key-dialog settings-dialog" aria-labelledby="settings-heading">
-        <div class="dialog-head"><div><span class="step">FILEENCRYPT</span><h2 id="settings-heading">Settings</h2><p class="sub">Keep FileEncrypt up to date.</p></div><button type="button" id="close-settings" class="dialog-close" aria-label="Close settings">&times;</button></div>
+        <div class="dialog-head"><div><span class="step">FILEENCRYPT</span><h2 id="settings-heading">Settings</h2><p class="sub">Keep FileEncrypt up to date.</p></div><button type="button" id="close-settings" class="dialog-close" aria-label="Close settings"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button></div>
         <div class="settings-dialog-body">
           <div class="settings-app"><img src="icon.svg" width="48" height="48" alt="" /><div><strong>FileEncrypt</strong><p>Your files. Only your key.</p></div><svg aria-hidden="true"><use href="explorer-icons.svg#shield" /></svg></div>
           <h3>Software updates</h3>
@@ -476,12 +476,13 @@
             <h2 id="archive-contents-heading">Archive contents</h2>
             <p id="archive-contents-summary" class="sub"></p>
           </div>
-          <button type="button" id="close-archive-contents" class="dialog-close" aria-label="Close archive contents">&times;</button>
+          <button type="button" id="close-archive-contents" class="dialog-close" aria-label="Close archive contents"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button>
         </div>
         <div class="archive-contents-search">
           <input id="archive-contents-search" type="search" placeholder="Search files" aria-label="Search files in this archive" spellcheck="false" autocomplete="off" />
         </div>
         <ul id="archive-contents-list" class="archive-contents-list"></ul>
+        <nav id="archive-contents-pages" class="list-pages" aria-label="Archive content pages" hidden></nav>
       </dialog>
     </div>
     <dialog id="selection-save-dialog" class="key-dialog selection-save-dialog" aria-labelledby="selection-save-heading">

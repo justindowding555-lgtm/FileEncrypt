@@ -712,6 +712,24 @@ test("Shift picker ranges follow current sort and filter identities while retain
   assert.equal(ui.refs.get("picker-selection").textContent, "0 files selected");
 });
 
+test("picker arrows skip a disabled row and leave it unselected", async () => {
+  const ui = fixture(async (command) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [
+      pickerEntry("C:/vault/one.txt"), pickerEntry("C:/vault/two.txt", { selectable: false }), pickerEntry("C:/vault/three.txt"),
+    ]);
+  });
+  ui.evaluate('filePicker.init(); filePicker.open("files")');
+  await settle();
+  const down = { key: "ArrowDown", preventDefault() {} };
+  pickerButton(ui, "C:/vault/one.txt").handlers.get("keydown")(down);
+  ui.context.document.activeElement.handlers.get("keydown")(down);
+  assert.equal(ui.context.document.activeElement.pickerPath, "C:/vault/three.txt");
+  assert.equal(pickerButton(ui, "C:/vault/two.txt").attributes.get("aria-pressed"), "false");
+  ui.context.document.activeElement.handlers.get("keydown")({ key: "ArrowUp", preventDefault() {} });
+  assert.equal(ui.context.document.activeElement.pickerPath, "C:/vault/one.txt");
+  assert.equal(pickerButton(ui, "C:/vault/two.txt").attributes.get("aria-pressed"), "false");
+});
+
 test("the file picker searches unlocked names and adds the actual encrypted path, without previewing contents", async () => {
   const calls = [];
   const ui = fixture(async (command, args) => {
@@ -747,6 +765,100 @@ test("the file picker searches unlocked names and adds the actual encrypted path
   assert.equal(ui.refs.get("picker-dialog").open, false);
   assert.equal(ui.refs.get("picker-list").children.length, 0);
   assert.deepEqual(calls.map(({ command }) => command), ["browse_file_picker", "read_file_picker_names", "classify_file_picker_archives", "classify_file_picker_folders", "expand_dropped_paths"]);
+});
+
+test("picker dismissal keeps its layout until every exit transition finishes", async () => {
+  for (const action of ["close", "cancel", "escape", "accept"]) {
+    const ui = fixture(async (command, args) => {
+      if (command === "browse_file_picker") return pickerDirectory("C:/vault", [pickerEntry("C:/vault/plain.txt")]);
+      if (command === "expand_dropped_paths") return { paths: args.paths, roots: {} };
+    });
+    ui.evaluate('filePicker.init()');
+    const picking = ui.evaluate('filePicker.open("files")');
+    await settle();
+    pickerButton(ui, "C:/vault/plain.txt").handlers.get("click")();
+    const list = ui.refs.get("picker-list"), rows = list.children, height = list.style.height;
+    let finishOpacity, finishTransform;
+    ui.refs.get("picker-dialog").getAnimations = () => [
+      { transitionProperty: "opacity", finished: new Promise((resolve) => { finishOpacity = resolve; }) },
+      { transitionProperty: "transform", finished: new Promise((resolve) => { finishTransform = resolve; }) },
+    ];
+    if (action === "escape") ui.refs.get("picker-dialog").handlers.get("cancel")({ preventDefault() {} });
+    else await ui.refs.get(`picker-${action}`).handlers.get("click")();
+    const selection = await picking;
+    assert.equal(selection.paths.length, action === "accept" ? 1 : 0);
+    assert.equal(ui.refs.get("picker-dialog").open, false);
+    assert.equal(list.children, rows);
+    assert.equal(list.style.height, height);
+    assert.equal(ui.timers.size, 0);
+    finishOpacity();
+    await settle();
+    assert.equal(list.children, rows);
+    finishTransform();
+    await settle();
+    assert.equal(list.children.length, 0);
+    assert.equal(list.style.height, "0px");
+  }
+});
+
+test("an old picker close event or cancelled transition cannot clear a reopened picker", async () => {
+  const ui = fixture(async (command) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [pickerEntry("C:/vault/plain.txt")]);
+  });
+  ui.evaluate('filePicker.init(); filePicker.open("files")');
+  await settle();
+  const dialog = ui.refs.get("picker-dialog");
+  dialog.close = function () { this.open = false; };
+  let cancel;
+  const finished = new Promise((resolve, reject) => { cancel = reject; });
+  dialog.getAnimations = () => [{ transitionProperty: "transform", finished }];
+  ui.refs.get("picker-close").handlers.get("click")();
+  ui.evaluate('filePicker.open("files")');
+  await settle();
+  const rows = ui.refs.get("picker-list").children;
+  dialog.handlers.get("close")();
+  cancel(new Error("Transition cancelled by reopening"));
+  await settle();
+  assert.equal(dialog.open, true);
+  assert.equal(ui.refs.get("picker-list").children, rows);
+  assert.equal(rows.length, 1);
+});
+
+test("key changes discard a closing picker immediately and late names cannot repopulate it", async () => {
+  let finishNames, finishExit;
+  const ui = fixture(async (command) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [pickerEntry("C:/vault/one.fenc")]);
+    if (command === "read_file_picker_names") return new Promise((resolve) => { finishNames = resolve; });
+  });
+  ui.evaluate('filePicker.init(); state.keyLoaded=true; filePicker.open("files")');
+  await settle();
+  const finished = new Promise((resolve) => { finishExit = resolve; });
+  ui.refs.get("picker-dialog").getAnimations = () => [{ transitionProperty: "opacity", finished }];
+  ui.refs.get("picker-close").handlers.get("click")();
+  const rows = ui.refs.get("picker-list").children;
+  finishNames([{ input: "C:/vault/one.fenc", originalName: "late-secret.txt" }]);
+  await settle();
+  assert.equal(ui.refs.get("picker-list").children, rows);
+  assert.equal(rows[0].children[0].children[1].textContent, "one.fenc");
+  ui.evaluate('state.keyRevision++; filePicker.applyStatus()');
+  assert.equal(ui.refs.get("picker-list").children.length, 0);
+  finishExit();
+  await settle();
+  assert.equal(ui.refs.get("picker-list").children.length, 0);
+});
+
+test("picker dismissal clears immediately without exit transitions", async () => {
+  for (const animations of [undefined, [], [{ finished: new Promise(() => {}) }]]) {
+    const ui = fixture(async (command) => {
+      if (command === "browse_file_picker") return pickerDirectory("C:/vault", [pickerEntry("C:/vault/plain.txt")]);
+    });
+    ui.evaluate('filePicker.init(); filePicker.open("files")');
+    await settle();
+    if (animations) ui.refs.get("picker-dialog").getAnimations = () => animations;
+    ui.refs.get("picker-cancel").handlers.get("click")();
+    assert.equal(ui.refs.get("picker-list").children.length, 0);
+    assert.equal(ui.timers.size, 0);
+  }
 });
 
 test("launch warm-up uses the restored starting folder, stays bounded, and does not block startup", async () => {
@@ -1687,6 +1799,26 @@ test("picker scrolling unloads distant rows, preserves selections, and supports 
   ui.refs.get("picker-cancel").handlers.get("click")();
   await picking;
   assert.equal(list.children.length, 0);
+});
+
+test("picker scrolling keeps keyboard focus on a visible enabled row", async () => {
+  const entries = Array.from({ length: 200 }, (_, index) => pickerEntry(`C:/vault/${String(index).padStart(3, "0")}.txt`));
+  const ui = fixture(async (command) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", entries);
+  });
+  ui.evaluate('filePicker.init(); filePicker.open("files")');
+  await settle();
+  pickerButton(ui, "C:/vault/000.txt").focus();
+  const scroll = ui.refs.get("picker-scroll");
+  scroll.scrollTop = 5600;
+  scroll.handlers.get("scroll")();
+  const active = ui.context.document.activeElement;
+  const visible = ui.refs.get("picker-list").children.map((row) => row.children[0]);
+  assert.ok(visible.includes(active));
+  assert.notEqual(active.pickerPath, "C:/vault/000.txt");
+  const before = Number(active.pickerPath.match(/(\d+)\.txt$/)[1]);
+  active.handlers.get("keydown")({ key: "ArrowDown", preventDefault() {} });
+  assert.equal(Number(ui.context.document.activeElement.pickerPath.match(/(\d+)\.txt$/)[1]), before + 1);
 });
 
 test("a late folder response cannot replace a newer picker location", async () => {
@@ -2855,6 +2987,7 @@ test("video transport, timeline, volume, and playback states follow the media", 
   assert.equal(control("video-resolution").hidden, false);
   assert.equal(control("player-duration").textContent, "3:00");
   click("video-overlay-play");
+  viewer.flush();
   assert.equal(viewer.media.paused, false);
   assert.equal(control("video-overlay-play").hidden, true);
   assert.equal(control("player").classList.classes.has("is-playing"), true);
@@ -2882,12 +3015,14 @@ test("video transport, timeline, volume, and playback states follow the media", 
   viewer.mediaHandlers.get("playing")();
   assert.equal(control("video-waiting").hidden, true);
   viewer.mediaHandlers.get("click")();
+  viewer.flush();
   assert.equal(viewer.media.paused, true);
   assert.equal(control("video-overlay-label").textContent, "Resume video");
   viewer.media.ended = true;
   viewer.mediaHandlers.get("ended")();
   assert.equal(control("video-overlay-label").textContent, "Replay video");
   click("video-overlay-play");
+  viewer.flush();
   assert.equal(viewer.media.currentTime, 0);
   assert.equal(viewer.media.paused, false);
   viewer.handlers.get("pagehide")();
@@ -2898,6 +3033,7 @@ test("video playback rejection restores an actionable overlay and retry clears t
   const viewer = viewerFixture("video", { readyState: 4 });
   viewer.media.play = function () { this.paused = false; return Promise.reject(new Error("Playback denied")); };
   viewer.elements.get("video-overlay-play").handlers.get("click")();
+  viewer.flush();
   await settle();
   assert.equal(viewer.media.paused, true);
   assert.equal(viewer.elements.get("video-overlay-play").hidden, false);
@@ -2907,6 +3043,7 @@ test("video playback rejection restores an actionable overlay and retry clears t
   assert.equal(viewer.elements.get("player").classList.classes.has("has-playback-error"), true);
   viewer.media.play = function () { this.paused = false; return Promise.resolve(); };
   viewer.elements.get("video-overlay-play").handlers.get("click")();
+  viewer.flush();
   assert.equal(viewer.elements.get("video-overlay-play").hidden, true);
   assert.equal(viewer.elements.get("player").classList.classes.has("has-playback-error"), false);
 });
@@ -2939,11 +3076,51 @@ test("video shortcuts respect sliders and Escape leaves focus before closing the
   assert.equal(viewer.elements.get("video-fit").attributes["aria-label"], "Fit entire video");
   viewer.elements.get("video-fit").handlers.get("click")();
   assert.equal(viewer.elements.get("video-screen").classList.classes.has("is-fill"), false);
-  viewer.mediaHandlers.get("dblclick")();
+  viewer.elements.get("video-screen").handlers.get("dblclick")();
   assert.equal(player.classList.classes.has("is-focus"), true);
   key("Escape");
   key("Escape");
   assert.equal(viewer.sent.at(-1).type, "close");
+});
+
+test("a video surface click waits, and a double-click toggles focus without starting playback", () => {
+  const viewer = viewerFixture("video", { readyState: 4 });
+  const player = viewer.elements.get("player");
+  const overlay = viewer.elements.get("video-overlay-play");
+  const screen = viewer.elements.get("video-screen");
+  let plays = 0;
+  viewer.media.play = function () { plays++; this.paused = false; this.ended = false; return Promise.resolve(); };
+  const surface = (handlers, detail) => handlers.get("click")({ detail });
+  const doubleClick = () => screen.handlers.get("dblclick")({ preventDefault() {} });
+  surface(overlay.handlers, 1);
+  surface(overlay.handlers, 2);
+  doubleClick();
+  assert.equal(player.classList.classes.has("is-focus"), true);
+  assert.equal(viewer.media.paused, true);
+  assert.equal(viewer.timers.size, 0);
+  assert.equal(plays, 0);
+  viewer.flush();
+  assert.equal(plays, 0);
+  assert.equal(viewer.media.paused, true);
+  surface(viewer.mediaHandlers, 1);
+  surface(viewer.mediaHandlers, 2);
+  doubleClick();
+  assert.equal(player.classList.classes.has("is-focus"), false);
+  assert.equal(viewer.media.paused, true);
+  assert.equal(viewer.timers.size, 0);
+  assert.equal(plays, 0);
+  surface(overlay.handlers, 1);
+  assert.equal(viewer.media.paused, true);
+  assert.equal(plays, 0);
+  viewer.flush();
+  assert.equal(plays, 1);
+  assert.equal(viewer.media.paused, false);
+  surface(overlay.handlers, 1);
+  viewer.handlers.get("pagehide")();
+  assert.equal(viewer.timers.size, 0);
+  viewer.flush();
+  assert.equal(viewer.media.paused, true);
+  assert.equal(plays, 1);
 });
 
 test("audio player seeks, changes volume, and toggles playback from its controls", () => {
@@ -3044,7 +3221,15 @@ function viewerControl() {
 }
 
 function viewerFixture(kind = "image", environment = {}) {
-  const sent = [], handlers = new Map(), mediaHandlers = new Map(), stageHandlers = new Map(), elements = new Map();
+  const sent = [], handlers = new Map(), mediaHandlers = new Map(), stageHandlers = new Map(), elements = new Map(), timers = new Map();
+  let nextTimer = 0;
+  const setTimeout = (callback) => { const id = ++nextTimer; timers.set(id, callback); return id; };
+  const clearTimeout = (id) => { timers.delete(id); };
+  const flush = () => {
+    const pending = [...timers];
+    timers.clear();
+    for (const [, callback] of pending) callback();
+  };
   const parent = { postMessage(data) { sent.push(data); } };
   const stage = { clientWidth: 640, clientHeight: 480, scrollLeft: 0, scrollTop: 0,
     addEventListener(name, action, options) { stageHandlers.set(name, { action, options }); },
@@ -3059,7 +3244,7 @@ function viewerFixture(kind = "image", environment = {}) {
     addEventListener(name, action) { mediaHandlers.set(name, action); },
     getBoundingClientRect() { return { left: 24 - stage.scrollLeft, top: 24 - stage.scrollTop }; },
   };
-  const context = vm.createContext({ parent, window: { addEventListener(name, action) { handlers.set(name, action); }, ...environment.window },
+  const context = vm.createContext({ parent, setTimeout, clearTimeout, window: { addEventListener(name, action) { handlers.set(name, action); }, setTimeout, clearTimeout, ...environment.window },
     document: { body: { dataset: { kind }, style: {} }, documentElement: { dataset: {} }, getElementById(id) {
       if (id === "preview-media") return media;
       if (id === "preview-stage") return stage;
@@ -3075,7 +3260,7 @@ function viewerFixture(kind = "image", environment = {}) {
   const source = fs.readFileSync(new URL("../src/sandbox-viewer.js", import.meta.url), "utf8");
   const script = vm.runInNewContext(source + "; SANDBOX_VIEWER_SCRIPT");
   vm.runInContext(script, context);
-  return { sent, parent, handlers, media, mediaHandlers, stageHandlers, elements, context };
+  return { sent, parent, handlers, media, mediaHandlers, stageHandlers, elements, context, timers, flush };
 }
 
 function audioVisualizerFixture(reducedMotion = false) {
@@ -3771,6 +3956,38 @@ test("key protection clears entered secrets and waits for recovery-code acknowle
   assert.equal(calls.find(({ command }) => command === "commit_key_protection").args.recoverySaved, true);
 });
 
+test("Key options preserves the closing panel while clearing secrets and cancelling setup immediately", async () => {
+  for (const reopen of [false, true]) {
+    const calls = [];
+    const ui = fixture(async (command, args) => {
+      calls.push({ command, args });
+      if (command === "get_status") return savedKeyStatus;
+    });
+    await ui.evaluate("init()");
+    ui.evaluate('openKeyOptions(); keyProtection.token="staged"; $("access-recovery-result").hidden=false; $("key-protection-status").textContent="Save your recovery code"');
+    for (const id of ["key-text", "key-passphrase", "new-key-passphrase", "confirm-key-passphrase", "key-recovery-code", "new-recovery-code"]) ui.evaluate(`$("${id}")`).value = "secret";
+    let finish;
+    const finished = new Promise((resolve) => { finish = resolve; });
+    const dialog = ui.refs.get("key-dialog");
+    dialog.getAnimations = () => [{ transitionProperty: "transform", finished }];
+    if (reopen) dialog.close = function () { this.open = false; };
+    ui.refs.get("close-key-options").handlers.get("click")();
+    assert.equal(ui.evaluate("keyProtection.token"), null);
+    assert.equal(calls.find(({ command }) => command === "cancel_key_protection").args.token, "staged");
+    for (const id of ["key-text", "key-passphrase", "new-key-passphrase", "confirm-key-passphrase", "key-recovery-code", "new-recovery-code"]) assert.equal(ui.refs.get(id).value, "");
+    assert.equal(ui.refs.get("access-recovery-result").hidden, false);
+    assert.equal(ui.refs.get("key-protection-status").textContent, "Save your recovery code");
+    if (reopen) {
+      ui.evaluate('openKeyOptions(); $("access-recovery-result").hidden=false; $("key-protection-status").textContent="New setup"');
+      dialog.handlers.get("close")();
+    }
+    finish();
+    await settle();
+    assert.equal(ui.refs.get("access-recovery-result").hidden, !reopen);
+    assert.equal(ui.refs.get("key-protection-status").textContent, reopen ? "New setup" : "");
+  }
+});
+
 test("closing Key options cancels a prepared setup and clears its recovery code", async () => {
   const calls = [];
   const ui = fixture(async (command, args) => {
@@ -4404,7 +4621,7 @@ test("a deferred file can finish its check from its menu without checking unrela
   ui.evaluate('state.keyLoaded=true; addSelectedFiles(["C:/large.fenc","C:/other.fenc"]); fileVerification.entries.set("C:/large.fenc",{state:"deferred"}); fileVerification.entries.set("C:/other.fenc",{state:"verified"}); updateFileVerification("C:/large.fenc"); updateFileVerification("C:/other.fenc"); $("review-first").checked=true; $("overwrite").checked=true; $("remove-original").checked=true');
   const retry = ui.evaluate('fileVerification.labels.get("C:/large.fenc").retryCheck');
   assert.equal(retry.hidden, false);
-  assert.equal(retry.textContent, "Finish check");
+  assert.equal(retry.children[1].textContent, "Finish check");
   assert.equal(ui.evaluate('fileVerification.labels.get("C:/other.fenc").retryCheck.hidden'), true);
   await retry.handlers.get("click")();
   assert.equal(requests.length, 1);
@@ -4428,7 +4645,7 @@ test("a failed file retries its automatic check from the menu and hides the retr
   ui.evaluate('state.keyLoaded=true; addSelectedFiles(["C:/retry.fenc","C:/other.fenc"]); fileVerification.entries.set("C:/retry.fenc",{state:"failed"}); fileVerification.entries.set("C:/other.fenc",{state:"verified"}); updateFileVerification("C:/retry.fenc"); updateFileVerification("C:/other.fenc"); fileVerification.ready=true');
   const retry = ui.evaluate('fileVerification.labels.get("C:/retry.fenc").retryCheck');
   assert.equal(retry.hidden, false);
-  assert.equal(retry.textContent, "Retry check");
+  assert.equal(retry.children[1].textContent, "Retry check");
   await retry.handlers.get("click")();
   await settle();
   assert.deepEqual(requests, [["C:/retry.fenc"]]);
@@ -4553,18 +4770,34 @@ test("archive contents list every file, filter from the search box, and ignore r
   labels.menuButton.handlers.get("click")();
   assert.equal(labels.panel.hidden, false);
   assert.equal(labels.viewContents.hidden, false);
+  assert.equal(ui.evaluate("document.activeElement"), labels.viewContents);
+  const remove = labels.panel.children.at(-1);
+  labels.panel.handlers.get("keydown")({ key: "ArrowDown", preventDefault() {} });
+  assert.equal(ui.evaluate("document.activeElement"), remove);
+  labels.panel.handlers.get("keydown")({ key: "Home", preventDefault() {} });
+  assert.equal(ui.evaluate("document.activeElement"), labels.viewContents);
+  labels.panel.handlers.get("keydown")({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.equal(labels.panel.hidden, true);
+  assert.equal(ui.evaluate("document.activeElement"), labels.menuButton);
+  labels.menuButton.handlers.get("click")();
   assert.equal(previews.length, 0);
   const loading = labels.viewContents.handlers.get("click")();
   assert.equal(ui.refs.get("archive-contents-dialog").open, true);
   assert.equal(labels.panel.hidden, true);
+  assert.equal(ui.refs.get("archive-contents-pages").hidden, true);
   await settle();
   previews[0]({ items: Array.from({ length: 120 }, (_, index) => ({ output: `C:/Folder/private-${index}.txt`, bytes: 1 })) });
   await loading;
   const list = ui.refs.get("archive-contents-list");
-  assert.equal(list.children.length, 120);
+  const pages = ui.refs.get("archive-contents-pages");
+  assert.equal(list.children.length, 100);
   assert.equal(list.children[0].textContent, "Folder/private-0.txt · 1 B");
-  assert.equal(list.children[119].textContent, "Folder/private-119.txt · 1 B");
   assert.equal(ui.refs.get("archive-contents-summary").textContent, "120 files");
+  assert.equal(pages.hidden, false);
+  assert.match(pages.children[1].textContent, /Page 1 of 2/);
+  pages.children[2].handlers.get("click")();
+  assert.equal(list.children.length, 20);
+  assert.equal(list.children[19].textContent, "Folder/private-119.txt · 1 B");
   const search = ui.refs.get("archive-contents-search");
   search.value = "PRIVATE-7.TXT";
   search.handlers.get("input")();
@@ -4577,10 +4810,12 @@ test("archive contents list every file, filter from the search box, and ignore r
   assert.equal(ui.refs.get("archive-contents-summary").textContent, "No matching files");
   search.value = "";
   search.handlers.get("input")();
-  assert.equal(list.children.length, 120);
+  assert.equal(list.children.length, 100);
+  assert.match(pages.children[1].textContent, /Page 1 of 2/);
   ui.evaluate('applyStatus({...savedKeyStatus,keyLoaded:false,startupKeyUnavailable:true,keyRevision:1},false)');
   assert.equal(ui.refs.get("archive-contents-dialog").open, false);
   assert.equal(list.children.length, 0);
+  assert.equal(pages.hidden, true);
   assert.equal(labels.viewContents.hidden, true);
   ui.evaluate('applyStatus({...savedKeyStatus,keyRevision:2},false)');
   await settle();
@@ -4593,6 +4828,45 @@ test("archive contents list every file, filter from the search box, and ignore r
   assert.equal(list.children.length, 0);
   assert.equal(ui.refs.get("archive-contents-dialog").open, false);
   assert.equal(labels.viewContents.hidden, true);
+});
+
+test("archive dismissal preserves its list, ignores old close events, and clears on key loss", async () => {
+  for (const next of ["finish", "reopen", "key-loss"]) {
+    const ui = fixture(async (command) => {
+      if (command === "get_status") return savedKeyStatus;
+      if (command === "preview_job") return { items: [{ output: "C:/private.txt", bytes: 1 }] };
+    });
+    await ui.evaluate("init()");
+    ui.evaluate('addSelectedFiles(["C:/bundle.zip"])');
+    await settle();
+    ui.evaluate('fileVerification.entries.set("C:/bundle.zip",{state:"verified",entryCount:1,complete:true}); updateFileVerification("C:/bundle.zip")');
+    await ui.evaluate('openArchiveContents("C:/bundle.zip", fileVerification.labels.get("C:/bundle.zip"))');
+    const dialog = ui.refs.get("archive-contents-dialog"), list = ui.refs.get("archive-contents-list");
+    const rows = list.children;
+    let finish;
+    const finished = new Promise((resolve) => { finish = resolve; });
+    dialog.getAnimations = () => [{ transitionProperty: "opacity", finished }];
+    dialog.close = function () { this.open = false; };
+    ui.refs.get("close-archive-contents").handlers.get("click")();
+    assert.equal(ui.evaluate("archiveContentsRequest"), null);
+    assert.equal(dialog.open, false);
+    assert.equal(list.children, rows);
+    let reopenedRows;
+    if (next === "reopen") {
+      await ui.evaluate('openArchiveContents("C:/bundle.zip", fileVerification.labels.get("C:/bundle.zip"))');
+      reopenedRows = list.children;
+    } else if (next === "key-loss") {
+      ui.context.disconnected = { ...savedKeyStatus, keyLoaded: false, startupKeyUnavailable: true, keyRevision: 1 };
+      ui.evaluate("applyStatus(disconnected,false)");
+      assert.equal(list.children.length, 0);
+    }
+    dialog.handlers.get("close")();
+    finish();
+    await settle();
+    assert.equal(dialog.open, next === "reopen");
+    if (next === "reopen") assert.equal(list.children, reopenedRows);
+    else assert.equal(list.children.length, 0);
+  }
 });
 
 test("deletion stays visible when advanced options close and updates live in Settings", async () => {
@@ -4713,6 +4987,55 @@ test("restart recovery can finish an already saved setup journal without an expi
   assert.equal(ui.evaluate("state.accessSetupRequired"), false);
 });
 
+test("a failed archive classification finishes indexing and keeps the archive selectable", async () => {
+  const ui = fixture(async (command) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [
+      pickerEntry("C:/vault/bundle.zip"), pickerEntry("C:/vault/notes.txt"),
+    ]);
+    if (command === "classify_file_picker_archives") throw new Error("Archive service unavailable");
+  });
+  ui.evaluate("filePicker.init()");
+  const picking = ui.evaluate('filePicker.open("files")');
+  await settle();
+  const zip = pickerButton(ui, "C:/vault/bundle.zip");
+  assert.match(zip.children[2].textContent, /Archive unavailable/);
+  assert.match(ui.refs.get("picker-status").textContent, /2\/2/);
+  assert.match(ui.refs.get("picker-status").textContent, /could not be checked/);
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, true);
+  setPickerEncryptedOnly(ui, true);
+  assert.ok(pickerButton(ui, "C:/vault/bundle.zip"));
+  assert.equal(pickerButton(ui, "C:/vault/notes.txt"), undefined);
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  await picking;
+});
+
+test("a typed output folder is saved on commit and a rejected path is restored", async () => {
+  let outputDir = "D:/Saved";
+  const calls = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "get_status") return { ...savedKeyStatus, outputDir, message: "Key loaded." };
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "set_output_dir") {
+      calls.push(args.path);
+      if (/\.[^/\\]+$/.test(args.path)) throw `${args.path} is a file. Choose a folder.`;
+      outputDir = args.path;
+      return { ...savedKeyStatus, outputDir, message: "Key loaded." };
+    }
+  });
+  await ui.evaluate("init()");
+  const field = ui.refs.get("output-dir");
+  assert.equal(field.value, "D:/Saved");
+  field.value = "E:/Chosen";
+  await field.handlers.get("change")();
+  assert.deepEqual(calls, ["E:/Chosen"]);
+  assert.equal(field.value, "E:/Chosen");
+  field.value = "E:/notes.txt";
+  await field.handlers.get("change")();
+  assert.deepEqual(calls, ["E:/Chosen", "E:/notes.txt"]);
+  assert.equal(field.value, "E:/Chosen");
+  assert.match(ui.refs.get("alert").textContent, /Choose a folder/);
+});
+
 test("choosing an output folder surfaces save failure while keeping the usable selection", async () => {
   let chosen = false;
   const warning = "Output folder is usable for this session, but could not be saved for next launch: Disk full";
@@ -4726,4 +5049,71 @@ test("choosing an output folder surfaces save failure while keeping the usable s
   await settle();
   assert.equal(ui.refs.get("output-dir").value, "D:/Outputs");
   assert.equal(ui.refs.get("alert").textContent, warning);
+});
+
+test("the file menu closes on page scroll and focus loss while other dialogs stay open", () => {
+  const ui = fixture();
+  const scrollport = { handlers: new Map(), addEventListener(name, callback) { this.handlers.set(name, callback); } };
+  ui.context.document.scrollingElement = scrollport;
+  ui.evaluate('addSelectedFiles(["C:/notes.txt"])');
+  const row = ui.refs.get("file-list").children[0];
+  const button = fileMenuButton(row);
+  const panel = filePanel(row);
+  const openMenu = () => button.handlers.get("click")({ stopPropagation() {} });
+  openMenu();
+  assert.equal(panel.hidden, false);
+  scrollport.handlers.get("scroll")();
+  assert.equal(panel.hidden, true);
+  assert.equal(ui.context.document.activeElement, button);
+  openMenu();
+  ui.documentHandlers.get("focusout")({ relatedTarget: ui.refs.get("add-files") });
+  assert.equal(panel.hidden, true);
+  assert.equal(ui.context.document.activeElement, button);
+  openMenu();
+  panel.handlers.get("keydown")({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.equal(panel.hidden, true);
+  assert.equal(ui.context.document.activeElement, button);
+  const dialogs = ["settings-dialog", "sandbox-dialog", "archive-contents-dialog"].map((id) => ui.evaluate(`$("${id}")`));
+  for (const dialog of dialogs) dialog.open = true;
+  openMenu();
+  scrollport.handlers.get("scroll")();
+  assert.equal(panel.hidden, true);
+  openMenu();
+  ui.documentHandlers.get("focusout")({ relatedTarget: null });
+  assert.equal(panel.hidden, true);
+  for (const dialog of dialogs) assert.equal(dialog.open, true);
+  dialogs[0].open = false;
+  assert.equal(dialogs[1].open, true);
+  assert.equal(dialogs[2].open, true);
+});
+
+test("drag highlight stays off while selection is blocked and a drop is ignored", async () => {
+  const dropped = [];
+  const classes = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "get_status") return savedKeyStatus;
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "browse_file_picker") return pickerDirectory("C:/", []);
+    if (command === "expand_dropped_paths") { dropped.push([...args.paths]); return { paths: args.paths, roots: {} }; }
+  });
+  let onDrag;
+  ui.context.window.__TAURI__.webview = { getCurrentWebview() { return { onDragDropEvent(callback) { onDrag = callback; return Promise.resolve(); } }; } };
+  ui.context.document.body = {
+    classList: { toggle(name, force) { classes.push([name, force]); } },
+    addEventListener() {},
+  };
+  await ui.evaluate("init()");
+  ui.evaluate("state.busy = true; state.keyLoaded = true");
+  onDrag({ payload: { type: "enter", paths: ["C:/secret.txt"] } });
+  assert.deepEqual(classes.at(-1), ["drag-over", false]);
+  onDrag({ payload: { type: "drop", paths: ["C:/secret.txt"] } });
+  await settle();
+  assert.equal(dropped.length, 0);
+  ui.evaluate("state.busy = false");
+  onDrag({ payload: { type: "enter", paths: ["C:/notes.txt"] } });
+  assert.deepEqual(classes.at(-1), ["drag-over", true]);
+  onDrag({ payload: { type: "drop", paths: ["C:/notes.txt"] } });
+  await settle();
+  assert.deepEqual(dropped, [["C:/notes.txt"]]);
+  assert.deepEqual(classes.at(-1), ["drag-over", false]);
 });

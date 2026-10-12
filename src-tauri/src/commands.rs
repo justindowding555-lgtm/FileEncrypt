@@ -771,6 +771,15 @@ fn finish_key_file_check(
 pub(crate) fn deactivate_file_key(state: &AppState, disconnected: bool, message: String) {
     crate::key_protection::cancel(state);
     crate::sandbox::revoke(state);
+    // Remember the loaded key before clearing it. A later emergency lock can
+    // happen after the drive is already gone, and must still reject a substitute.
+    let loaded_hash = lock(&state.key).as_ref().map(|key| {
+        use sha2::Digest;
+        sha2::Sha256::digest(key.as_slice()).into()
+    });
+    if let Some(hash) = loaded_hash {
+        lock(&state.emergency).remember_key_hash(hash);
+    }
     *lock(&state.key) = None;
     if !disconnected {
         lock(&state.emergency).disarm();
@@ -902,7 +911,7 @@ fn expand_paths_with_roots(paths: Vec<String>) -> Result<SelectedPaths, String> 
     let mut roots = Vec::new();
     for path in paths {
         let metadata = fs::symlink_metadata(&path).map_err(|err| err.to_string())?;
-        if metadata.file_type().is_symlink() {
+        if file_guard::is_link(&metadata) {
             continue;
         }
         roots.push((comparison_path(Path::new(&path)), path, metadata.is_dir()));
@@ -987,7 +996,7 @@ fn walk_paths(
         }
         let metadata =
             fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        if metadata.file_type().is_symlink() {
+        if file_guard::is_link(&metadata) {
             continue;
         }
         if metadata.is_file() {
@@ -4098,5 +4107,29 @@ mod tests {
             .is_none());
         assert!(lock(&state.deletions).current.is_empty());
         assert_eq!(fs::read(info.source).unwrap(), b"bytes");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn selecting_a_folder_does_not_include_files_behind_a_junction() {
+        let dir = crate::test_support::TestDir::new();
+        let selected = dir.0.join("selected");
+        let outside = dir.0.join("outside");
+        fs::create_dir(&selected).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(selected.join("local.txt"), b"local").unwrap();
+        fs::write(outside.join("hidden.txt"), b"secret").unwrap();
+        let junction = selected.join("link");
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .status()
+            .unwrap()
+            .success());
+        let found = expand_paths(vec![selected.display().to_string()]).unwrap();
+        assert!(found.iter().any(|path| path.ends_with("local.txt")));
+        assert!(found.iter().all(|path| !path.ends_with("hidden.txt")));
+        fs::remove_dir(&junction).unwrap();
     }
 }

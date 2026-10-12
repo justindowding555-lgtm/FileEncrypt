@@ -30,6 +30,7 @@ struct ArmedDeletion {
     identity: file_guard::Identity,
     digest: [u8; 32],
     missing: bool,
+    absences: u8,
 }
 
 impl Controls {
@@ -40,6 +41,10 @@ impl Controls {
     }
     pub(crate) fn disarm(&mut self) {
         self.deletion = None;
+    }
+
+    pub(crate) fn remember_key_hash(&mut self, hash: [u8; 32]) {
+        self.expected_key_hash = Some(hash);
     }
 }
 
@@ -307,14 +312,30 @@ fn arm_deletion(state: &AppState) -> Result<(), String> {
         identity,
         digest: expected,
         missing: false,
+        absences: 0,
     });
     controls.report = None;
     Ok(())
 }
 
 fn disappeared(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound
-        || matches!(error.raw_os_error(), Some(3 | 21 | 55 | 1167))
+    // ERROR_NOT_READY (21) is a transient device state, not evidence the volume left.
+    error.kind() == io::ErrorKind::NotFound || matches!(error.raw_os_error(), Some(3 | 55 | 1167))
+}
+
+fn observe_absence(arm: &mut ArmedDeletion) {
+    arm.absences = arm.absences.saturating_add(1);
+    if arm.absences >= 2 {
+        arm.missing = true;
+    }
+}
+
+fn observe_presence(arm: &mut ArmedDeletion) -> bool {
+    if arm.missing {
+        return true;
+    }
+    arm.absences = 0;
+    false
 }
 
 fn deletion_held(state: &AppState) -> bool {
@@ -352,7 +373,7 @@ pub(crate) fn check_deletion(state: &AppState) -> bool {
                 .as_mut()
                 .filter(|current| current.id == arm.id)
             {
-                current.missing = true;
+                observe_absence(current);
             }
             return false;
         }
@@ -360,6 +381,13 @@ pub(crate) fn check_deletion(state: &AppState) -> bool {
         Err(_) => return false,
     };
     if !arm.missing {
+        if let Some(current) = lock(&state.emergency)
+            .deletion
+            .as_mut()
+            .filter(|current| current.id == arm.id)
+        {
+            observe_presence(current);
+        }
         return false;
     }
     let _change = lock(&state.key_change);
@@ -744,6 +772,15 @@ mod tests {
         fs::rename(&path, &away).unwrap();
         assert!(!check_deletion(&state));
         fs::rename(&away, &path).unwrap();
+        assert!(
+            !check_deletion(&state),
+            "one absence must not consume the arm"
+        );
+        assert!(path.exists());
+        fs::rename(&path, &away).unwrap();
+        assert!(!check_deletion(&state));
+        assert!(!check_deletion(&state));
+        fs::rename(&away, &path).unwrap();
         assert!(check_deletion(&state));
         assert!(!path.exists());
         assert!(state.emergency_locked.load(Ordering::Acquire));
@@ -760,7 +797,8 @@ mod tests {
             arm_deletion(&state).unwrap();
             let away = path.with_extension("away");
             fs::rename(&path, &away).unwrap();
-            check_deletion(&state);
+            assert!(!check_deletion(&state));
+            assert!(!check_deletion(&state));
             if different {
                 key_file::write_key_file(&path, &[9; 32]).unwrap();
             } else {
@@ -782,7 +820,8 @@ mod tests {
         arm_deletion(&state).unwrap();
         let away = path.with_extension("away");
         fs::rename(&path, &away).unwrap();
-        check_deletion(&state);
+        assert!(!check_deletion(&state));
+        assert!(!check_deletion(&state));
         key_file::write_key_file(&path, &[42; 32]).unwrap();
         state.emergency_delete_held.store(true, Ordering::Release);
         assert!(check_deletion(&state));
@@ -808,5 +847,49 @@ mod tests {
         assert!(!check_deletion(&state));
         assert!(path.exists());
         assert!(lock(&state.emergency).armed_path().is_some());
+    }
+
+    #[test]
+    fn emergency_lock_after_disconnect_rejects_a_substituted_key() {
+        let (dir, state, path) = fixture();
+        commands::deactivate_file_key(&state, true, "Key disconnected".into());
+        assert!(lock(&state.key).is_none());
+        assert!(lock(&state.key_file_hash).is_some());
+        lock_key(&state).unwrap();
+        key_file::write_key_file(&path, &[9; 32]).unwrap();
+        let error = unlock_key(&state, Some("correct passphrase")).unwrap_err();
+        assert!(error.contains("different key"), "{error}");
+        assert!(state.emergency_locked.load(Ordering::Acquire));
+        assert!(dir.0.join("emergency.lock").exists());
+        assert!(lock(&state.key).is_none());
+        key_file::write_key_file(&path, &[42; 32]).unwrap();
+        unlock_key(&state, Some("correct passphrase")).unwrap();
+        assert_eq!(lock(&state.key).as_deref(), Some(&[42; 32]));
+    }
+
+    #[test]
+    fn one_device_not_ready_does_not_confirm_that_the_key_left() {
+        let not_ready = io::Error::from_raw_os_error(21);
+        assert!(!disappeared(&not_ready));
+        assert!(disappeared(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "gone"
+        )));
+        let mut arm = ArmedDeletion {
+            id: 1,
+            path: PathBuf::from("K:/vault.key"),
+            identity: file_guard::Identity { volume: 1, file: 2 },
+            digest: [7; 32],
+            missing: false,
+            absences: 0,
+        };
+        observe_absence(&mut arm);
+        assert!(!arm.missing);
+        assert!(!observe_presence(&mut arm));
+        assert_eq!(arm.absences, 0);
+        observe_absence(&mut arm);
+        observe_absence(&mut arm);
+        assert!(arm.missing);
+        assert!(observe_presence(&mut arm));
     }
 }

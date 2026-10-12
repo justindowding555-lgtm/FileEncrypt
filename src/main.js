@@ -39,7 +39,7 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
-const keyProtection = { token: null, generation: 0, firstRun: false, firstRunVisible: false, operation: null, expiryTimer: null };
+const keyProtection = { token: null, generation: 0, firstRun: false, firstRunVisible: false, operation: null, expiryTimer: null, closingPresentation: null, hiddenClosures: 0 };
 const savedSelection = { revision: 0, ready: false, pending: true, restoring: false, timer: null, writing: false, dirty: false, inFlight: null, saveFailed: false };
 const fileVerification = { ready: false, generation: 0, running: false, entries: new Map(), badges: new Map(), labels: new Map() };
 const archiveClassification = { running: false };
@@ -120,7 +120,7 @@ function updateKeyRecoveryDialog(readError = state.emergencyLocked) {
 function showKeyRecoveryDialog(readError = state.emergencyLocked) {
   $("key-recovery-alert").hidden = true;
   updateKeyRecoveryDialog(readError);
-  if ($("key-dialog").open) $("key-dialog").close();
+  if ($("key-dialog").open) closeKeyOptions();
   if (!$("startup-key-dialog").open) $("startup-key-dialog").showModal();
   $("choose-recovery-key").focus();
 }
@@ -297,8 +297,9 @@ function updateFileVerification(path) {
     labels.detail.classList.toggle("is-verified", status === "verified" && result?.complete !== false);
     if (labels.retryCheck) {
       labels.retryCheck.hidden = !["failed", "deferred", "unavailable"].includes(status);
-      labels.retryCheck.textContent = status === "deferred" ? "Finish check" : "Retry check";
-      labels.retryCheck.setAttribute("aria-label", `${labels.retryCheck.textContent} for ${labels.name.textContent}`);
+      const retryLabel = status === "deferred" ? "Finish check" : "Retry check";
+      labels.retryCheckLabel.textContent = retryLabel;
+      labels.retryCheck.setAttribute("aria-label", `${retryLabel} for ${labels.name.textContent}`);
     }
     if (labels.viewContents) {
       const showContents = status === "verified" && Boolean(result?.entryCount);
@@ -336,22 +337,65 @@ async function loadSelectionMetadata() {
 }
 
 let archiveContentsRequest = null;
+let archiveClosingPresentation = null, archiveHiddenClosures = 0;
 
-function closeArchiveContents() {
-  const dialog = $("archive-contents-dialog");
-  if (dialog.open) dialog.close();
-  else if (archiveContentsRequest) finishArchiveContentsClose();
+function dialogExitAnimations(dialog) {
+  return dialog.getAnimations?.().filter((animation) =>
+    ["opacity", "transform", "display", "overlay"].includes(animation.transitionProperty)) || [];
 }
 
-function finishArchiveContentsClose() {
-  const path = archiveContentsRequest?.path;
-  archiveContentsRequest = null;
+function closeArchiveContents({ preservePresentation = false } = {}) {
+  const dialog = $("archive-contents-dialog");
+  if (dialog.open) {
+    archiveHiddenClosures++;
+    dialog.close();
+  }
+  if (archiveContentsRequest) finishArchiveContentsClose({ preservePresentation });
+  else if (!preservePresentation) clearArchiveContentsPresentation();
+}
+
+function clearArchiveContentsPresentation() {
+  archiveClosingPresentation = null;
   $("archive-contents-search").value = "";
   $("archive-contents-list").replaceChildren();
   $("archive-contents-summary").textContent = "";
-  if (path && state.fileSet.has(pathIdentity(path))) {
-    fileMenuButtons.find((button) => button.selectionPath === pathIdentity(path))?.focus();
+  $("archive-contents-pages").hidden = true;
+  const view = pagedLists.get("archive-contents-list");
+  if (view) {
+    view.page = 0;
+    view.archiveQuery = "";
   }
+}
+
+function finishArchiveContentsClose({ preservePresentation = true } = {}) {
+  const request = archiveContentsRequest;
+  const path = request?.path;
+  archiveContentsRequest = null;
+  const animations = dialogExitAnimations($("archive-contents-dialog"));
+  if (preservePresentation && animations.length && request && state.keyLoaded && !state.emergencyLocked
+      && request.revision === state.keyRevision && state.fileSet.has(pathIdentity(path))) {
+    const presentation = { path, revision: request.revision, fingerprint: state.keyFingerprint };
+    archiveClosingPresentation = presentation;
+    Promise.allSettled(animations.map((animation) => animation.finished)).then(() => {
+      if (archiveClosingPresentation === presentation) clearArchiveContentsPresentation();
+    });
+  } else clearArchiveContentsPresentation();
+  if (path && state.fileSet.has(pathIdentity(path))) {
+    fileMenuButtons.find((button) => button.selectionPath === pathIdentity(path))?.focus({ preventScroll: true });
+  }
+}
+
+const ARCHIVE_PAGE_SIZE = 100;
+
+function archiveEntryName(archivePath, output) {
+  const outputText = String(output || "").replace(/\\/g, "/");
+  const parent = String(archivePath).replace(/\\/g, "/").replace(/[^/]+$/, "");
+  const parentIdentity = pathIdentity(parent);
+  const prefix = parentIdentity.endsWith("/") ? parentIdentity : `${parentIdentity}/`;
+  const normalized = pathIdentity(outputText);
+  if (!normalized.startsWith(prefix)) return baseName(outputText);
+  const relative = normalized.slice(prefix.length);
+  return outputText.slice(outputText.length - relative.length);
 }
 
 function renderArchiveContentsList() {
@@ -359,14 +403,16 @@ function renderArchiveContentsList() {
   if (!entries) return;
   const query = $("archive-contents-search").value.trim().toLowerCase();
   const visible = query ? entries.filter((entry) => entry.name.toLowerCase().includes(query)) : entries;
-  const fragment = document.createDocumentFragment();
-  for (const entry of visible) {
+  const existing = pagedLists.get("archive-contents-list");
+  if (existing && existing.archiveQuery !== query) existing.page = 0;
+  renderPaged("archive-contents-list", "archive-contents-pages", visible, (entry) => {
     const row = document.createElement("li");
     row.textContent = `${entry.name} · ${formatBytes(entry.bytes)}`;
     row.title = entry.name;
-    fragment.append(row);
-  }
-  $("archive-contents-list").replaceChildren(fragment);
+    return row;
+  }, ARCHIVE_PAGE_SIZE);
+  const view = pagedLists.get("archive-contents-list");
+  if (view) view.archiveQuery = query;
   $("archive-contents-summary").textContent = !query
     ? `${entries.length} ${entries.length === 1 ? "file" : "files"}`
     : visible.length ? `${visible.length} of ${entries.length} ${entries.length === 1 ? "file" : "files"}` : "No matching files";
@@ -376,6 +422,7 @@ async function openArchiveContents(path, labels) {
   if (!labels?.viewContents || labels.viewContents.hidden || !state.keyLoaded || selectionBlocked()) return;
   const token = fileVerification.entries.get(path);
   if (token?.state !== "verified") return;
+  clearArchiveContentsPresentation();
   const revision = state.keyRevision;
   const request = { path, token, revision };
   archiveContentsRequest = request;
@@ -384,20 +431,22 @@ async function openArchiveContents(path, labels) {
   $("archive-contents-summary").textContent = "Loading contents…";
   $("archive-contents-search").value = "";
   $("archive-contents-list").replaceChildren();
+  $("archive-contents-pages").hidden = true;
+  const contentsView = pagedLists.get("archive-contents-list");
+  if (contentsView) {
+    contentsView.page = 0;
+    contentsView.archiveQuery = "";
+  }
   if (!dialog.open) dialog.showModal();
   $("archive-contents-search").focus();
   try {
     // Preview only inspects authenticated names; it never writes output files.
     const preview = await invoke("preview_job", { request: { operation: "decrypt", paths: [path], folderRoots: {}, outputDir: "", overwrite: false, removeOriginal: false, zip: false, compress: false } });
     if (archiveContentsRequest !== request || revision !== state.keyRevision || !state.keyLoaded || fileVerification.entries.get(path) !== token || !state.fileSet.has(pathIdentity(path))) return;
-    const parent = path.replace(/\\/g, "/").replace(/[^/]+$/, "");
-    const parentIdentity = pathIdentity(parent);
-    const prefix = parentIdentity.endsWith("/") ? parentIdentity : `${parentIdentity}/`;
-    request.entries = (preview?.items || []).map((entry) => {
-      const output = String(entry.output || "").replace(/\\/g, "/");
-      const name = pathIdentity(output).startsWith(prefix) ? output.slice(parent.length) : baseName(output);
-      return { name, bytes: entry.bytes };
-    });
+    request.entries = (preview?.items || []).map((entry) => ({
+      name: archiveEntryName(path, entry.output),
+      bytes: entry.bytes,
+    }));
     renderArchiveContentsList();
   } catch (error) {
     if (archiveContentsRequest !== request || revision !== state.keyRevision || !state.keyLoaded || fileVerification.entries.get(path) !== token) return;
@@ -591,6 +640,8 @@ function applyStatus(status, updatePath) {
   state.keyDisconnected = !state.keyLoaded && (state.emergencyLocked || Boolean(status.startupKeyUnavailable));
   state.keyHasFile = state.keyLoaded && Boolean(status.keyPath);
   state.sandboxAvailable = state.keyHasFile && Boolean(status.sandboxAvailable);
+  if (archiveClosingPresentation && (!state.keyLoaded || keyRevisionChanged
+      || state.keyFingerprint !== archiveClosingPresentation.fingerprint)) clearArchiveContentsPresentation();
   if (sandbox.closingPresentation && (keyRevisionChanged || !state.sandboxAvailable
       || state.keyFingerprint !== sandbox.closingPresentation.fingerprint)) clearSandboxPresentation();
   filePicker.applyStatus();
@@ -604,7 +655,7 @@ function applyStatus(status, updatePath) {
     cancelSandboxRecovery();
     $("key-text").value = "";
     if (!wasEmergencyLocked || keyRevisionChanged) $("key-passphrase").value = "";
-    if (!wasEmergencyLocked && $("key-dialog").open) $("key-dialog").close();
+    if (!wasEmergencyLocked && $("key-dialog").open) closeKeyOptions();
   }
   if (sandbox.recovery) {
     if (state.keyLoaded && state.keyFingerprint !== sandbox.recovery.fingerprint) {
@@ -667,7 +718,7 @@ function applyStatus(status, updatePath) {
   if (wasSetupRequired && !state.accessSetupRequired) {
     keyProtection.firstRunVisible = false;
     $("key-dialog").classList.toggle("is-first-run", false);
-    if ($("key-dialog").open) $("key-dialog").close();
+    if ($("key-dialog").open) closeKeyOptions();
   }
   maybeShowFirstRun();
   updateSandboxRecoveryUI();
@@ -688,8 +739,17 @@ let fileMenuId = 0;
 function closeFileMenu() {
   if (!openFileMenu) return;
   openFileMenu.panel.hidden = true;
+  openFileMenu.panel.inert = true;
   openFileMenu.button.setAttribute("aria-expanded", "false");
   openFileMenu = null;
+}
+
+function dismissFileMenu() {
+  if (!openFileMenu) return;
+  const button = openFileMenu.button;
+  const inside = openFileMenu.panel.contains(document.activeElement);
+  closeFileMenu();
+  if (inside) button.focus({ preventScroll: true });
 }
 
 function placeFileMenu(panel, button) {
@@ -698,20 +758,45 @@ function placeFileMenu(panel, button) {
   const height = panel.offsetHeight || 80;
   const viewportWidth = window.innerWidth || 1200;
   const viewportHeight = window.innerHeight || 800;
-  panel.style.left = `${Math.max(8, Math.min(origin.right - width, viewportWidth - width - 8))}px`;
+  panel.style.left = `${Math.max(8, Math.min(origin.right - width - 16, viewportWidth - width - 8))}px`;
   panel.style.top = `${Math.max(8, Math.min(origin.bottom + 4, viewportHeight - height - 8))}px`;
+}
+
+function setFileMenuAction(button, label, iconName) {
+  const symbol = document.createElement("span");
+  symbol.className = "file-menu-icon";
+  symbol.setAttribute("aria-hidden", "true");
+  symbol.innerHTML = EXPLORER_ICONS[iconName];
+  const text = document.createElement("span");
+  text.textContent = label;
+  button.append(symbol, text);
+  return text;
+}
+
+function fileMenuActions(panel) {
+  const actions = [];
+  const visit = (node) => {
+    if (!node || node.fragment) return;
+    if (node.tagName === "BUTTON") actions.push(node);
+    for (const child of node.children || []) visit(child);
+  };
+  visit(panel);
+  return actions.filter((action) => !action.hidden && !action.disabled);
 }
 
 function openFileActions(path, labels, button, panel) {
   if (openFileMenu?.panel === panel) {
     closeFileMenu();
+    button.focus({ preventScroll: true });
     return;
   }
   closeFileMenu();
+  panel.inert = false;
   panel.hidden = false;
   button.setAttribute("aria-expanded", "true");
   openFileMenu = { panel, button, labels, path };
   placeFileMenu(panel, button);
+  fileMenuActions(panel)[0]?.focus({ preventScroll: true });
 }
 
 function ensureFileMenuListeners() {
@@ -724,16 +809,36 @@ function ensureFileMenuListeners() {
     if (target && (openFileMenu.panel.contains(target) || openFileMenu.button.contains(target))) return;
     closeFileMenu();
   });
-  $("file-list").addEventListener("scroll", () => closeFileMenu());
+  $("file-list").addEventListener("scroll", () => dismissFileMenu());
+  const scrollport = document.scrollingElement || document.body;
+  if (scrollport && scrollport !== $("file-list")) scrollport.addEventListener("scroll", () => dismissFileMenu());
+  document.addEventListener("focusout", (event) => {
+    if (!openFileMenu) return;
+    const next = event?.relatedTarget;
+    if (next && (openFileMenu.panel.contains(next) || openFileMenu.button.contains(next))) return;
+    const button = openFileMenu.button;
+    closeFileMenu();
+    button.focus({ preventScroll: true });
+  });
+  window.addEventListener("resize", () => {
+    if (openFileMenu) placeFileMenu(openFileMenu.panel, openFileMenu.button);
+  });
   $("file-list").addEventListener("keydown", (event) => {
     if (event?.key !== "Escape" || !openFileMenu) return;
     event.preventDefault?.();
     const button = openFileMenu.button;
     closeFileMenu();
-    button.focus();
+    button.focus({ preventScroll: true });
   });
-  $("close-archive-contents").addEventListener("click", () => $("archive-contents-dialog").close());
-  $("archive-contents-dialog").addEventListener("close", finishArchiveContentsClose);
+  $("close-archive-contents").addEventListener("click", () => closeArchiveContents({ preservePresentation: true }));
+  $("archive-contents-dialog").addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeArchiveContents({ preservePresentation: true });
+  });
+  $("archive-contents-dialog").addEventListener("close", () => {
+    if (archiveHiddenClosures) { archiveHiddenClosures--; return; }
+    finishArchiveContentsClose();
+  });
   $("archive-contents-search").addEventListener("input", renderArchiveContentsList);
 }
 let deletionButtons = [];
@@ -949,6 +1054,7 @@ function renderOutputHint() {
 function renderFiles() {
   ensureFileMenuListeners();
   if (archiveContentsRequest && !state.fileSet.has(pathIdentity(archiveContentsRequest.path))) closeArchiveContents();
+  if (archiveClosingPresentation && !state.fileSet.has(pathIdentity(archiveClosingPresentation.path))) clearArchiveContentsPresentation();
   for (const path of selectionMetadata.entries.keys()) if (!state.fileSet.has(pathIdentity(path))) selectionMetadata.entries.delete(path);
   for (const identity of selectedFileKinds.keys()) if (!state.fileSet.has(identity)) selectedFileKinds.delete(identity);
   const empty = $("file-empty");
@@ -988,6 +1094,7 @@ function renderFiles() {
     panel.className = "file-menu";
     panel.id = `file-menu-${++fileMenuId}`;
     panel.hidden = true;
+    panel.inert = true;
     panel.setAttribute("role", "dialog");
     menuButton.setAttribute("aria-controls", panel.id);
     const detail = document.createElement("div");
@@ -1001,7 +1108,7 @@ function renderFiles() {
       const viewContents = document.createElement("button");
       viewContents.type = "button";
       viewContents.className = "text-button file-menu-contents";
-      viewContents.textContent = "View contents";
+      setFileMenuAction(viewContents, "View contents", "eye");
       viewContents.hidden = true;
       viewContents.disabled = selectionBlocked();
       viewContents.addEventListener("click", (event) => {
@@ -1017,6 +1124,7 @@ function renderFiles() {
     const retryCheck = document.createElement("button");
     retryCheck.type = "button";
     retryCheck.className = "text-button file-menu-contents";
+    labels.retryCheckLabel = setFileMenuAction(retryCheck, "Retry check", "refresh");
     retryCheck.hidden = true;
     retryCheck.disabled = selectionBlocked();
     retryCheck.addEventListener("click", () => retryFileCheck(path));
@@ -1028,7 +1136,7 @@ function renderFiles() {
     remove.type = "button";
     remove.className = "text-button file-menu-remove";
     remove.selectionPath = pathIdentity(path);
-    remove.textContent = "Remove";
+    setFileMenuAction(remove, "Remove", "close");
     remove.disabled = selectionBlocked();
     remove.setAttribute("aria-label", `Remove ${baseName(path)}`);
     fileRemoveButtons.push(remove);
@@ -1065,6 +1173,24 @@ function renderFiles() {
     menuButton.addEventListener("click", (event) => {
       event?.stopPropagation?.();
       return openFileActions(path, labels, menuButton, panel);
+    });
+    panel.addEventListener("keydown", (event) => {
+      if (event?.key === "Escape") {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        const opener = openFileMenu?.button;
+        closeFileMenu();
+        opener?.focus({ preventScroll: true });
+        return;
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event?.key)) return;
+      const actions = fileMenuActions(panel);
+      if (!actions.length) return;
+      event.preventDefault?.();
+      const index = actions.indexOf(document.activeElement);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? actions.length - 1
+        : (Math.max(index, 0) + (event.key === "ArrowDown" ? 1 : -1) + actions.length) % actions.length;
+      actions[next]?.focus({ preventScroll: true });
     });
     panel.append(remove);
     actions.append(menuButton, panel);
@@ -1272,11 +1398,12 @@ async function run(work, updatePathOnSuccess) {
 
 async function runKeyOption(work, updatePathOnSuccess) {
   const result = await run(work, updatePathOnSuccess);
-  if (result) $("key-dialog").close();
+  if (result) closeKeyOptions();
   return result;
 }
 
 function openKeyOptions() {
+  if (keyProtection.closingPresentation) clearKeyProtectionPresentation();
   const firstRun = state.accessSetupRequired && !state.emergencyLocked;
   keyProtection.firstRunVisible = firstRun;
   clearAlert();
@@ -1300,6 +1427,27 @@ function openKeyOptions() {
   if (firstRun) $("new-key-passphrase").focus();
   else if (sandbox.recovery?.waitingForUnlock) $("key-passphrase").focus();
   else $("close-key-options").focus();
+}
+
+function finishKeyOptionsClose() {
+  if ($("key-dialog").open) return;
+  $("key-text").value = "";
+  $("key-passphrase").value = "";
+  resetKeyProtection({ preservePresentation: true });
+  keyProtection.firstRunVisible = false;
+  if ($("sandbox-dialog").open) $("close-sandbox").focus();
+  else $("open-key-options").focus();
+  maybeResumeSandbox();
+  maybeShowFirstRun();
+}
+
+function closeKeyOptions() {
+  const dialog = $("key-dialog");
+  if (!dialog.open) return;
+  // Clear secrets and cancel setup now, before the queued close event arrives.
+  keyProtection.hiddenClosures++;
+  dialog.close();
+  finishKeyOptionsClose();
 }
 
 function maybeShowFirstRun() {
@@ -1351,7 +1499,13 @@ async function unlockEmergency() {
   }
 }
 
-function resetKeyProtection() {
+function clearKeyProtectionPresentation() {
+  keyProtection.closingPresentation = null;
+  $("access-recovery-result").hidden = true;
+  $("key-protection-status").textContent = "";
+}
+
+function resetKeyProtection({ preservePresentation = false } = {}) {
   clearTimeout(keyProtection.expiryTimer);
   keyProtection.expiryTimer = null;
   const token = keyProtection.token;
@@ -1360,8 +1514,14 @@ function resetKeyProtection() {
   keyProtection.generation++;
   for (const id of ["key-passphrase", "new-key-passphrase", "confirm-key-passphrase", "key-recovery-code", "new-recovery-code"]) $(id).value = "";
   $("recovery-code-saved").checked = false;
-  $("access-recovery-result").hidden = true;
-  $("key-protection-status").textContent = "";
+  const animations = preservePresentation ? dialogExitAnimations($("key-dialog")) : [];
+  if (animations.length && !state.emergencyLocked && !state.keyDisconnected) {
+    const presentation = {};
+    keyProtection.closingPresentation = presentation;
+    Promise.allSettled(animations.map((animation) => animation.finished)).then(() => {
+      if (keyProtection.closingPresentation === presentation) clearKeyProtectionPresentation();
+    });
+  } else clearKeyProtectionPresentation();
   if (token) invoke("cancel_key_protection", { token }).catch(() => {});
 }
 
@@ -1505,7 +1665,7 @@ async function commitKeyProtection() {
   if (!result) return; // Keep the displayed code if publication failed or was uncertain.
   resetKeyProtection();
   if (firstRun) {
-    if ($("key-dialog").open) $("key-dialog").close();
+    if ($("key-dialog").open) closeKeyOptions();
     return;
   }
   $("key-protection-status").textContent = state.emergencyLocked
@@ -2221,7 +2381,8 @@ async function init() {
       if (event.payload.type === "drop" && !selectionBlocked()) {
         selectFiles(() => invoke("expand_dropped_paths", { paths: event.payload.paths }));
       }
-      document.body.classList.toggle("drag-over", event.payload.type === "enter" || event.payload.type === "over");
+      const dragging = event.payload.type === "enter" || event.payload.type === "over";
+      document.body?.classList.toggle("drag-over", dragging && !selectionBlocked());
     });
   } catch (error) {
     showAlert(normalizeError(error));
@@ -2257,9 +2418,10 @@ async function init() {
   $("commit-key-protection").addEventListener("click", commitKeyProtection);
   $("recovery-code-saved").addEventListener("change", renderKeyProtection);
   $("cancel-key-protection").addEventListener("click", () => { resetKeyProtection(); renderKeyProtection(); });
-  $("close-key-options").addEventListener("click", () => $("key-dialog").close());
+  $("close-key-options").addEventListener("click", closeKeyOptions);
   $("key-dialog").addEventListener("cancel", (event) => {
-    if (state.accessSetupRequired && !state.emergencyLocked) event.preventDefault();
+    event.preventDefault();
+    if (!state.accessSetupRequired || state.emergencyLocked) closeKeyOptions();
   });
   $("startup-key-dialog").addEventListener("cancel", (event) => event.preventDefault());
   $("startup-key-dialog").addEventListener("close", () => {
@@ -2273,14 +2435,8 @@ async function init() {
     $("startup-key-dialog").close();
   });
   $("key-dialog").addEventListener("close", () => {
-    $("key-text").value = "";
-    $("key-passphrase").value = "";
-    resetKeyProtection();
-    keyProtection.firstRunVisible = false;
-    if ($("sandbox-dialog").open) $("close-sandbox").focus();
-    else $("open-key-options").focus();
-    maybeResumeSandbox();
-    maybeShowFirstRun();
+    if (keyProtection.hiddenClosures) { keyProtection.hiddenClosures--; return; }
+    finishKeyOptionsClose();
   });
   $("open-specific-key").addEventListener("click", () => showSpecificKeyView(true));
   $("back-to-key-options").addEventListener("click", () => showSpecificKeyView(false));
@@ -2346,7 +2502,7 @@ async function init() {
 
   $("rotate-key").addEventListener("click", async () => {
     if (state.busy || !state.keyLoaded || !state.files.length) return;
-    $("key-dialog").close();
+    closeKeyOptions();
     state.jobRunning = true;
     invalidatePreview();
     resetFileVerification();
@@ -2378,6 +2534,15 @@ async function init() {
   $("output-dir").addEventListener("input", () => {
     invalidatePreview();
     renderControls();
+  });
+  $("output-dir").addEventListener("change", async () => {
+    const path = $("output-dir").value;
+    invalidatePreview();
+    const status = await run(() => invoke("set_output_dir", { path }), true);
+    if (status || state.shuttingDown || state.busy || state.selectionBusy || emergencyUnlockPending) return;
+    // A rejected edit must not keep a path the app refused to remember.
+    try { applyStatus(await invoke("get_status"), true); }
+    catch { renderControls(); }
   });
 
   $("open-settings").addEventListener("click", () => $("settings-dialog").showModal());
