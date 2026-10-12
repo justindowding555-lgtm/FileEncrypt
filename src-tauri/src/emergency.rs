@@ -1,9 +1,10 @@
 //! Persistent access lock and explicitly armed, one-shot key-file deletion.
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 use tauri::{Emitter, Manager};
 use zeroize::Zeroizing;
@@ -19,6 +20,7 @@ pub(crate) struct Controls {
     deletion: Option<ArmedDeletion>,
     next_arm: u64,
     pub(crate) report: Option<String>,
+    expected_key_hash: Option<[u8; 32]>,
 }
 
 #[derive(Clone)]
@@ -51,36 +53,66 @@ pub(crate) fn ensure_unlocked(state: &AppState) -> Result<(), String> {
 
 pub(crate) fn restore(app: &tauri::AppHandle, state: &AppState) -> tauri::Result<()> {
     let marker = app.path().app_config_dir()?.join("emergency.lock");
+    restore_marker(state, marker);
+    Ok(())
+}
+
+fn restore_marker(state: &AppState, marker: PathBuf) {
     // An unreadable marker fails closed rather than silently restoring a key.
     state
         .emergency_locked
         .store(marker.try_exists().unwrap_or(true), Ordering::Release);
     lock(&state.emergency).marker = Some(marker);
-    Ok(())
+    let marker = lock(&state.emergency).marker.clone().unwrap();
+    if let Ok(bytes) = key_file::read_key_snapshot(&marker) {
+        let expected = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.strip_prefix("FileEncrypt-Emergency-Lock-v1\n"))
+            .and_then(|text| STANDARD.decode(text.trim()).ok())
+            .and_then(|bytes| bytes.try_into().ok());
+        lock(&state.emergency).expected_key_hash = expected;
+    }
 }
 
-fn persist_lock(marker: &Path) -> io::Result<()> {
+fn persist_lock(marker: &Path, expected: Option<[u8; 32]>) -> io::Result<()> {
     fs::create_dir_all(
         marker
             .parent()
             .ok_or_else(|| io::Error::other("Missing config directory"))?,
     )?;
     match OpenOptions::new().write(true).create_new(true).open(marker) {
-        Ok(file) => file.sync_all(),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Ok(mut file) => {
+            if let Some(hash) = expected {
+                write!(
+                    file,
+                    "FileEncrypt-Emergency-Lock-v1\n{}\n",
+                    STANDARD.encode(hash)
+                )?;
+            }
+            file.sync_all()?;
+            file_guard::sync_parent(marker)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            file_guard::regular(&fs::symlink_metadata(marker)?)?;
+            file_guard::sync_parent(marker)
+        }
         Err(error) => Err(error),
     }
 }
 
 // Caller holds key_change. No key activation can pass this transition.
 fn lock_inner(state: &AppState) -> Result<(), String> {
+    if let Some(key) = lock(&state.key).as_ref() {
+        lock(&state.emergency).expected_key_hash = Some(Sha256::digest(key.as_slice()).into());
+    }
     state.emergency_locked.store(true, Ordering::Release);
     commands::deactivate_file_key(state, true, UNAVAILABLE.into());
     let marker = lock(&state.emergency)
         .marker
         .clone()
         .ok_or("Emergency lock storage is unavailable.")?;
-    persist_lock(&marker).map_err(|error| {
+    let expected = lock(&state.emergency).expected_key_hash;
+    persist_lock(&marker, expected).map_err(|error| {
         format!("Access is locked, but the lock could not be saved for restart: {error}")
     })
 }
@@ -91,22 +123,41 @@ pub(crate) fn lock_key(state: &AppState) -> Result<(), String> {
     lock_inner(state)
 }
 
+#[cfg(test)]
 pub(crate) fn unlock_key(state: &AppState, passphrase: Option<&str>) -> Result<(), String> {
+    unlock_key_with_recovery(state, passphrase, None, None, None)
+}
+
+fn unlock_key_with_recovery(
+    state: &AppState,
+    passphrase: Option<&str>,
+    recovery_path: Option<&Path>,
+    expected_fingerprint: Option<&str>,
+    settings_path: Option<&Path>,
+) -> Result<(), String> {
     let (revision, path) = {
         let _change = lock(&state.key_change);
         if !state.emergency_locked.load(Ordering::Acquire) {
             return Ok(());
         }
-        if state.running.load(Ordering::Acquire) {
+        if state.running.load(Ordering::Acquire)
+            || state.shutting_down.load(Ordering::Acquire)
+            || crate::key_protection::key_operation_active(state)
+        {
             return Err("Wait for the cancelled file job to finish before unlocking.".into());
         }
         (
             state.key_revision.load(Ordering::Acquire),
-            lock(&state.key_path).clone(),
+            recovery_path
+                .map(Path::to_path_buf)
+                .or_else(|| lock(&state.key_path).clone()),
         )
     };
     let mut attempt = crate::key_protection::Attempt::begin(state)?;
     crate::key_protection::verify_emergency_password(state, passphrase)?;
+    if let Some(path) = recovery_path {
+        crate::key_protection::ensure_key_destination(state, path)?;
+    }
     // Read outside key_change, keeping the persistent lock until validation succeeds.
     let loaded = path
         .as_ref()
@@ -121,12 +172,37 @@ pub(crate) fn unlock_key(state: &AppState, passphrase: Option<&str>) -> Result<(
                     }
                 })
                 .map_err(|error| error.to_string())?;
+            let expected = lock(&state.emergency).expected_key_hash;
+            let hash: [u8; 32] = Sha256::digest(key.as_slice()).into();
+            if expected.is_some_and(|expected| expected != hash) {
+                return Err(
+                    "This recovery file contains a different key. The access lock was preserved."
+                        .into(),
+                );
+            }
+            if recovery_path.is_some() && expected.is_none() {
+                let normalize = |text: &str| {
+                    text.chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                        .to_ascii_uppercase()
+                };
+                if expected_fingerprint.is_none_or(|fingerprint| {
+                    normalize(fingerprint) != normalize(&key_file::fingerprint(key.as_slice()))
+                }) {
+                    return Err(
+                        "Enter the intended key's fingerprint to verify this recovery file.".into(),
+                    );
+                }
+            }
             Ok::<_, String>((key, Sha256::digest(bytes.as_slice()).into()))
         })
         .transpose()?;
     let _change = lock(&state.key_change);
     if state.key_revision.load(Ordering::Acquire) != revision
         || state.running.load(Ordering::Acquire)
+        || crate::key_protection::key_operation_active(state)
+        || state.shutting_down.load(Ordering::Acquire)
     {
         return Err("Key access changed. Try the unlock shortcut again.".into());
     }
@@ -134,7 +210,11 @@ pub(crate) fn unlock_key(state: &AppState, passphrase: Option<&str>) -> Result<(
         .marker
         .clone()
         .ok_or("Emergency lock storage is unavailable.")?;
-    match fs::remove_file(marker) {
+    if let Some(path) = recovery_path {
+        let settings = settings_path.ok_or("The recovery key location could not be saved.")?;
+        commands::write_settings_with_key_path(state, settings, path)?;
+    }
+    match fs::remove_file(&marker) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -143,10 +223,19 @@ pub(crate) fn unlock_key(state: &AppState, passphrase: Option<&str>) -> Result<(
             ))
         }
     }
+    if let Err(error) = file_guard::sync_parent(&marker) {
+        let _ = persist_lock(&marker, lock(&state.emergency).expected_key_hash);
+        return Err(format!(
+            "The access lock could not be durably cleared: {error}"
+        ));
+    }
     state.emergency_locked.store(false, Ordering::Release);
     if let Some((key, hash)) = loaded {
         *lock(&state.key) = Some(key);
         *lock(&state.key_file_hash) = Some(hash);
+    }
+    if let Some(path) = recovery_path {
+        *lock(&state.key_path) = Some(path.to_path_buf());
     }
     commands::finish_emergency_unlock(state);
     attempt.success();
@@ -176,7 +265,10 @@ fn arm_deletion(state: &AppState) -> Result<(), String> {
     let (revision, path, expected) = {
         let _change = lock(&state.key_change);
         ensure_unlocked(state)?;
-        if state.running.load(Ordering::Acquire) {
+        if state.running.load(Ordering::Acquire)
+            || state.shutting_down.load(Ordering::Acquire)
+            || crate::key_protection::key_operation_active(state)
+        {
             return Err("Finish the current file job before arming deletion.".into());
         }
         if lock(&state.key).is_none() {
@@ -202,6 +294,8 @@ fn arm_deletion(state: &AppState) -> Result<(), String> {
     ensure_unlocked(state)?;
     if state.key_revision.load(Ordering::Acquire) != revision
         || state.running.load(Ordering::Acquire)
+        || state.shutting_down.load(Ordering::Acquire)
+        || crate::key_protection::key_operation_active(state)
     {
         return Err("Key access changed. Arm deletion again.".into());
     }
@@ -335,15 +429,28 @@ pub async fn emergency_unlock(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     passphrase: Option<String>,
+    recovery_path: Option<String>,
+    expected_fingerprint: Option<String>,
 ) -> Result<AppStatus, String> {
     if window.label() != "main" {
         return Err("Use emergency controls from the main window.".into());
     }
     let passphrase = passphrase.map(Zeroizing::new);
-    tauri::async_runtime::spawn_blocking(move || {
-        unlock_key(
+    let recovery_path = recovery_path
+        .map(|path| PathBuf::from(path.trim()))
+        .filter(|path| !path.as_os_str().is_empty());
+    crate::operation::spawn_blocking(app.clone(), move || {
+        let settings = if recovery_path.is_some() {
+            Some(commands::settings_path(&app)?)
+        } else {
+            None
+        };
+        unlock_key_with_recovery(
             &app.state::<AppState>(),
             passphrase.as_deref().map(String::as_str),
+            recovery_path.as_deref(),
+            expected_fingerprint.as_deref(),
+            settings.as_deref(),
         )?;
         publish(&app);
         Ok(commands::status(&app.state::<AppState>()))
@@ -361,7 +468,7 @@ pub async fn arm_emergency_deletion(
     if window.label() != "main" {
         return Err("Use emergency controls from Key options.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         if enabled {
             arm_deletion(&state)?;
@@ -504,6 +611,123 @@ mod tests {
         lock(&state.emergency).marker = Some(blocked.join("emergency.lock"));
         assert!(lock_key(&state).is_err());
         assert!(state.emergency_locked.load(Ordering::Acquire));
+        assert!(lock(&state.key).is_none());
+    }
+
+    #[test]
+    fn credential_verified_backup_recovery_remembers_a_matching_key_before_unlocking() {
+        let (directory, state, original) = fixture();
+        let backup = directory.0.join("backup.key");
+        key_file::write_key_file(&backup, &[42; 32]).unwrap();
+        lock_key(&state).unwrap();
+        fs::remove_file(&original).unwrap();
+        let settings = directory.0.join("settings.json");
+        assert!(unlock_key_with_recovery(
+            &state,
+            Some("incorrect"),
+            Some(&backup),
+            None,
+            Some(&settings)
+        )
+        .is_err());
+        assert!(state.emergency_locked.load(Ordering::Acquire));
+        assert_eq!(lock(&state.key_path).as_deref(), Some(original.as_path()));
+        let wrong_backup = directory.0.join("different.key");
+        key_file::write_key_file(&wrong_backup, &[9; 32]).unwrap();
+        assert!(unlock_key_with_recovery(
+            &state,
+            Some("correct passphrase"),
+            Some(&wrong_backup),
+            None,
+            Some(&settings)
+        )
+        .is_err());
+        assert!(state.emergency_locked.load(Ordering::Acquire));
+        unlock_key_with_recovery(
+            &state,
+            Some("correct passphrase"),
+            Some(&backup),
+            None,
+            Some(&settings),
+        )
+        .unwrap();
+        assert!(!state.emergency_locked.load(Ordering::Acquire));
+        assert_eq!(lock(&state.key_path).as_deref(), Some(backup.as_path()));
+        assert_eq!(lock(&state.key).as_deref(), Some(&[42; 32]));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+        assert_eq!(PathBuf::from(saved["key_path"].as_str().unwrap()), backup);
+    }
+
+    #[test]
+    fn moved_backup_recovery_after_restart_checks_the_persisted_intended_key() {
+        let (directory, state, original) = fixture();
+        lock_key(&state).unwrap();
+        let backup = directory.0.join("moved-backup.key");
+        fs::rename(&original, &backup).unwrap();
+        let restarted = AppState::default();
+        restore_marker(&restarted, directory.0.join("emergency.lock"));
+        crate::key_protection::restore_setup(&restarted, directory.0.join("access-setup.complete"));
+        commands::restore_saved_key_from_path(&restarted, &original);
+        let wrong_backup = directory.0.join("other.key");
+        key_file::write_key_file(&wrong_backup, &[17; 32]).unwrap();
+        let settings = directory.0.join("settings.json");
+        assert!(unlock_key_with_recovery(
+            &restarted,
+            Some("correct passphrase"),
+            Some(&wrong_backup),
+            None,
+            Some(&settings)
+        )
+        .is_err());
+        unlock_key_with_recovery(
+            &restarted,
+            Some("correct passphrase"),
+            Some(&backup),
+            None,
+            Some(&settings),
+        )
+        .unwrap();
+        assert_eq!(lock(&restarted.key).as_deref(), Some(&[42; 32]));
+        assert_eq!(lock(&restarted.key_path).as_deref(), Some(backup.as_path()));
+    }
+
+    #[test]
+    fn backup_recovery_storage_failure_preserves_lock_and_legacy_locks_require_a_fingerprint() {
+        let (directory, state, _original) = fixture();
+        let backup = directory.0.join("backup.key");
+        key_file::write_key_file(&backup, &[42; 32]).unwrap();
+        lock_key(&state).unwrap();
+        lock(&state.emergency).expected_key_hash = None;
+        let settings = directory.0.join("settings.json");
+        assert!(unlock_key_with_recovery(
+            &state,
+            Some("correct passphrase"),
+            Some(&backup),
+            None,
+            Some(&settings)
+        )
+        .is_err());
+        assert!(unlock_key_with_recovery(
+            &state,
+            Some("correct passphrase"),
+            Some(&backup),
+            Some("0000 0000 0000 0000"),
+            Some(&settings)
+        )
+        .is_err());
+        fs::create_dir(&settings).unwrap();
+        let fingerprint = key_file::fingerprint(&[42; 32]);
+        assert!(unlock_key_with_recovery(
+            &state,
+            Some("correct passphrase"),
+            Some(&backup),
+            Some(&fingerprint),
+            Some(&settings)
+        )
+        .is_err());
+        assert!(state.emergency_locked.load(Ordering::Acquire));
+        assert!(directory.0.join("emergency.lock").exists());
         assert!(lock(&state.key).is_none());
     }
 

@@ -114,7 +114,7 @@
                     </label>
                     <label class="option-card">
                       <input id="remove-original" type="checkbox" />
-                      <span class="option-copy"><span class="option-title">Delete originals after success</span><span class="option-detail">Normal deletion, not secure erasure.</span></span>
+                      <span class="option-copy"><span class="option-title">Delete originals after success</span><span id="original-deletion-hint" class="option-detail">Normal deletion, not secure erasure.</span></span>
                     </label>
                     <label class="option-card">
                       <input id="zip" type="checkbox" />
@@ -132,8 +132,11 @@
               <button type="button" class="primary" id="encrypt" disabled>Encrypt files</button>
               <button type="button" id="view-sandbox" disabled>View in sandbox</button>
               <button type="button" id="decrypt" disabled>Decrypt files</button>
+              <button type="button" id="verify" disabled>Verify</button>
               <label class="check review-option"><input id="review-first" type="checkbox" />Review plan first</label>
               <button type="button" class="text-button" id="clear-files" disabled>Clear list</button>
+              <button type="button" class="text-button" id="recheck-files" disabled>Recheck selected files</button>
+              <button type="button" class="text-button" id="retry-selection-memory" hidden>Retry saving selection</button>
             </div>
             <p id="action-hint" class="action-hint" aria-live="polite">Load a key and add files to get started.</p>
             <section id="preview-panel" class="preview-panel" aria-label="Job preview" hidden>
@@ -149,7 +152,7 @@
             </section>
             <section id="progress-panel" class="progress-panel" aria-label="Job progress" hidden>
               <p id="progress-label" aria-live="polite">Preparing...</p>
-              <progress id="job-progress" max="100" value="0"></progress>
+              <progress id="job-progress" max="100" value="0" aria-label="File processing progress" aria-describedby="progress-label"></progress>
               <button type="button" id="cancel-job">Cancel job</button>
             </section>
           </section>
@@ -193,7 +196,7 @@
             <div id="picker-scroll" class="explorer-file-scroll" tabindex="-1"><ul id="picker-list" class="explorer-details" aria-label="Files and folders"></ul><div id="picker-empty" class="explorer-empty" hidden><h4>No files to show</h4><p id="picker-empty-message">Choose another folder.</p></div></div>
           </section>
         </div>
-        <div class="picker-selection"><span id="picker-selection">0 files selected</span><button type="button" id="picker-clear" class="text-button">Clear selection</button><button type="button" id="picker-system" class="text-button">System picker</button><button type="button" id="picker-cancel">Cancel</button><button type="button" id="picker-accept" class="primary">Add files</button></div>
+        <div class="picker-selection"><span id="picker-selection">0 files selected</span><button type="button" id="picker-select-visible" class="text-button" title="Select selectable files in this folder matching the current filter">Select visible</button><button type="button" id="picker-clear" class="text-button">Clear selected</button><button type="button" id="picker-system" class="text-button">System picker</button><button type="button" id="picker-cancel">Cancel</button><button type="button" id="picker-accept" class="primary">Add files</button></div>
         <footer class="explorer-statusbar"><span id="picker-index-spinner" class="picker-index-spinner" aria-hidden="true" hidden></span><p id="picker-status" class="sandbox-status" role="status" aria-live="polite"></p></footer>
       </dialog>
       <dialog id="sandbox-dialog" class="key-dialog sandbox-dialog" aria-labelledby="sandbox-heading" aria-describedby="sandbox-description">
@@ -287,6 +290,7 @@
           <button type="button" class="dialog-close" id="close-key-options" aria-label="Close key options">×</button>
         </div>
         <div id="key-dialog-alert" class="alert" role="alert" hidden></div>
+        <div id="access-setup-warning" class="alert" role="status" aria-live="polite" hidden></div>
         <div id="key-unlock-loading" class="key-protection-loading key-unlock-loading" role="status" aria-live="polite" hidden>
           <span class="key-protection-spinner" aria-hidden="true"></span>
           <div>
@@ -297,9 +301,17 @@
         <div class="dialog-shared">
           <div id="current-reference-field" class="dialog-field">
             <label id="key-reference-label" class="field-label" for="key-passphrase">Key reference</label>
-            <input id="key-passphrase" type="password" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="Enter reference, if required" />
+            <input id="key-passphrase" type="password" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="Enter reference, if required" aria-describedby="key-reference-hint" />
             <p id="key-reference-hint" class="sub">Used only to leave emergency mode or update access. Cleared after use.</p>
           </div>
+          <details id="emergency-recovery-location" hidden>
+            <summary>Use a moved key or backup to unlock</summary>
+            <p id="emergency-recovery-hint" class="sub">Enter its location and the fingerprint you recorded for this key. Your emergency password is still required. A matching saved key can be checked automatically.</p>
+            <label for="emergency-recovery-path">Key or backup file path</label>
+            <input id="emergency-recovery-path" type="text" spellcheck="false" autocomplete="off" aria-describedby="emergency-recovery-hint" />
+            <label for="emergency-recovery-fingerprint">Expected key fingerprint (16 hex characters)</label>
+            <input id="emergency-recovery-fingerprint" type="text" spellcheck="false" autocomplete="off" aria-describedby="emergency-recovery-hint" />
+          </details>
           <div id="key-location-field" class="dialog-field">
             <label class="field-label" for="key-path">Key file path</label>
             <input id="key-path" type="text" spellcheck="false" autocomplete="off" placeholder="Choose or enter a path" />
@@ -340,9 +352,9 @@
                   <input id="key-recovery-code" type="password" maxlength="128" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" />
                 </details>
                 <label id="new-reference-label" class="field-label" for="new-key-passphrase">New reference</label>
-                <input id="new-key-passphrase" type="password" minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" />
+                <input id="new-key-passphrase" type="password" minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" aria-describedby="new-reference-hint" />
                 <label id="confirm-reference-label" class="field-label" for="confirm-key-passphrase">Repeat reference</label>
-                <input id="confirm-key-passphrase" type="password" minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" />
+                <input id="confirm-key-passphrase" type="password" minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" aria-describedby="new-reference-hint" />
                 <p id="new-reference-hint" class="sub">Use at least 12 characters. Normal key loading and reconnection stay automatic.</p>
                 <details id="first-run-location" class="first-run-location" hidden>
                   <summary>Choose where to save the key</summary>
@@ -363,6 +375,7 @@
                   <button type="button" id="cancel-key-protection">Cancel setup</button>
                 </div>
               </div>
+              <button type="button" id="retry-saved-setup" hidden>Retry saved setup</button>
               <div id="key-protection-loading" class="key-protection-loading" role="status" aria-live="polite" hidden>
                 <span class="key-protection-spinner" aria-hidden="true"></span>
                 <div>
@@ -427,9 +440,20 @@
         <div class="footer-updates">
           <button type="button" id="check-update" class="text-button" disabled>Check for updates</button>
           <button type="button" id="install-update" class="text-button" hidden>Install update</button>
+          <button type="button" id="cancel-update" class="text-button" hidden>Cancel update</button>
           <span id="update-status" aria-live="polite"></span>
         </div>
       </footer>
     </div>
+    <dialog id="selection-save-dialog" aria-labelledby="selection-save-heading">
+      <h2 id="selection-save-heading">File selection was not saved</h2>
+      <p id="selection-save-error" role="alert"></p>
+      <p>Keep this window open to retry, or close without remembering the latest selection.</p>
+      <div class="row">
+        <button id="retry-selection-save" type="button">Retry and close</button>
+        <button id="cancel-selection-close" type="button">Keep open</button>
+        <button id="close-without-selection-save" type="button">Close without saving selection</button>
+      </div>
+    </dialog>
   </body>
 </html>

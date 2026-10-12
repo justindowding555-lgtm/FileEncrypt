@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,10 +36,16 @@ pub struct AppState {
     pub(crate) protection: Mutex<crate::key_protection::Session>,
     pub(crate) sandbox: Mutex<crate::sandbox::Registry>,
     output_dir: Mutex<Option<PathBuf>>,
+    preference_save_warning: Mutex<Option<String>>,
     message: Mutex<String>,
     startup_key_unavailable: AtomicBool,
     pub(crate) running: AtomicBool,
-    cancelled: AtomicBool,
+    pub(crate) cancelled: AtomicBool,
+    pub(crate) shutting_down: AtomicBool,
+    pub(crate) worker_gate: Mutex<()>,
+    pub(crate) active_workers: AtomicUsize,
+    update_cancelled: AtomicBool,
+    update_installing: AtomicBool,
     deletions: Mutex<DeletionRegistry>,
 }
 
@@ -59,10 +65,16 @@ impl Default for AppState {
             protection: Mutex::new(crate::key_protection::Session::default()),
             sandbox: Mutex::new(crate::sandbox::Registry::default()),
             output_dir: Mutex::new(None),
+            preference_save_warning: Mutex::new(None),
             message: Mutex::new(String::new()),
             startup_key_unavailable: AtomicBool::new(false),
             running: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            worker_gate: Mutex::new(()),
+            active_workers: AtomicUsize::new(0),
+            update_cancelled: AtomicBool::new(false),
+            update_installing: AtomicBool::new(false),
             deletions: Mutex::new(DeletionRegistry::default()),
         }
     }
@@ -91,6 +103,9 @@ pub(crate) fn observe_key_file(state: &AppState, path: &Path, revision: u64, has
 #[serde(rename_all = "camelCase")]
 pub struct AppStatus {
     access_setup_required: bool,
+    access_setup_disposition: String,
+    access_setup_warning: Option<String>,
+    original_deletion_supported: bool,
     access_setup_is_upgrade: bool,
     access_setup_key_path: Option<String>,
     access_setup_requires_current_reference: bool,
@@ -105,6 +120,7 @@ pub struct AppStatus {
     key_path: Option<String>,
     sandbox_available: bool,
     output_dir: Option<String>,
+    preference_save_warning: Option<String>,
     fingerprint: Option<String>,
     message: String,
     startup_key_unavailable: bool,
@@ -148,58 +164,140 @@ fn updater_key() -> Result<&'static str, String> {
         .ok_or_else(|| "Signed updates are not configured in this build.".into())
 }
 
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+async fn await_update<T, E: std::fmt::Display>(
+    state: &AppState,
+    future: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            result = &mut future => return result.map_err(|error| error.to_string()),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                if state.update_cancelled.load(Ordering::Acquire) || state.cancelled.load(Ordering::Acquire) || state.shutting_down.load(Ordering::Acquire) {
+                    return Err("Update request cancelled. You can retry.".into());
+                }
+            }
+        }
+    }
+}
+fn update_builder(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    let endpoint = UPDATE_URL
+        .parse()
+        .map_err(|error| format!("Invalid update URL: {error}"))?;
+    app.updater_builder()
+        .pubkey(updater_key()?)
+        .endpoints(vec![endpoint])
+        .map_err(|error| error.to_string())?
+        .timeout(UPDATE_CHECK_TIMEOUT)
+        .build()
+        .map_err(|error| error.to_string())
+}
 #[tauri::command]
 pub async fn check_for_updates(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
-    let key = updater_key()?;
-    let endpoint = UPDATE_URL
-        .parse()
-        .map_err(|err| format!("Invalid update URL: {err}"))?;
-    let updater = app
-        .updater_builder()
-        .pubkey(key)
-        .endpoints(vec![endpoint])
-        .map_err(|err| err.to_string())?
-        .build()
-        .map_err(|err| err.to_string())?;
-    updater
-        .check()
-        .await
-        .map_err(|err| err.to_string())?
-        .map(|update| {
-            Ok(UpdateInfo {
-                version: update.version,
-                notes: update.body,
-            })
-        })
-        .transpose()
+    let state = app.state::<AppState>();
+    let _running = crate::operation::Running::begin(&state)?;
+    state.update_cancelled.store(false, Ordering::Release);
+    let updater = update_builder(&app)?;
+    Ok(await_update(&state, updater.check())
+        .await?
+        .map(|update| UpdateInfo {
+            version: update.version,
+            notes: update.body,
+        }))
 }
-
+#[derive(Clone, Serialize)]
+struct UpdateProgress {
+    stage: &'static str,
+    downloaded: u64,
+    total: Option<u64>,
+}
 #[tauri::command]
-pub async fn install_update(app: tauri::AppHandle) -> Result<String, String> {
-    if app.state::<AppState>().running.load(Ordering::Acquire) {
-        return Err("Finish the current file job before installing an update.".into());
+pub fn cancel_update(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let _gate = lock(&state.worker_gate);
+    if state.update_installing.load(Ordering::Acquire) {
+        return Err("Installation has started and must finish before closing.".into());
     }
-    let key = updater_key()?;
-    let endpoint = UPDATE_URL
-        .parse()
-        .map_err(|err| format!("Invalid update URL: {err}"))?;
-    let updater = app
-        .updater_builder()
-        .pubkey(key)
-        .endpoints(vec![endpoint])
-        .map_err(|err| err.to_string())?
-        .build()
-        .map_err(|err| err.to_string())?;
-    let update = updater
-        .check()
-        .await
-        .map_err(|err| err.to_string())?
+    state.update_cancelled.store(true, Ordering::Release);
+    Ok(())
+}
+#[tauri::command]
+pub async fn install_update(
+    app: tauri::AppHandle,
+    expected_version: String,
+) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let _running = crate::operation::Running::begin(&state)?;
+    state.update_cancelled.store(false, Ordering::Release);
+    let updater = update_builder(&app)?;
+    let mut update = await_update(&state, updater.check())
+        .await?
         .ok_or("No newer signed update is available.")?;
+    if update.version != expected_version {
+        return Err(format!("The available update changed to {}. Check updates again and review the new version before installing.", update.version));
+    }
+    // The locked plugin initializes Update.timeout separately from the builder.
+    update.timeout = Some(UPDATE_DOWNLOAD_TIMEOUT);
+    let downloaded = AtomicU64::new(0);
+    let last = Mutex::new(Instant::now() - Duration::from_secs(1));
+    let bytes = await_update(
+        &state,
+        update.download(
+            |chunk, total| {
+                let done = downloaded
+                    .fetch_add(chunk as u64, Ordering::Relaxed)
+                    .saturating_add(chunk as u64);
+                let mut last = lock(&last);
+                if last.elapsed() >= Duration::from_millis(100) {
+                    let _ = app.emit(
+                        "update-progress",
+                        UpdateProgress {
+                            stage: "Downloading",
+                            downloaded: done,
+                            total,
+                        },
+                    );
+                    *last = Instant::now();
+                }
+            },
+            || {},
+        ),
+    )
+    .await?;
+    // Cancellation is allowed up to this boundary, never during installation.
+    {
+        let _gate = lock(&state.worker_gate);
+        if state.update_cancelled.load(Ordering::Acquire)
+            || state.cancelled.load(Ordering::Acquire)
+            || state.shutting_down.load(Ordering::Acquire)
+        {
+            return Err("Update download cancelled before installation.".into());
+        }
+        state.update_installing.store(true, Ordering::Release);
+    }
+    struct Installing<'a>(&'a AtomicBool);
+    impl Drop for Installing<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _installing = Installing(&state.update_installing);
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgress {
+            stage: "Installing",
+            downloaded: downloaded.load(Ordering::Relaxed),
+            total: Some(bytes.len() as u64),
+        },
+    );
     let version = update.version.clone();
-    update
-        .download_and_install(|_, _| {}, || {})
-        .await
-        .map_err(|err| err.to_string())?;
+    crate::operation::spawn_blocking(app.clone(), move || {
+        update.install(bytes).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     Ok(format!(
         "Installed version {version}. Restart FileEncrypt to use it."
     ))
@@ -378,37 +476,44 @@ pub async fn retry_deletion(
     app: tauri::AppHandle,
     retry_id: String,
 ) -> Result<DeletionInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
-        if state.running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
-            return Err("Finish the current job before retrying deletion.".into());
-        }
-        struct Running<'a>(&'a AppState);
-        impl Drop for Running<'_> {
-            fn drop(&mut self) {
-                self.0.running.store(false, Ordering::Release);
-                self.0.key_monitor.wake();
-            }
-        }
-        let _running = Running(&state);
-        state.cancelled.store(false, Ordering::Release);
+        let _running = crate::operation::Running::begin(&state)?;
         let verifier = app.state::<crate::verification::VerificationState>();
         let _verification = lock(&verifier.work);
-        let ticket = {
-            let mut registry = lock(&state.deletions);
-            if let Some(info) = registry.confirmed.get(&retry_id).cloned() {
-                return Ok(info);
-            }
-            registry.current.remove(&retry_id)
-        }
-            .ok_or("This deletion receipt is no longer available. Receipts last until new results replace them or the app closes.")?;
         let callback = |_| -> io::Result<()> {
-            if state.cancelled.load(Ordering::Acquire) || state.emergency_locked.load(Ordering::Acquire) {
-                Err(io::Error::new(io::ErrorKind::Interrupted, "job cancelled"))
-            } else { Ok(()) }
+            if state.cancelled.load(Ordering::Acquire)
+                || state.emergency_locked.load(Ordering::Acquire)
+            {
+                Err(crate::operation::cancelled("job cancelled"))
+            } else {
+                Ok(())
+            }
         };
-        Ok(register_removal(&state, deletion::retry(Arc::unwrap_or_clone(ticket), Some(&callback))))
-    }).await.map_err(|error| error.to_string())?
+        retry_from_registry(&state, &retry_id, &callback)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn retry_from_registry(
+    state: &AppState,
+    retry_id: &str,
+    callback: &crypto::ProgressCallback<'_>,
+) -> Result<DeletionInfo, String> {
+    let ticket = {
+        let mut registry = lock(&state.deletions);
+        if let Some(info) = registry.confirmed.get(retry_id).cloned() { return Ok(info); }
+        registry.current.remove(retry_id)
+    }.ok_or("This deletion receipt is no longer available. Receipts last until new results replace them or the app closes.")?;
+    let info = register_removal(
+        state,
+        deletion::retry(Arc::unwrap_or_clone(ticket), Some(callback)),
+    );
+    lock(&state.deletions)
+        .confirmed
+        .insert(retry_id.into(), info.clone());
+    Ok(info)
 }
 
 #[derive(Serialize)]
@@ -465,7 +570,7 @@ fn pending_deletion_updates(state: &AppState, retry_ids: &[String]) -> Vec<Pendi
                     info
                 })
         } else {
-            None
+            registry.confirmed.get(&retry_id).cloned()
         };
         updates.push(PendingDeletionUpdate { retry_id, deletion });
     }
@@ -480,7 +585,7 @@ pub async fn check_pending_deletions(
     if retry_ids.len() > PENDING_DELETION_BATCH_SIZE {
         return Err("Check at most 100 pending deletions at a time.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         pending_deletion_updates(app.state::<AppState>().inner(), &retry_ids)
     })
     .await
@@ -488,10 +593,14 @@ pub async fn check_pending_deletions(
 }
 
 pub fn restore_saved_key(app: &tauri::AppHandle, state: &AppState) {
-    let Some(settings) = read_settings(app) else {
-        return;
-    };
-    restore_saved_settings(state, settings);
+    match settings_path(app).and_then(|path| read_settings_file(&path)) {
+        Ok(Some(settings)) => restore_saved_settings(state, settings),
+        Ok(None) => {}
+        Err(error) => {
+            state.startup_key_unavailable.store(true, Ordering::Release);
+            set_message(state, format!("Saved preferences could not be restored: {error}. The existing file was preserved; choose your saved key and output folder again."));
+        }
+    }
 }
 
 fn restore_saved_settings(state: &AppState, settings: Settings) {
@@ -712,7 +821,7 @@ pub fn get_status(state: tauri::State<'_, AppState>) -> AppStatus {
 
 #[tauri::command]
 pub async fn recheck_key_file(app: tauri::AppHandle) -> Result<AppStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         let changed = refresh_key_file(&state);
         let current = status(&state);
@@ -720,10 +829,10 @@ pub async fn recheck_key_file(app: tauri::AppHandle) -> Result<AppStatus, String
             crate::sandbox::close_invalid_previews(&app);
             let _ = app.emit("key-status-changed", &current);
         }
-        current
+        Ok(current)
     })
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -737,12 +846,9 @@ pub async fn pick_input_files(app: tauri::AppHandle) -> Result<Vec<String>, Stri
     };
     let mut paths = Vec::with_capacity(files.len());
     for file in files {
-        paths.push(
-            file.into_path()
-                .map_err(|err| err.to_string())?
-                .display()
-                .to_string(),
-        );
+        paths.push(representable_path(
+            &file.into_path().map_err(|err| err.to_string())?,
+        )?);
     }
     for path in &paths {
         file_guard::regular(&fs::symlink_metadata(path).map_err(|error| error.to_string())?)
@@ -767,18 +873,25 @@ pub async fn pick_input_folder(app: tauri::AppHandle) -> Result<SelectedPaths, S
         });
     };
     let folder = picked.into_path().map_err(|err| err.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        expand_paths_with_roots(vec![folder.display().to_string()])
+    crate::operation::spawn_blocking(app.clone(), move || {
+        expand_paths_with_roots(vec![representable_path(&folder)?])
     })
     .await
     .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub async fn expand_dropped_paths(paths: Vec<String>) -> Result<SelectedPaths, String> {
-    tauri::async_runtime::spawn_blocking(move || expand_paths_with_roots(paths))
+pub async fn expand_dropped_paths(
+    app: tauri::AppHandle,
+    paths: Vec<String>,
+) -> Result<SelectedPaths, String> {
+    crate::operation::spawn_blocking(app.clone(), move || expand_paths_with_roots(paths))
         .await
         .map_err(|err| err.to_string())?
+}
+
+pub(crate) fn representable_path(path: &Path) -> Result<String, String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| "This filesystem path cannot be represented by the app. Rename it to a supported Unicode filename before selecting it.".into())
 }
 
 fn expand_paths_with_roots(paths: Vec<String>) -> Result<SelectedPaths, String> {
@@ -881,7 +994,7 @@ fn walk_paths(
             if found.len() >= 10_000 {
                 return Err("Select fewer than 10,000 files at once.".into());
             }
-            let text = path.display().to_string();
+            let text = representable_path(&path)?;
             *path_bytes += text.len();
             if *path_bytes > 16 * 1024 * 1024 {
                 return Err("The selected file paths exceed the selection memory limit.".into());
@@ -900,7 +1013,14 @@ fn walk_paths(
 
 #[tauri::command]
 pub async fn pick_save_path(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    Ok(pick_save(&app)?.map(|path| path.display().to_string()))
+    crate::operation::spawn_blocking(app.clone(), move || {
+        pick_save(&app)?
+            .as_deref()
+            .map(representable_path)
+            .transpose()
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -915,86 +1035,105 @@ pub fn set_output_dir(
 }
 
 #[tauri::command]
-pub async fn pick_output_dir(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<Option<String>, String> {
-    let Some(path) = pick_folder(&app)? else {
-        return Ok(None);
-    };
-    store_output_dir(&app, &state, Some(path.clone()));
-    Ok(Some(path.display().to_string()))
+pub async fn pick_output_dir(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    crate::operation::spawn_blocking(app.clone(), move || {
+        let state = app.state::<AppState>();
+        let Some(path) = pick_folder(&app)? else {
+            return Ok(None);
+        };
+        let text = representable_path(&path)?;
+        store_output_dir(&app, &state, Some(path.clone()));
+        Ok(Some(text))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn generate_key(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
     path: String,
     passphrase: Option<String>,
 ) -> Result<AppStatus, String> {
-    crate::emergency::ensure_unlocked(&state)?;
-    let passphrase = passphrase.map(Zeroizing::new);
-    let Some(path) = resolve_save_path(&app, &path)? else {
-        set_message(&state, "Key file was not created.");
-        return Ok(status(&state));
-    };
-    if path.is_dir() {
-        return Err("Choose a file path for the key, not a folder.".into());
-    }
-    if path.exists() && !confirm_replace(&app, &path) {
-        set_message(&state, "Existing key file was left unchanged.");
-        return Ok(status(&state));
-    }
-    let key = key_file::generate_key();
-    let written = if let Some(value) = passphrase.as_deref().filter(|value| !value.is_empty()) {
-        key_file::write_protected_key_file(&path, &key, value)
-    } else {
-        key_file::write_key_file(&path, &key)
-    };
-    written.map_err(|err| err.to_string())?;
-    let hash =
-        key_file::checked_file_hash(&path, &key, passphrase.as_deref().map(String::as_str)).ok();
-    let extra = remember_key(&app, &state, path, key, hash)?;
-    set_message(&state, format!("New key generated and saved.{extra}"));
-    Ok(status(&state))
+    crate::operation::spawn_blocking(app.clone(), move || {
+        let state = app.state::<AppState>();
+        let _operation = crate::key_protection::KeyOperation::begin(&state)?;
+
+        crate::emergency::ensure_unlocked(&state)?;
+        let passphrase = passphrase.map(Zeroizing::new);
+        let Some(path) = resolve_save_path(&app, &path)? else {
+            set_message(&state, "Key file was not created.");
+            return Ok(status(&state));
+        };
+        if path.is_dir() {
+            return Err("Choose a file path for the key, not a folder.".into());
+        }
+        if path.exists() && !confirm_replace(&app, &path) {
+            set_message(&state, "Existing key file was left unchanged.");
+            return Ok(status(&state));
+        }
+        crate::key_protection::ensure_key_destination(&state, &path)?;
+        let key = key_file::generate_key();
+        let bytes = key_file::key_file_bytes(&key, passphrase.as_deref().map(String::as_str))
+            .map_err(|error| error.to_string())?;
+        let _change = lock(&state.key_change);
+        _operation.validate()?;
+        crypto::atomic_write(&path, &bytes).map_err(|error| error.to_string())?;
+        use sha2::{Digest, Sha256};
+        let hash = Some(Sha256::digest(&bytes).into());
+        let extra =
+            remember_key_locked(&app, &state, path, key, hash, _operation.revision(), false)?;
+        drop(_change);
+        set_message(&state, format!("New key generated and saved.{extra}"));
+        Ok(status(&state))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn save_typed_key(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
     path: String,
     mut key_text: String,
     passphrase: Option<String>,
 ) -> Result<AppStatus, String> {
-    crate::emergency::ensure_unlocked(&state)?;
-    let passphrase = passphrase.map(Zeroizing::new);
-    let parsed = key_file::parse_key_material(&key_text);
-    key_text.zeroize();
-    let key = parsed.map_err(|err| err.to_string())?;
-    let Some(path) = resolve_save_path(&app, &path)? else {
-        set_message(&state, "Key file was not written.");
-        return Ok(status(&state));
-    };
-    if path.is_dir() {
-        return Err("Choose a file path for the key, not a folder.".into());
-    }
-    if path.exists() && !confirm_replace(&app, &path) {
-        set_message(&state, "Existing key file was left unchanged.");
-        return Ok(status(&state));
-    }
-    let written = if let Some(value) = passphrase.as_deref().filter(|value| !value.is_empty()) {
-        key_file::write_protected_key_file(&path, &key, value)
-    } else {
-        key_file::write_key_file(&path, &key)
-    };
-    written.map_err(|err| err.to_string())?;
-    let hash =
-        key_file::checked_file_hash(&path, &key, passphrase.as_deref().map(String::as_str)).ok();
-    let extra = remember_key(&app, &state, path, key, hash)?;
-    set_message(&state, format!("Key written to the file.{extra}"));
-    Ok(status(&state))
+    crate::operation::spawn_blocking(app.clone(), move || {
+        let state = app.state::<AppState>();
+        let _operation = crate::key_protection::KeyOperation::begin(&state)?;
+
+        crate::emergency::ensure_unlocked(&state)?;
+        let passphrase = passphrase.map(Zeroizing::new);
+        let parsed = key_file::parse_key_material(&key_text);
+        key_text.zeroize();
+        let key = parsed.map_err(|err| err.to_string())?;
+        let Some(path) = resolve_save_path(&app, &path)? else {
+            set_message(&state, "Key file was not written.");
+            return Ok(status(&state));
+        };
+        if path.is_dir() {
+            return Err("Choose a file path for the key, not a folder.".into());
+        }
+        if path.exists() && !confirm_replace(&app, &path) {
+            set_message(&state, "Existing key file was left unchanged.");
+            return Ok(status(&state));
+        }
+        crate::key_protection::ensure_key_destination(&state, &path)?;
+        let bytes = key_file::key_file_bytes(&key, passphrase.as_deref().map(String::as_str))
+            .map_err(|error| error.to_string())?;
+        let _change = lock(&state.key_change);
+        _operation.validate()?;
+        crypto::atomic_write(&path, &bytes).map_err(|error| error.to_string())?;
+        use sha2::{Digest, Sha256};
+        let hash = Some(Sha256::digest(&bytes).into());
+        let extra =
+            remember_key_locked(&app, &state, path, key, hash, _operation.revision(), false)?;
+        drop(_change);
+        set_message(&state, format!("Key written to the file.{extra}"));
+        Ok(status(&state))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1003,6 +1142,7 @@ pub fn use_typed_key(
     state: tauri::State<'_, AppState>,
     key_text: String,
 ) -> Result<AppStatus, String> {
+    let _operation = crate::key_protection::KeyOperation::begin(&state)?;
     let key_text = Zeroizing::new(key_text);
     if state.running.load(Ordering::Acquire) {
         return Err("Finish the current file job before changing keys.".into());
@@ -1020,6 +1160,9 @@ fn activate_session_key(
     settings_path: &Path,
 ) -> Result<(), String> {
     let _key_change = lock(&state.key_change);
+    if state.running.load(Ordering::Acquire) || state.shutting_down.load(Ordering::Acquire) {
+        return Err("Finish the current operation before changing keys.".into());
+    }
     crate::emergency::ensure_unlocked(state)?;
     crate::key_protection::cancel(state);
     // Remember only preferences and clear the old file path before activating
@@ -1048,41 +1191,55 @@ fn activate_session_key(
 #[tauri::command]
 pub async fn load_key(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
     path: String,
     passphrase: Option<String>,
 ) -> Result<AppStatus, String> {
-    crate::emergency::ensure_unlocked(&state)?;
-    let passphrase = passphrase.map(Zeroizing::new);
-    let path = path.trim().to_string();
-    if path.is_empty() {
-        return Err("Enter a key file path, or use Browse and load.".into());
-    }
-    finish_load(
-        &app,
-        &state,
-        PathBuf::from(path),
-        passphrase.as_deref().map(String::as_str),
-    )
+    crate::operation::spawn_blocking(app.clone(), move || {
+        let state = app.state::<AppState>();
+        let _operation = crate::key_protection::KeyOperation::begin(&state)?;
+
+        crate::emergency::ensure_unlocked(&state)?;
+        let passphrase = passphrase.map(Zeroizing::new);
+        let path = path.trim().to_string();
+        if path.is_empty() {
+            return Err("Enter a key file path, or use Browse and load.".into());
+        }
+        finish_load(
+            &app,
+            &state,
+            PathBuf::from(path),
+            passphrase.as_deref().map(String::as_str),
+            _operation.revision(),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn browse_key(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
     passphrase: Option<String>,
 ) -> Result<AppStatus, String> {
-    let passphrase = passphrase.map(Zeroizing::new);
-    let Some(path) = pick_key_for_load(&state, || pick_open(&app))? else {
-        set_message(&state, "No key file was opened.");
-        return Ok(status(&state));
-    };
-    finish_load(
-        &app,
-        &state,
-        path,
-        passphrase.as_deref().map(String::as_str),
-    )
+    crate::operation::spawn_blocking(app.clone(), move || {
+        let state = app.state::<AppState>();
+        let _operation = crate::key_protection::KeyOperation::begin(&state)?;
+
+        let passphrase = passphrase.map(Zeroizing::new);
+        let Some(path) = pick_key_for_load(&state, || pick_open(&app))? else {
+            set_message(&state, "No key file was opened.");
+            return Ok(status(&state));
+        };
+        finish_load(
+            &app,
+            &state,
+            path,
+            passphrase.as_deref().map(String::as_str),
+            _operation.revision(),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn pick_key_for_load(
@@ -1101,51 +1258,63 @@ fn pick_key_for_load(
 #[tauri::command]
 pub async fn backup_key(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
     passphrase: Option<String>,
 ) -> Result<AppStatus, String> {
-    crate::emergency::ensure_unlocked(&state)?;
-    let passphrase = passphrase.map(Zeroizing::new);
-    let source = lock(&state.key_path)
-        .clone()
-        .ok_or("Load a saved key first.")?;
-    let current = lock(&state.key).clone().ok_or("Load a key first.")?;
-    let bytes = key_file::read_key_snapshot(&source).map_err(|err| err.to_string())?;
-    let source_key =
-        key_file::parse_key_snapshot(&source, &bytes, passphrase.as_deref().map(String::as_str))
-            .map_err(|err| err.to_string());
-    if source_key?.as_slice() != current.as_slice() {
-        return Err(
-            "The key file changed since it was loaded. Load it again before backing it up.".into(),
+    crate::operation::spawn_blocking(app.clone(), move || {
+        let state = app.state::<AppState>();
+        let _operation = crate::key_protection::KeyOperation::begin(&state)?;
+
+        crate::emergency::ensure_unlocked(&state)?;
+        let passphrase = passphrase.map(Zeroizing::new);
+        let source = lock(&state.key_path)
+            .clone()
+            .ok_or("Load a saved key first.")?;
+        let current = lock(&state.key).clone().ok_or("Load a key first.")?;
+        let bytes = key_file::read_key_snapshot(&source).map_err(|err| err.to_string())?;
+        let source_key = key_file::parse_key_snapshot(
+            &source,
+            &bytes,
+            passphrase.as_deref().map(String::as_str),
+        )
+        .map_err(|err| err.to_string());
+        if source_key?.as_slice() != current.as_slice() {
+            return Err(
+                "The key file changed since it was loaded. Load it again before backing it up."
+                    .into(),
+            );
+        }
+        let Some(destination) = pick_save(&app)? else {
+            return Ok(status(&state));
+        };
+        if source.canonicalize().ok() == destination.canonicalize().ok() && source.exists() {
+            return Err("Choose a different location for the backup.".into());
+        }
+        if destination.exists() {
+            return Err(
+                "Choose a new path for the backup so an existing key is not replaced.".into(),
+            );
+        }
+        crate::key_protection::ensure_key_destination(&state, &destination)?;
+        let _change = lock(&state.key_change);
+        _operation.validate()?;
+        publish_backup_snapshot(&destination, &bytes)?;
+        drop(_change);
+        // Reopened bytes match the snapshot already verified against the loaded key.
+        set_message(
+            &state,
+            format!(
+                "Key backup written, reopened, and checked at {}.",
+                destination.display()
+            ),
         );
-    }
-    let Some(destination) = pick_save(&app)? else {
-        return Ok(status(&state));
-    };
-    if source.canonicalize().ok() == destination.canonicalize().ok() && source.exists() {
-        return Err("Choose a different location for the backup.".into());
-    }
-    if destination.exists() {
-        return Err("Choose a new path for the backup so an existing key is not replaced.".into());
-    }
-    write_checked_backup(
-        &destination,
-        &bytes,
-        &current,
-        passphrase.as_deref().map(String::as_str),
-    )?;
-    // The published copy has been reopened, parsed, and checked against the loaded key.
-    set_message(
-        &state,
-        format!(
-            "Key backup written, reopened, and checked at {}.",
-            destination.display()
-        ),
-    );
-    drop(current);
-    Ok(status(&state))
+        drop(current);
+        Ok(status(&state))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
+#[cfg(test)]
 fn write_checked_backup(
     destination: &Path,
     bytes: &[u8],
@@ -1157,15 +1326,20 @@ fn write_checked_backup(
     if snapshot_key.as_slice() != current {
         return Err("Backup snapshot contains a different key.".into());
     }
-    crypto::write_transformed(destination, false, |writer| {
+    publish_backup_snapshot(destination, bytes)
+}
+
+// Credentials and snapshot content were verified before acquiring key_change.
+// Exact-byte reopening proves the published snapshot without repeating its KDF.
+fn publish_backup_snapshot(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    let published = crate::publication::write(destination, false, None, |writer| {
         writer.write_all(bytes)?;
         Ok(())
     })
     .map_err(|err| err.to_string())?;
     let copied = key_file::read_key_snapshot(destination).map_err(|err| err.to_string())?;
-    let reopened = key_file::parse_key_snapshot(destination, &copied, passphrase)
-        .map_err(|err| err.to_string())?;
-    if copied.as_slice() != bytes || reopened.as_slice() != current {
+    published.check().map_err(|err| err.to_string())?;
+    if copied.as_slice() != bytes {
         return Err("Backup verification failed.".into());
     }
     Ok(())
@@ -1174,35 +1348,44 @@ fn write_checked_backup(
 #[tauri::command]
 pub async fn check_key_backup(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
     passphrase: Option<String>,
 ) -> Result<AppStatus, String> {
-    crate::emergency::ensure_unlocked(&state)?;
-    let passphrase = passphrase.map(Zeroizing::new);
-    let current = lock(&state.key).clone().ok_or("Load a key first.")?;
-    let Some(path) = pick_open(&app)? else {
-        return Ok(status(&state));
-    };
-    let opened =
-        key_file::read_key_file_with_passphrase(&path, passphrase.as_deref().map(String::as_str))
-            .map_err(|err| err.to_string())?;
-    if opened.as_slice() != current.as_slice() {
-        return Err("This backup contains a different key.".into());
-    }
-    set_message(
-        &state,
-        format!(
-            "Backup checked: {} opens with the current key.",
-            path.display()
-        ),
-    );
-    Ok(status(&state))
+    crate::operation::spawn_blocking(app.clone(), move || {
+        let state = app.state::<AppState>();
+        let _operation = crate::key_protection::KeyOperation::begin(&state)?;
+
+        crate::emergency::ensure_unlocked(&state)?;
+        let passphrase = passphrase.map(Zeroizing::new);
+        let current = lock(&state.key).clone().ok_or("Load a key first.")?;
+        let Some(path) = pick_open(&app)? else {
+            return Ok(status(&state));
+        };
+        let opened = key_file::read_key_file_with_passphrase(
+            &path,
+            passphrase.as_deref().map(String::as_str),
+        )
+        .map_err(|err| err.to_string())?;
+        if opened.as_slice() != current.as_slice() {
+            return Err("This backup contains a different key.".into());
+        }
+        set_message(
+            &state,
+            format!(
+                "Backup checked: {} opens with the current key.",
+                path.display()
+            ),
+        );
+        Ok(status(&state))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn unload_key(state: tauri::State<'_, AppState>) -> AppStatus {
+pub fn unload_key(state: tauri::State<'_, AppState>) -> Result<AppStatus, String> {
+    let _operation = crate::key_protection::KeyOperation::begin(&state)?;
     unload_key_from_memory(&state);
-    status(&state)
+    Ok(status(&state))
 }
 
 fn unload_key_from_memory(state: &AppState) {
@@ -1220,26 +1403,86 @@ fn unload_key_from_memory(state: &AppState) {
 }
 
 pub fn clear_key_on_close(state: &AppState) {
+    state.cancelled.store(true, Ordering::Release);
     state.key_monitor.stop();
     let _key_change = lock(&state.key_change);
+    clear_key_on_close_locked(state);
+}
+
+// Caller holds key_change, including during ordinary final window destruction.
+fn clear_key_on_close_locked(state: &AppState) {
     crate::key_protection::cancel(state);
     lock(&state.emergency).disarm();
     crate::sandbox::revoke(state);
-    state.cancelled.store(true, Ordering::Release);
     lock(&state.deletions).clear();
-    // Dropping Zeroizing overwrites the stored key bytes before releasing them.
     *lock(&state.key) = None;
     *lock(&state.key_file_hash) = None;
+    advance_key_revision(state);
     state
         .startup_key_unavailable
         .store(false, Ordering::Release);
-    advance_key_revision(state);
+}
+
+/// Close worker admission before waiting for a possibly blocked storage commit.
+/// Revision/cancellation revoke pending work without acquiring key_change.
+pub(crate) fn request_shutdown(state: &AppState) {
+    let _gate = lock(&state.worker_gate);
+    let already_requested = state.shutting_down.swap(true, Ordering::AcqRel);
+    state.cancelled.store(true, Ordering::Release);
+    state.key_monitor.stop();
+    if !already_requested {
+        advance_key_revision(state);
+    }
+}
+
+fn try_clear_key_on_close(state: &AppState) -> bool {
+    let _change = match state.key_change.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    clear_key_on_close_locked(state);
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn begin_shutdown(state: &AppState) {
+    request_shutdown(state);
+    crate::sandbox::revoke(state);
+    let _ = try_clear_key_on_close(state);
+}
+
+pub(crate) fn shutdown_ready(state: &AppState) -> bool {
+    !state.running.load(Ordering::Acquire)
+        && !crate::key_protection::key_operation_active(state)
+        && state.active_workers.load(Ordering::Acquire) == 0
+}
+
+#[tauri::command]
+pub async fn prepare_shutdown(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        request_shutdown(&state);
+        crate::sandbox::revoke(&state);
+        crate::sandbox::close_invalid_previews(&app);
+        let mut key_cleared = false;
+        loop {
+            if !key_cleared { key_cleared = try_clear_key_on_close(&state); }
+            if key_cleared && shutdown_ready(&state) { return Ok(()); }
+            if Instant::now() >= deadline {
+                return Err("File cleanup is still waiting for storage. The window will stay open; retry closing after the operation finishes.".into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn preview_job(app: tauri::AppHandle, request: JobRequest) -> Result<JobPreview, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
+        let _running = crate::operation::Running::begin(&state)?;
         plan_job(&state, &request)
     })
     .await
@@ -1251,26 +1494,22 @@ pub async fn run_job(
     app: tauri::AppHandle,
     request: JobRequest,
 ) -> Result<Vec<FileOutcome>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
-        if state
-            .running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return Err("A job is already running.".into());
-        }
-        struct Running<'a>(&'a AppState);
-        impl Drop for Running<'_> {
-            fn drop(&mut self) {
-                self.0.running.store(false, Ordering::Release);
-                self.0.key_monitor.wake();
-            }
-        }
-        let _guard = Running(&state);
-        state.cancelled.store(false, Ordering::Release);
+        let _running = crate::operation::Running::begin(&state)?;
         let verifier = app.state::<crate::verification::VerificationState>();
         let _verification = lock(&verifier.work);
+        let _ = app.emit(
+            "job-progress",
+            JobProgress {
+                processed_bytes: 0,
+                total_bytes: 0,
+                current_file: String::new(),
+                file_index: 0,
+                file_count: request.paths.len(),
+                stage: "Preparing".into(),
+            },
+        );
         let preview = plan_job(&state, &request)?;
         if !preview.can_run {
             return Err("Resolve the issues shown in the preview before starting.".into());
@@ -1286,7 +1525,7 @@ pub async fn run_job(
 
 #[tauri::command]
 pub fn cancel_job(state: tauri::State<'_, AppState>) -> bool {
-    if !state.running.load(Ordering::Acquire) {
+    if !state.running.load(Ordering::Acquire) || state.update_installing.load(Ordering::Acquire) {
         return false;
     }
     state.cancelled.store(true, Ordering::Release);
@@ -1305,27 +1544,12 @@ pub async fn rotate_key(
     if paths.is_empty() || paths.len() > 10_000 {
         return Err("Select between 1 and 10,000 encrypted files or FileEncrypt ZIPs.".into());
     }
-    let Some(new_path) = pick_save(&app)? else {
-        return Ok(None);
-    };
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
-        if state
-            .running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return Err("A job is already running.".into());
-        }
-        struct Running<'a>(&'a AppState);
-        impl Drop for Running<'_> {
-            fn drop(&mut self) {
-                self.0.running.store(false, Ordering::Release);
-                self.0.key_monitor.wake();
-            }
-        }
-        let _running = Running(&state);
-        state.cancelled.store(false, Ordering::Release);
+        let _running = crate::operation::Running::begin(&state)?;
+        let Some(new_path) = pick_save(&app)? else {
+            return Ok(None);
+        };
         let verifier = app.state::<crate::verification::VerificationState>();
         let _verification = lock(&verifier.work);
         crate::emergency::ensure_unlocked(&state)?;
@@ -1353,6 +1577,8 @@ pub async fn rotate_key(
             return Err("The key-file path cannot be the output folder.".into());
         }
         let mut seen = HashSet::new();
+        let mut plan_budget = PlanBudget::default();
+        let revision = state.key_revision.load(Ordering::Acquire);
         let mut total = 0u64;
         for path in &paths {
             check_rotation(&state, None).map_err(|err| err.to_string())?;
@@ -1370,17 +1596,31 @@ pub async fn rotate_key(
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
             {
-                let entries = archive_read::entries(input).map_err(|err| err.to_string())?;
-                archive_read::inspect_names(input, &old_key, &entries)
+                let mut reader = crate::operation::CheckedReader {
+                    inner: fs::File::open(input).map_err(|error| error.to_string())?,
+                    checkpoint: || crate::operation::check(&state, revision),
+                };
+                let entries = archive_read::entries_from_reader(&mut reader)
                     .map_err(|err| err.to_string())?;
+                plan_budget.members(entries.len())?;
+                let (names, _) =
+                    archive_read::inspect_names_from_reader(&mut reader, &old_key, &entries)
+                        .map_err(|err| err.to_string())?;
+                for name in names {
+                    plan_budget.metadata(path.len() + name.len() + 64)?;
+                }
                 total = entries
                     .iter()
                     .fold(total, |sum, entry| sum.saturating_add(entry.size));
             } else {
-                crypto::inspect_output_name(&old_key, input).map_err(|err| err.to_string())?;
+                plan_budget.members(1)?;
+                plan_budget.metadata(path.len() * 2 + 64)?;
+                inspect_planned_name(&state, revision, &old_key, input)
+                    .map_err(|err| err.to_string())?;
                 total = total.saturating_add(meta.len());
             }
         }
+        crate::key_protection::ensure_key_destination(&state, &new_path)?;
         let new_key = key_file::generate_key();
         let key_progress = |_| check_rotation(&state, None);
         let saved_key = key_file::create_rotation_key(
@@ -1468,7 +1708,15 @@ pub async fn rotate_key(
         }
         let report = finish_rotation(&state, batch, results, seen.len(), &new_path, || {
             let hash = saved_key.checked_hash().map_err(|err| err.to_string())?;
-            remember_key(&app, &state, new_path.clone(), new_key, Some(hash))
+            remember_key(
+                &app,
+                &state,
+                new_path.clone(),
+                new_key,
+                Some(hash),
+                revision,
+                true,
+            )
         });
         Ok(Some(report))
     })
@@ -1478,7 +1726,7 @@ pub async fn rotate_key(
 
 fn check_rotation(state: &AppState, saved_key: Option<&key_file::RotationKey>) -> io::Result<()> {
     if state.cancelled.load(Ordering::Acquire) || state.emergency_locked.load(Ordering::Acquire) {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "job cancelled"));
+        return Err(crate::operation::cancelled("job cancelled"));
     }
     if let Some(saved_key) = saved_key {
         saved_key.check()?;
@@ -1521,7 +1769,7 @@ fn planned_output(input: &Path, dir: Option<&Path>, name: &std::ffi::OsStr) -> P
     }
 }
 
-fn comparison_path(path: &Path) -> PathBuf {
+pub(crate) fn comparison_path(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     // Resolve the nearest existing ancestor so nested, not-yet-created outputs
     // use the same volume/path representation as their parent outputs.
@@ -1549,8 +1797,71 @@ fn bundle_root(request: &JobRequest) -> Option<PathBuf> {
         .then(|| PathBuf::from(first))
 }
 
+const MAX_PLAN_MEMBERS: usize = 10_000;
+const MAX_PLAN_METADATA: usize = 8 * 1024 * 1024;
+#[derive(Default)]
+struct PlanBudget {
+    members: usize,
+    bytes: usize,
+}
+impl PlanBudget {
+    fn members(&mut self, count: usize) -> Result<(), String> {
+        self.members = self
+            .members
+            .checked_add(count)
+            .ok_or("Job member limit exceeded.")?;
+        if self.members > MAX_PLAN_MEMBERS {
+            return Err(
+                "The selected files expand to more than 10,000 members. Select fewer bundles."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    fn metadata(&mut self, bytes: usize) -> Result<(), String> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or("Job metadata limit exceeded.")?;
+        if self.bytes > MAX_PLAN_METADATA {
+            return Err(
+                "The selected paths exceed the 8 MiB job metadata limit. Select fewer files."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+fn inspect_planned_name(
+    state: &AppState,
+    revision: u64,
+    key: &[u8; 32],
+    path: &Path,
+) -> Result<std::ffi::OsString, CryptoError> {
+    let mut reader = crate::operation::CheckedReader {
+        inner: fs::File::open(path)?,
+        checkpoint: || crate::operation::check(state, revision),
+    };
+    crypto::sandbox_name(key, path, &mut reader).map(Into::into)
+}
+
 fn plan_job(state: &AppState, request: &JobRequest) -> Result<JobPreview, String> {
+    plan_job_with_member_limit(state, request, MAX_PLAN_MEMBERS)
+}
+fn plan_job_with_member_limit(
+    state: &AppState,
+    request: &JobRequest,
+    member_limit: usize,
+) -> Result<JobPreview, String> {
     crate::emergency::ensure_unlocked(state)?;
+    let revision = state.key_revision.load(Ordering::Acquire);
+    let checkpoint = || crate::operation::check(state, revision);
+    checkpoint().map_err(|error| error.to_string())?;
+    let mut budget = PlanBudget::default();
+    for path in &request.paths {
+        checkpoint().map_err(|error| error.to_string())?;
+        budget.metadata(path.len())?;
+    }
     if !matches!(request.operation.as_str(), "encrypt" | "decrypt" | "verify") {
         return Err("Unknown operation.".into());
     }
@@ -1564,6 +1875,9 @@ fn plan_job(state: &AppState, request: &JobRequest) -> Result<JobPreview, String
         .clone()
         .ok_or("Load or create an encryption key first.")?;
     if request.operation == "encrypt" && request.zip {
+        if request.remove_original && cfg!(windows) && request.paths.len() > 512 {
+            return Err("Bundles with original deletion are limited to 512 files. Turn off deletion or split the selection.".into());
+        }
         let paths = request.paths.iter().map(PathBuf::from).collect::<Vec<_>>();
         let names = archive::relative_names(&paths, bundle_root(request).as_deref())
             .map_err(|err| err.to_string())?;
@@ -1583,11 +1897,11 @@ fn plan_job(state: &AppState, request: &JobRequest) -> Result<JobPreview, String
     let mut items = Vec::new();
     let mut seen_inputs = HashSet::new();
     let mut seen_outputs = PlannedOutputs::default();
-    let all_inputs = request
-        .paths
-        .iter()
-        .map(|path| seen_outputs.comparison(Path::new(path)))
-        .collect::<HashSet<_>>();
+    let mut all_inputs = HashSet::new();
+    for path in &request.paths {
+        checkpoint().map_err(|error| error.to_string())?;
+        all_inputs.insert(seen_outputs.comparison(Path::new(path)));
+    }
     let mut total_bytes = 0u64;
     let mut warnings = Vec::new();
     if request.remove_original && request.operation != "verify" {
@@ -1601,6 +1915,7 @@ fn plan_job(state: &AppState, request: &JobRequest) -> Result<JobPreview, String
         warnings.push("Verify does not delete originals.".into());
     }
     for path in &request.paths {
+        checkpoint().map_err(|error| error.to_string())?;
         let input = PathBuf::from(path);
         let meta =
             fs::symlink_metadata(&input).map_err(|err| format!("{}: {err}", input.display()))?;
@@ -1610,8 +1925,16 @@ fn plan_job(state: &AppState, request: &JobRequest) -> Result<JobPreview, String
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
         if is_zip && request.operation != "encrypt" {
-            let entries = archive_read::entries(&input).map_err(|err| err.to_string())?;
-            let mut source = fs::File::open(&input).map_err(|err| err.to_string())?;
+            let mut source = crate::operation::CheckedReader {
+                inner: fs::File::open(&input).map_err(|err| err.to_string())?,
+                checkpoint,
+            };
+            let entries =
+                archive_read::entries_from_reader(&mut source).map_err(|err| err.to_string())?;
+            budget.members(entries.len())?;
+            if budget.members > member_limit {
+                return Err("The selected bundles exceed the aggregate job member limit.".into());
+            }
             let (names, authenticated) =
                 archive_read::inspect_names_from_reader(&mut source, &key, &entries)
                     .map_err(|err| err.to_string())?;
@@ -1619,6 +1942,7 @@ fn plan_job(state: &AppState, request: &JobRequest) -> Result<JobPreview, String
                 warnings.push(format!("{}: older bundle; individual files authenticate, but bundle completeness cannot be checked. The source ZIP will be retained.",input.display()));
             }
             for (entry, name) in entries.iter().zip(names) {
+                checkpoint().map_err(|error| error.to_string())?;
                 let output = if request.operation == "verify" {
                     None
                 } else {
@@ -1638,6 +1962,12 @@ fn plan_job(state: &AppState, request: &JobRequest) -> Result<JobPreview, String
                     &mut seen_outputs,
                 );
                 total_bytes = total_bytes.saturating_add(entry.size);
+                budget.metadata(
+                    path.len()
+                        + entry.name.len()
+                        + output.as_ref().map_or(11, |p| p.as_os_str().len())
+                        + 64,
+                )?;
                 items.push(PreviewItem {
                     input: format!("{} / {}", input.display(), entry.name),
                     output: output
@@ -1649,7 +1979,8 @@ fn plan_job(state: &AppState, request: &JobRequest) -> Result<JobPreview, String
         } else {
             let output = match request.operation.as_str() {
                 "verify" => {
-                    crypto::inspect_output_name(&key, &input).map_err(|err| err.to_string())?;
+                    inspect_planned_name(state, revision, &key, &input)
+                        .map_err(|err| err.to_string())?;
                     None
                 }
                 "encrypt" if request.zip => None,
@@ -1661,7 +1992,8 @@ fn plan_job(state: &AppState, request: &JobRequest) -> Result<JobPreview, String
                 _ => Some(planned_output(
                     &input,
                     dir.as_deref(),
-                    &crypto::inspect_output_name(&key, &input).map_err(|err| err.to_string())?,
+                    &inspect_planned_name(state, revision, &key, &input)
+                        .map_err(|err| err.to_string())?,
                 )),
             };
             let issue = preview_issue(
@@ -1685,6 +2017,11 @@ fn plan_job(state: &AppState, request: &JobRequest) -> Result<JobPreview, String
             } else {
                 output.unwrap().display().to_string()
             };
+            budget.members(1)?;
+            if budget.members > member_limit {
+                return Err("The selected files exceed the aggregate job member limit.".into());
+            }
+            budget.metadata(path.len() + output_text.len() + 64)?;
             items.push(PreviewItem {
                 input: path.clone(),
                 output: output_text,
@@ -1696,6 +2033,7 @@ fn plan_job(state: &AppState, request: &JobRequest) -> Result<JobPreview, String
     if request.overwrite && request.operation == "decrypt" {
         warnings.push("Existing output files shown in the preview will be replaced.".into());
     }
+    checkpoint().map_err(|error| error.to_string())?;
     Ok(JobPreview {
         can_run: items.iter().all(|item| item.issue.is_none()),
         items,
@@ -1973,7 +2311,7 @@ fn execute_job(
     let progress = |bytes: u64| -> io::Result<()> {
         if state.cancelled.load(Ordering::Acquire) || state.emergency_locked.load(Ordering::Acquire)
         {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "job cancelled"));
+            return Err(crate::operation::cancelled("job cancelled"));
         }
         processed.fetch_add(bytes, Ordering::Relaxed);
         report(false);
@@ -2125,6 +2463,7 @@ fn finish_load(
     state: &AppState,
     path: PathBuf,
     passphrase: Option<&str>,
+    expected_revision: u64,
 ) -> Result<AppStatus, String> {
     crate::emergency::ensure_unlocked(state)?;
     let bytes = key_file::read_key_snapshot(&path).map_err(|err| err.to_string())?;
@@ -2132,7 +2471,7 @@ fn finish_load(
         key_file::parse_key_snapshot(&path, &bytes, passphrase).map_err(|err| err.to_string())?;
     use sha2::Digest;
     let hash = sha2::Sha256::digest(bytes.as_slice()).into();
-    let extra = remember_key(app, state, path, key, Some(hash))?;
+    let extra = remember_key(app, state, path, key, Some(hash), expected_revision, false)?;
     set_message(state, format!("Key loaded.{extra}"));
     Ok(status(state))
 }
@@ -2162,6 +2501,9 @@ pub(crate) fn status(state: &AppState) -> AppStatus {
     let emergency = lock(&state.emergency);
     let emergency_deletion_path = emergency.armed_path();
     AppStatus {
+        access_setup_disposition: crate::key_protection::setup_disposition(state).into(),
+        access_setup_warning: crate::key_protection::setup_warning(state),
+        original_deletion_supported: cfg!(windows),
         access_setup_required: crate::key_protection::setup_required(state),
         access_setup_is_upgrade: crate::key_protection::setup_is_upgrade(state),
         access_setup_requires_current_reference: crate::key_protection::needs_current_reference(
@@ -2181,6 +2523,7 @@ pub(crate) fn status(state: &AppState) -> AppStatus {
         key_path,
         sandbox_available: key_loaded && lock(&state.key_file_hash).is_some(),
         output_dir,
+        preference_save_warning: lock(&state.preference_save_warning).clone(),
         fingerprint,
         message,
         startup_key_unavailable: emergency_locked
@@ -2202,8 +2545,13 @@ fn output_directory(path: &str) -> Result<Option<PathBuf>, String> {
 }
 
 fn store_output_dir(app: &tauri::AppHandle, state: &AppState, output_dir: Option<PathBuf>) {
+    let _change = lock(&state.key_change);
     *lock(&state.output_dir) = output_dir;
-    let _ = write_settings(app, state);
+    record_output_persistence(state, write_settings(app, state));
+}
+
+fn record_output_persistence(state: &AppState, result: Result<(), String>) {
+    *lock(&state.preference_save_warning) = result.err().map(|error| format!("Output folder is usable for this session, but could not be saved for next launch: {error}"));
 }
 
 fn set_message(state: &AppState, message: impl Into<String>) {
@@ -2216,8 +2564,37 @@ fn remember_key(
     path: PathBuf,
     key: Zeroizing<[u8; 32]>,
     file_hash: Option<[u8; 32]>,
+    expected_revision: u64,
+    rotation: bool,
 ) -> Result<String, String> {
     let _key_change = lock(&state.key_change);
+    remember_key_locked(
+        app,
+        state,
+        path,
+        key,
+        file_hash,
+        expected_revision,
+        rotation,
+    )
+}
+
+// Caller holds key_change through publication and activation.
+fn remember_key_locked(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    path: PathBuf,
+    key: Zeroizing<[u8; 32]>,
+    file_hash: Option<[u8; 32]>,
+    expected_revision: u64,
+    rotation: bool,
+) -> Result<String, String> {
+    if state.shutting_down.load(Ordering::Acquire)
+        || state.key_revision.load(Ordering::Acquire) != expected_revision
+        || (state.running.load(Ordering::Acquire) && !rotation)
+    {
+        return Err("Key access changed or an operation is running. Try again.".into());
+    }
     crate::emergency::ensure_unlocked(state)?;
     crate::key_protection::cancel(state);
     lock(&state.emergency).disarm();
@@ -2278,7 +2655,9 @@ fn pick_folder(app: &tauri::AppHandle) -> Result<Option<PathBuf>, String> {
     else {
         return Ok(None);
     };
-    picked.into_path().map(Some).map_err(|err| err.to_string())
+    let path = picked.into_path().map_err(|err| err.to_string())?;
+    representable_path(&path)?;
+    Ok(Some(path))
 }
 
 fn pick_save(app: &tauri::AppHandle) -> Result<Option<PathBuf>, String> {
@@ -2295,7 +2674,9 @@ fn pick_save(app: &tauri::AppHandle) -> Result<Option<PathBuf>, String> {
     else {
         return Ok(None);
     };
-    picked.into_path().map(Some).map_err(|err| err.to_string())
+    let path = picked.into_path().map_err(|err| err.to_string())?;
+    representable_path(&path)?;
+    Ok(Some(path))
 }
 
 fn pick_open(app: &tauri::AppHandle) -> Result<Option<PathBuf>, String> {
@@ -2311,7 +2692,9 @@ fn pick_open(app: &tauri::AppHandle) -> Result<Option<PathBuf>, String> {
     else {
         return Ok(None);
     };
-    picked.into_path().map(Some).map_err(|err| err.to_string())
+    let path = picked.into_path().map_err(|err| err.to_string())?;
+    representable_path(&path)?;
+    Ok(Some(path))
 }
 
 fn confirm_replace(app: &tauri::AppHandle, path: &Path) -> bool {
@@ -2350,15 +2733,215 @@ fn write_settings_file(path: &Path, settings: &Settings) -> Result<(), String> {
     crypto::atomic_write(path, json.as_bytes()).map_err(|err| err.to_string())
 }
 
-fn read_settings(app: &tauri::AppHandle) -> Option<Settings> {
-    let path = settings_path(app).ok()?;
-    let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
+fn read_settings_file(path: &Path) -> Result<Option<Settings>, String> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_SETTINGS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+        return Err("settings.json exceeds the 64 KiB limit".into());
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| format!("Invalid settings.json: {error}"))
+}
+pub(crate) fn write_settings_with_key_path(
+    state: &AppState,
+    path: &Path,
+    key_path: &Path,
+) -> Result<(), String> {
+    write_settings_file(
+        path,
+        &Settings {
+            key_path: Some(key_path.to_path_buf()),
+            output_dir: lock(&state.output_dir).clone(),
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparing_multiple_legal_bundles_obeys_the_combined_member_limit() {
+        let dir = crate::test_support::TestDir::new();
+        let source = dir.0.join("plain.txt");
+        fs::write(&source, b"payload").unwrap();
+        let options = JobOptions {
+            overwrite: false,
+            remove_original: false,
+            key_file: None,
+            output_dir: None,
+        };
+        let key = [6; 32];
+        let first = archive::encrypt_to_zip(&key, std::slice::from_ref(&source), &options).unwrap();
+        let second =
+            archive::encrypt_to_zip(&key, std::slice::from_ref(&source), &options).unwrap();
+        let state = AppState::default();
+        *lock(&state.key) = Some(Zeroizing::new(key));
+        let request = JobRequest {
+            paths: vec![
+                first.path.display().to_string(),
+                second.path.display().to_string(),
+            ],
+            folder_roots: HashMap::new(),
+            output_dir: String::new(),
+            overwrite: false,
+            remove_original: false,
+            zip: false,
+            compress: false,
+            operation: "verify".into(),
+        };
+        assert!(
+            plan_job_with_member_limit(&state, &request, 2)
+                .unwrap()
+                .can_run
+        );
+        assert!(plan_job_with_member_limit(&state, &request, 1)
+            .err()
+            .unwrap()
+            .contains("aggregate"));
+        state.cancelled.store(true, Ordering::Release);
+        assert!(plan_job(&state, &request)
+            .err()
+            .unwrap()
+            .contains("cancelled"));
+    }
+
+    #[test]
+    fn settings_reads_distinguish_absence_corruption_and_bounded_content() {
+        let dir = crate::test_support::TestDir::new();
+        let path = dir.0.join("settings.json");
+        assert!(read_settings_file(&path).unwrap().is_none());
+        fs::write(&path, b"broken").unwrap();
+        assert!(read_settings_file(&path).err().unwrap().contains("Invalid"));
+        assert_eq!(fs::read(&path).unwrap(), b"broken");
+        fs::write(&path, vec![0; MAX_SETTINGS_BYTES as usize + 1]).unwrap();
+        assert!(read_settings_file(&path).err().unwrap().contains("limit"));
+        fs::write(&path, br#"{"key_path":null,"output_dir":null}"#).unwrap();
+        assert!(read_settings_file(&path).unwrap().is_some());
+        assert!(read_settings_file(&dir.0).is_err());
+    }
+
+    #[test]
+    fn output_save_warning_survives_job_messages_and_clears_after_success() {
+        let state = AppState::default();
+        *lock(&state.output_dir) = Some(PathBuf::from("chosen-output"));
+        record_output_persistence(&state, Err("Access denied".into()));
+        set_message(&state, "Job completed");
+        let current = status(&state);
+        assert_eq!(current.output_dir.as_deref(), Some("chosen-output"));
+        assert!(current
+            .preference_save_warning
+            .unwrap()
+            .contains("Access denied"));
+        record_output_persistence(&state, Ok(()));
+        assert!(status(&state).preference_save_warning.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_paths_with_unpaired_surrogates_are_rejected_without_aliasing() {
+        use std::os::windows::ffi::OsStringExt;
+        let name = std::ffi::OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xd800]);
+        assert!(representable_path(Path::new(&name)).is_err());
+        assert_eq!(
+            representable_path(Path::new("C:\\valid-name")).unwrap(),
+            "C:\\valid-name"
+        );
+    }
+
+    #[test]
+    fn shutdown_revokes_access_but_waits_for_worker_release() {
+        let state = AppState::default();
+        *lock(&state.key) = Some(Zeroizing::new([1; 32]));
+        let running = crate::operation::Running::begin(&state).unwrap();
+        begin_shutdown(&state);
+        assert!(lock(&state.key).is_none());
+        assert!(!shutdown_ready(&state));
+        assert!(crate::operation::Running::begin(&state).is_err());
+        assert_eq!(
+            check_rotation(&state, None).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(running);
+        assert!(shutdown_ready(&state));
+        state.active_workers.store(1, Ordering::Release);
+        assert!(!shutdown_ready(&state));
+    }
+
+    #[test]
+    fn shutdown_request_is_bounded_while_a_key_commit_holds_its_guard() {
+        let state = Arc::new(AppState::default());
+        let change = lock(&state.key_change);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || {
+            begin_shutdown(&worker_state);
+            tx.send(()).unwrap();
+        });
+        let timely = rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        drop(change);
+        worker.join().unwrap();
+        assert!(timely, "shutdown must not block on key publication");
+        assert!(state.shutting_down.load(Ordering::Acquire));
+        assert!(try_clear_key_on_close(&state));
+    }
+
+    #[test]
+    fn cancelled_update_drops_a_stalled_request_and_releases_ownership() {
+        struct Request(Arc<AtomicBool>);
+        impl Drop for Request {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let state = AppState::default();
+        let running = crate::operation::Running::begin(&state).unwrap();
+        state.update_cancelled.store(true, Ordering::Release);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let request = Request(dropped.clone());
+        let stalled = async move {
+            let _request = request;
+            std::future::pending::<Result<(), String>>().await
+        };
+        let started = Instant::now();
+        let result = tauri::async_runtime::block_on(await_update(&state, stalled));
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(dropped.load(Ordering::Acquire));
+        drop(running);
+        assert!(!state.running.load(Ordering::Acquire));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discarded_deletion_retry_response_is_recovered_without_repeating_deletion() {
+        let dir = crate::test_support::TestDir::new();
+        let state = AppState::default();
+        let info = register_removal(&state, crate::test_support::retained_removal(&dir));
+        let original_id = info.retry_id.unwrap();
+        let completed = retry_from_registry(&state, &original_id, &|_| Ok(())).unwrap();
+        let repeated =
+            retry_from_registry(&state, &original_id, &|_| panic!("must not run twice")).unwrap();
+        assert_eq!(completed.state, repeated.state);
+        assert_eq!(completed.retry_id, repeated.retry_id);
+        assert_eq!(
+            pending_deletion_updates(&state, &[original_id])[0]
+                .deletion
+                .as_ref()
+                .unwrap()
+                .state,
+            completed.state
+        );
+    }
 
     #[test]
     fn overlapping_folder_drops_are_walked_once_and_keep_the_broadest_root() {

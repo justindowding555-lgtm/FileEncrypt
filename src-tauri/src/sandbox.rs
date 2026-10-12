@@ -73,6 +73,7 @@ struct ClosedPreview {
     session_id: String,
     item_id: usize,
     locked: bool,
+    session_active: bool,
 }
 
 #[derive(Serialize)]
@@ -100,6 +101,7 @@ struct Session {
     reading: AtomicBool,
     preview_read: Mutex<()>,
     items: Vec<Item>,
+    image_ids: Vec<usize>,
     #[cfg(windows)]
     archives: HashMap<PathBuf, Mutex<CachedZip>>,
 }
@@ -286,6 +288,7 @@ fn open(state: &AppState, paths: Vec<String>) -> Result<Catalog, String> {
         reading: AtomicBool::new(false),
         preview_read: Mutex::new(()),
         items: Vec::new(),
+        image_ids: Vec::new(),
         #[cfg(windows)]
         archives: HashMap::new(),
     };
@@ -345,6 +348,13 @@ fn open(state: &AppState, paths: Vec<String>) -> Result<Catalog, String> {
         }
         source.check().map_err(|error| error.to_string())?;
     }
+    session.image_ids = session
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| format(&item.name).0 == "image")
+        .map(|(id, _)| id)
+        .collect();
     session.validate(state)?;
     let catalog = Catalog {
         session_id: session.id.clone(),
@@ -655,9 +665,11 @@ fn preview_read_turn<'a>(
 
 #[tauri::command]
 pub async fn open_sandbox(app: tauri::AppHandle, paths: Vec<String>) -> Result<Catalog, String> {
-    tauri::async_runtime::spawn_blocking(move || open(app.state::<AppState>().inner(), paths))
-        .await
-        .map_err(|error| error.to_string())?
+    crate::operation::spawn_blocking(app.clone(), move || {
+        open(app.state::<AppState>().inner(), paths)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -666,7 +678,7 @@ pub async fn read_sandbox_file(
     session_id: String,
     item_id: usize,
 ) -> Result<Content, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         read(app.state::<AppState>().inner(), &session_id, item_id)
     })
     .await
@@ -679,20 +691,47 @@ pub async fn check_sandbox(
     session_id: String,
     fresh: Option<bool>,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        if fresh.unwrap_or(false) {
-            return current(&state, &session_id).map(|_| ());
-        }
-        let session = lock(&state.sandbox).current.clone().ok_or(LOCKED)?;
-        if session.id != session_id {
-            return Err(LOCKED.into());
-        }
-        if let Err(error) = session.validate_monitored(&state) {
-            revoke_session(&state, &session);
-            return Err(error);
-        }
-        Ok(())
+    crate::operation::spawn_blocking(app.clone(), move || {
+        check_session(
+            &app.state::<AppState>(),
+            &session_id,
+            fresh.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn check_session(state: &AppState, session_id: &str, fresh: bool) -> Result<(), String> {
+    if fresh {
+        return current(state, session_id).map(|_| ());
+    }
+    let session = lock(&state.sandbox).current.clone().ok_or(LOCKED)?;
+    if session.id != session_id {
+        return Err(LOCKED.into());
+    }
+    if let Err(error) = session.validate_monitored(state) {
+        revoke_session(state, &session);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn check_preview(state: &AppState, label: &str, fresh: bool) -> Result<(), String> {
+    // Resolve the session from the registered calling window, never a client ID.
+    let target = preview_target(state, label)?;
+    check_session(state, &target.session_id, fresh)
+}
+
+#[tauri::command]
+pub async fn check_sandbox_preview(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    fresh: Option<bool>,
+) -> Result<(), String> {
+    let label = window.label().to_string();
+    crate::operation::spawn_blocking(app.clone(), move || {
+        check_preview(&app.state::<AppState>(), &label, fresh.unwrap_or(false))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -739,14 +778,16 @@ fn take_closed_preview(state: &AppState, label: &str, locked: bool) -> Option<Cl
     target.cancelled.store(true, Ordering::Release);
     // A native close may race the key monitor. Losing the session must not be
     // mistaken for a manual dismissal of the file we need to restore.
-    let locked = locked
-        || !registry.current.as_ref().is_some_and(|session| {
+    let session_active = !state.emergency_locked.load(Ordering::Acquire)
+        && !state.shutting_down.load(Ordering::Acquire)
+        && registry.current.as_ref().is_some_and(|session| {
             session.id == target.session_id && !session.revoked.load(Ordering::Acquire)
         });
     Some(ClosedPreview {
         session_id: target.session_id,
         item_id: target.item_id,
-        locked,
+        locked: locked || !session_active,
+        session_active,
     })
 }
 
@@ -796,7 +837,7 @@ pub async fn open_sandbox_preview(
     if window.label() != "main" {
         return Err("Open previews from the sandbox explorer.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         let session = current(&state, &session_id)?;
         let item = session.items.get(item_id).ok_or("Unknown sandbox file.")?;
@@ -864,7 +905,7 @@ pub async fn sandbox_preview_info(
     window: tauri::WebviewWindow,
 ) -> Result<PreviewInfo, String> {
     let label = window.label().to_string();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         let target = preview_target(&state, &label)?;
         let session = current(&state, &target.session_id)?;
@@ -880,7 +921,7 @@ pub async fn read_sandbox_preview(
     window: tauri::WebviewWindow,
 ) -> Result<Content, String> {
     let label = window.label().to_string();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         let target = preview_target(&state, &label)?;
         let session = current(&state, &target.session_id)?;
@@ -898,14 +939,8 @@ pub async fn read_sandbox_preview(
     .map_err(|error| error.to_string())?
 }
 
-fn image_items(session: &Session) -> Vec<usize> {
-    session
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| format(&item.name).0 == "image")
-        .map(|(id, _)| id)
-        .collect()
+fn image_items(session: &Session) -> &[usize] {
+    &session.image_ids
 }
 
 fn register_preview(
@@ -992,7 +1027,7 @@ pub async fn navigate_sandbox_preview(
         return Err("Choose the previous or next image.".into());
     }
     let label = window.label().to_string();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         let target = preview_target(&state, &label)?;
         let session = current(&state, &target.session_id)?;
@@ -1225,13 +1260,20 @@ mod tests {
         let queued = target.clone();
         let held = lock(&session.preview_read);
         let other_session = session.clone();
+        let (started_send, started_receive) = std::sync::mpsc::channel();
         let (send, receive) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
+            started_send.send(()).unwrap();
             let result = preview_read_turn(&other_session, &queued).err();
             send.send(result).unwrap();
         });
+        started_receive
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
         target.cancelled.store(true, Ordering::Release);
-        let result = receive.recv_timeout(Duration::from_millis(500));
+        // Cancellation must finish while the read remains held. Allow scheduler
+        // contention from the parallel password-KDF tests, not a blocking read.
+        let result = receive.recv_timeout(Duration::from_secs(5));
         drop(held);
         thread.join().unwrap();
         assert_eq!(result.unwrap().as_deref(), Some(CANCELLED));
@@ -1336,8 +1378,32 @@ mod tests {
             assert_eq!(closed.session_id, catalog.session_id);
             assert_eq!(closed.item_id, 0);
             assert_eq!(closed.locked, frontend_locked || revoke_before_close);
+            assert_eq!(closed.session_active, !revoke_before_close);
             assert!(take_closed_preview(&state, &label, frontend_locked).is_none());
         }
+    }
+
+    #[test]
+    fn private_preview_checks_are_bound_to_registered_sessions_and_revoke_on_key_loss() {
+        let (dir, state, key_path, key) = fixture();
+        let path = encrypted(&dir, "private.txt", b"private contents", &key);
+        let catalog = open(&state, vec![path]).unwrap();
+        let label = register_preview(&state, catalog.session_id.clone(), 0).unwrap();
+        // Cancelling a body read does not revoke the window's heartbeat.
+        preview_target(&state, &label)
+            .unwrap()
+            .cancelled
+            .store(true, Ordering::Release);
+        check_preview(&state, &label, true).unwrap();
+        assert!(check_preview(&state, "main", true).is_err());
+        assert!(check_preview(&state, "sandbox-preview-unregistered", true).is_err());
+        let wrong = register_preview(&state, "another-session".into(), 0).unwrap();
+        assert!(check_preview(&state, &wrong, true).is_err());
+        fs::remove_file(key_path).unwrap();
+        assert!(check_preview(&state, &label, true).is_err());
+        let closed = take_closed_preview(&state, &label, true).unwrap();
+        assert!(!closed.session_active);
+        assert!(closed.locked);
     }
 
     fn files(dir: &TestDir) -> Vec<PathBuf> {

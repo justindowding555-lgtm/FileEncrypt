@@ -108,6 +108,8 @@ pub struct PickerName {
 pub struct PickerArchive {
     input: String,
     encrypted: bool,
+    state: &'static str,
+    error: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -252,19 +254,21 @@ fn encrypted_archive_with(
         return Ok(false);
     }
     let checkpoint_error = |message| {
-        crypto::CryptoError::Io(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            message,
-        ))
+        crypto::CryptoError::Io(std::io::Error::new(std::io::ErrorKind::WouldBlock, message))
     };
     checkpoint().map_err(checkpoint_error)?;
     let mut source = Source::open(path, false)?;
-    let entries = archive_read::entries_from_reader(&mut source.file)?;
-    for entry in &entries {
-        checkpoint().map_err(checkpoint_error)?;
-        let mut reader = archive_read::entry_reader(&mut source.file, entry, None)?;
-        if !crypto::encrypted_header(&mut reader)? {
-            return Ok(false);
+    {
+        let mut checked = crate::operation::CheckedReader {
+            inner: &mut source.file,
+            checkpoint: || checkpoint().map_err(|message| crate::operation::cancelled(&message)),
+        };
+        let entries = archive_read::entries_from_reader(&mut checked)?;
+        for entry in &entries {
+            let mut reader = archive_read::entry_reader(&mut checked, entry, None)?;
+            if !crypto::encrypted_header(&mut reader)? {
+                return Ok(false);
+            }
         }
     }
     checkpoint().map_err(checkpoint_error)?;
@@ -278,6 +282,7 @@ fn linked(metadata: &fs::Metadata) -> bool {
 }
 
 fn directory(path: &Path) -> Result<PickerDirectory, String> {
+    let display_path = crate::commands::representable_path(path)?;
     if !path.is_absolute() {
         return Err("Enter an absolute folder path.".into());
     }
@@ -303,23 +308,27 @@ fn directory(path: &Path) -> Result<PickerDirectory, String> {
             && path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        let name = entry.file_name().into_string().map_err(|_| "This folder contains a filename that cannot be represented by the app. Use a UTF-8 filename.".to_string())?;
+        let path = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "This path cannot be represented by the app.".to_string())?;
         entries.push(PickerEntry {
-            name: entry.file_name().to_string_lossy().into_owned(),
-            path: path.display().to_string(),
+            name,
+            path,
             folder,
             encrypted,
             archive,
             selectable,
         });
     }
-    entries.sort_by(|a, b| {
-        b.folder
-            .cmp(&a.folder)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|entry| (!entry.folder, entry.name.to_lowercase()));
     Ok(PickerDirectory {
-        path: path.display().to_string(),
-        parent: path.parent().map(|parent| parent.display().to_string()),
+        path: display_path,
+        parent: path
+            .parent()
+            .map(crate::commands::representable_path)
+            .transpose()?,
         entries,
         locations: Vec::new(),
     })
@@ -334,9 +343,12 @@ fn locations(app: &tauri::AppHandle) -> Vec<PickerLocation> {
         ("Desktop", app.path().desktop_dir()),
     ] {
         if let Ok(path) = path {
+            let Ok(path) = crate::commands::representable_path(&path) else {
+                continue;
+            };
             locations.push(PickerLocation {
                 label: label.into(),
-                path: path.display().to_string(),
+                path,
             });
         }
     }
@@ -435,7 +447,7 @@ pub async fn browse_file_picker(
     if window.label() != "main" {
         return Err("Browse files from the main window.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let path = path
             .map(PathBuf::from)
             .map(Ok)
@@ -450,18 +462,41 @@ pub async fn browse_file_picker(
 
 #[tauri::command]
 pub async fn classify_file_picker_archives(
+    app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     paths: Vec<String>,
 ) -> Result<Vec<PickerArchive>, String> {
     if window.label() != "main" || paths.is_empty() || paths.len() > NAME_BATCH_SIZE {
         return Err("Check between 1 and 32 archives in the main window.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         paths
             .into_iter()
-            .map(|input| {
-                let encrypted = encrypted_archive(Path::new(&input)).unwrap_or(false);
-                PickerArchive { input, encrypted }
+            .map(|input| match encrypted_archive(Path::new(&input)) {
+                Ok(encrypted) => PickerArchive {
+                    input,
+                    encrypted,
+                    state: if encrypted {
+                        "recognized"
+                    } else {
+                        "unrecognized"
+                    },
+                    error: None,
+                },
+                Err(crypto::CryptoError::NotAFile(_)) | Err(crypto::CryptoError::NotEncrypted) => {
+                    PickerArchive {
+                        input,
+                        encrypted: false,
+                        state: "unrecognized",
+                        error: None,
+                    }
+                }
+                Err(error) => PickerArchive {
+                    input,
+                    encrypted: false,
+                    state: "unavailable",
+                    error: Some(error.to_string()),
+                },
             })
             .collect()
     })
@@ -478,7 +513,7 @@ pub async fn classify_file_picker_folders(
     if window.label() != "main" || paths.is_empty() || paths.len() > FOLDER_BATCH_SIZE {
         return Err("Check between 1 and 4 folders in the main window.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let index = app.state::<crate::folder_index::FolderIndex>();
         let results = paths.into_iter().map(|input| index.get(input)).collect();
         index.save();
@@ -502,7 +537,7 @@ pub async fn warm_file_picker_folders(
     {
         return Err("Warm up between 1 and 16 absolute folder paths in the main window.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         let index = app.state::<crate::folder_index::FolderIndex>();
         let result = index.warm(
@@ -535,7 +570,7 @@ pub async fn refresh_file_picker_index(
     if window.label() != "main" || !Path::new(&path).is_absolute() {
         return Err("Refresh an absolute folder path from the main window.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         app.state::<crate::folder_index::FolderIndex>()
             .refresh(Path::new(&path))
     })
@@ -553,7 +588,7 @@ pub async fn read_file_picker_names(
     if window.label() != "main" || paths.is_empty() || paths.len() > NAME_BATCH_SIZE {
         return Err("Read names for between 1 and 32 files in the main window.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         read_names(&app.state::<AppState>(), key_revision, paths)
     })
     .await

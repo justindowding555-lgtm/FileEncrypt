@@ -8,7 +8,7 @@ use aegis::aegis256::Aegis256;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use hmac::{Hmac, Mac};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{Emitter, Manager};
 use zeroize::Zeroizing;
@@ -33,8 +33,16 @@ pub(crate) struct Session {
     needs_current_reference: bool,
     access_path: Option<PathBuf>,
     setup_upgrade: bool,
+    access_reference_required: bool,
+    key_operation: bool,
+    disposition: Option<&'static str>,
+    resume_path: Option<PathBuf>,
+    startup_warning: Option<String>,
+    #[cfg(test)]
+    fail_setup_at: Option<&'static str>,
 }
 
+#[derive(Clone)]
 struct Pending {
     token: String,
     path: PathBuf,
@@ -58,6 +66,7 @@ pub struct Prepared {
     recovery_code: String,
     key_path: String,
     migration_backup_path: Option<String>,
+    expires_in_seconds: u64,
 }
 
 const SETUP_COMPLETE: &[u8] = b"FileEncrypt-Access-Setup-v1\n";
@@ -72,10 +81,13 @@ struct AccessRecord {
 
 impl AccessRecord {
     fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > 4096 {
+            return Err("Emergency access settings are damaged.".into());
+        }
         let text =
             std::str::from_utf8(bytes).map_err(|_| "Emergency access settings are damaged.")?;
         let lines: Vec<_> = text.lines().collect();
-        if bytes.len() > 4096 || lines.len() != 5 || lines[0] != ACCESS_HEADER {
+        if lines.len() != 5 || lines[0] != ACCESS_HEADER {
             return Err("Emergency access settings are damaged.".into());
         }
         let rounds = lines[1]
@@ -129,6 +141,11 @@ impl AccessRecord {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn inspect_access_bytes(bytes: &[u8]) {
+    let _ = AccessRecord::parse(bytes);
+}
+
 fn access_text(password: &str) -> Result<(Zeroizing<String>, Zeroizing<String>), String> {
     let random = key_file::generate_key();
     let mut record = AccessRecord {
@@ -161,6 +178,7 @@ fn access_text(password: &str) -> Result<(Zeroizing<String>, Zeroizing<String>),
 }
 
 // A staged migration keeps its key encrypted until the recovery acknowledgement.
+#[derive(Clone)]
 struct Migration {
     nonce: Zeroizing<[u8; 32]>,
     body: Zeroizing<Vec<u8>>,
@@ -244,18 +262,241 @@ pub(crate) fn restore(app: &tauri::AppHandle, state: &AppState) -> tauri::Result
 
 pub(crate) fn restore_setup(state: &AppState, marker: PathBuf) {
     let access = marker.with_file_name("emergency-access.verifier");
-    let completed =
-        key_file::read_key_snapshot(&access).is_ok_and(|bytes| AccessRecord::parse(&bytes).is_ok());
+    let verifier = key_file::read_key_snapshot(&access);
+    let completion = key_file::read_key_snapshot(&marker);
+    let verifier_valid = verifier
+        .as_ref()
+        .is_ok_and(|bytes| AccessRecord::parse(bytes).is_ok());
+    let marker_valid = completion
+        .as_ref()
+        .is_ok_and(|bytes| bytes.as_slice() == SETUP_COMPLETE);
+    let mut warnings = Vec::new();
+    for (path, input, valid, name) in [
+        (
+            &access,
+            &verifier,
+            verifier_valid,
+            "emergency access verifier",
+        ),
+        (
+            &marker,
+            &completion,
+            marker_valid,
+            "access setup completion marker",
+        ),
+    ] {
+        if !valid && (input.is_ok() || !matches!(path.try_exists(), Ok(false))) {
+            warnings.push(format!("The saved {name} is damaged, too large, or unavailable. Its existing contents were preserved; restore its storage or finish access setup to recover."));
+        }
+    }
+    let completed = verifier_valid && marker_valid;
     let mut session = lock(&state.protection);
     session.access_path = Some(access);
-    session.setup_upgrade =
-        !completed && std::fs::read(&marker).is_ok_and(|bytes| bytes == SETUP_COMPLETE);
+    session.setup_upgrade = !completed && (marker_valid || verifier_valid);
+    session.access_reference_required = verifier_valid && !completed;
     session.setup_required = !completed;
     session.setup_marker = Some(marker);
+    session.startup_warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SetupTransaction {
+    version: u8,
+    key_path: PathBuf,
+    key_hash: [u8; 32],
+    original_key_hash: Option<[u8; 32]>,
+    access_text: String,
+    original_access_hash: Option<[u8; 32]>,
+    settings_path: Option<PathBuf>,
+}
+
+fn transaction_path(state: &AppState) -> Result<PathBuf, String> {
+    lock(&state.protection)
+        .setup_marker
+        .as_ref()
+        .map(|marker| marker.with_file_name("access-setup.transaction.json"))
+        .ok_or("Setup storage is unavailable.".into())
+}
+
+fn read_transaction(path: &Path) -> Result<Option<SetupTransaction>, String> {
+    let mut file = match file_guard::open_read(path, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "Access setup recovery information is unavailable: {error}"
+            ))
+        }
+    };
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(32_769)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 32_768 {
+        return Err("Access setup recovery information is too large.".into());
+    }
+    let transaction: SetupTransaction = serde_json::from_slice(&bytes)
+        .map_err(|_| "Access setup recovery information is damaged.")?;
+    if transaction.version != 1 || AccessRecord::parse(transaction.access_text.as_bytes()).is_err()
+    {
+        return Err("Access setup recovery information is damaged.".into());
+    }
+    Ok(Some(transaction))
+}
+
+fn remove_transaction(state: &AppState) -> Result<(), String> {
+    let path = transaction_path(state)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => file_guard::sync_parent(&path).map_err(|e| e.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn setup_boundary(state: &AppState, stage: &'static str) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let mut session = lock(&state.protection);
+        if session.fail_setup_at == Some(stage) {
+            session.fail_setup_at = None;
+            return Err(format!("Injected {stage} publication failure."));
+        }
+    }
+    let _ = (state, stage);
+    Ok(())
+}
+
+/// Finish only a journal whose exact intended key was durably published.
+/// The journal contains paths and verifiers, never a password, recovery code,
+/// or encryption key. Earlier boundaries preserve the old key for a new setup.
+pub(crate) fn resume_setup(app: &tauri::AppHandle, state: &AppState) {
+    let settings = commands::settings_path(app).ok();
+    if let Err(error) = resume_setup_to_path(state, settings.as_deref()) {
+        lock(&state.protection).disposition = Some("partlyCommitted");
+        lock(&state.emergency).report = Some(error);
+    }
+}
+
+fn resume_setup_to_path(state: &AppState, settings: Option<&Path>) -> Result<(), String> {
+    let _change = lock(&state.key_change);
+    let revision = state.key_revision.load(Ordering::Acquire);
+    if state.running.load(Ordering::Acquire)
+        || key_operation_active(state)
+        || state.shutting_down.load(Ordering::Acquire)
+    {
+        return Err("Finish the current operation before resuming access setup.".into());
+    }
+    let journal = transaction_path(state)?;
+    let Some(transaction) = read_transaction(&journal)? else {
+        return Ok(());
+    };
+    ensure_key_destination(state, &transaction.key_path)?;
+    {
+        let mut session = lock(&state.protection);
+        session.setup_required = true;
+        session.resume_path = Some(transaction.key_path.clone());
+        session.disposition = Some("partlyCommitted");
+    }
+    let bytes = match key_file::read_key_snapshot(&transaction.key_path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(()),
+    };
+    let actual: [u8; 32] = Sha256::digest(bytes.as_slice()).into();
+    if actual != transaction.key_hash {
+        return Ok(());
+    }
+    let key = key_file::parse_key_snapshot(&transaction.key_path, &bytes, None)
+        .map_err(|e| e.to_string())?;
+    publish_transaction_access(state, &transaction)?;
+    let settings = settings.or(transaction.settings_path.as_deref());
+    if let Some(settings) = settings {
+        commands::write_settings_with_key_path(state, settings, &transaction.key_path)?;
+    }
+    let marker = lock(&state.protection)
+        .setup_marker
+        .clone()
+        .ok_or("Setup storage is unavailable.")?;
+    crypto::atomic_write(&marker, SETUP_COMPLETE).map_err(|e| e.to_string())?;
+    remove_transaction(state)?;
+    {
+        let mut session = lock(&state.protection);
+        session.setup_required = false;
+        session.disposition = Some("complete");
+        session.resume_path = None;
+        session.setup_upgrade = false;
+        session.access_reference_required = false;
+        session.needs_current_reference = false;
+        session.pending = None;
+        session.startup_warning = None;
+    }
+    if state.shutting_down.load(Ordering::Acquire)
+        || state.key_revision.load(Ordering::Acquire) != revision
+    {
+        return Err(
+            "Setup was saved before key access changed. Reopen the app to load the saved key."
+                .into(),
+        );
+    }
+    lock(&state.emergency).disarm();
+    crate::sandbox::revoke(state);
+    *lock(&state.key_path) = Some(transaction.key_path);
+    if !state.emergency_locked.load(Ordering::Acquire) {
+        *lock(&state.key) = Some(key);
+        *lock(&state.key_file_hash) = Some(actual);
+        commands::finish_emergency_unlock(state);
+    } else {
+        commands::advance_key_revision(state);
+    }
+    Ok(())
+}
+
+fn publish_transaction_access(
+    state: &AppState,
+    transaction: &SetupTransaction,
+) -> Result<(), String> {
+    let access = access_path(state)?;
+    match key_file::read_key_snapshot(&access) {
+        Ok(bytes) if bytes.as_slice() == transaction.access_text.as_bytes() => return Ok(()),
+        Ok(bytes)
+            if Some(<[u8; 32]>::from(Sha256::digest(bytes.as_slice())))
+                == transaction.original_access_hash =>
+        {
+            crypto::atomic_write(&access, transaction.access_text.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(_) => {
+            return Err(
+                "Emergency access settings changed. Preserve the setup recovery information."
+                    .into(),
+            )
+        }
+        Err(_) if !access.try_exists().map_err(|e| e.to_string())? => {
+            if let Some(parent) = access.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            crypto::write_transformed(&access, false, |writer| {
+                writer.write_all(transaction.access_text.as_bytes())?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    let saved = key_file::read_key_snapshot(&access).map_err(|e| e.to_string())?;
+    if saved.as_slice() != transaction.access_text.as_bytes() {
+        return Err("Emergency access could not be verified. Keep the recovery code.".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn setup_required(state: &AppState) -> bool {
     lock(&state.protection).setup_required
+}
+
+pub(crate) fn setup_warning(state: &AppState) -> Option<String> {
+    lock(&state.protection).startup_warning.clone()
 }
 
 pub(crate) fn setup_is_upgrade(state: &AppState) -> bool {
@@ -275,15 +516,166 @@ pub(crate) fn observe_key_file(state: &AppState, bytes: &[u8]) {
 }
 
 pub(crate) fn needs_current_reference(state: &AppState) -> bool {
-    lock(&state.protection).needs_current_reference
+    let session = lock(&state.protection);
+    session.needs_current_reference || session.access_reference_required
 }
 
 pub(crate) fn default_key_path(state: &AppState) -> Option<PathBuf> {
-    lock(&state.protection)
+    let session = lock(&state.protection);
+    session.resume_path.clone().or_else(|| {
+        session
+            .setup_marker
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(|dir| dir.join("workspace.key"))
+    })
+}
+
+pub(crate) fn setup_disposition(state: &AppState) -> &'static str {
+    let session = lock(&state.protection);
+    session.disposition.unwrap_or(if session.setup_required {
+        "required"
+    } else {
+        "complete"
+    })
+}
+
+pub(crate) fn key_operation_active(state: &AppState) -> bool {
+    lock(&state.protection).key_operation
+}
+
+/// Claim key mutation ownership before dialogs, derivation, or filesystem work.
+/// Job acquisition checks this claim while holding the same key_change mutex.
+pub(crate) struct KeyOperation<'a> {
+    state: &'a AppState,
+    revision: u64,
+}
+
+impl<'a> KeyOperation<'a> {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub(crate) fn begin(state: &'a AppState) -> Result<Self, String> {
+        let _change = lock(&state.key_change);
+        emergency::ensure_unlocked(state)?;
+        if state.running.load(Ordering::Acquire) {
+            return Err("Finish the current file job before changing keys.".into());
+        }
+        if state.shutting_down.load(Ordering::Acquire) {
+            return Err("Shutdown is in progress.".into());
+        }
+        let mut session = lock(&state.protection);
+        if session.key_operation {
+            return Err("Wait for the current key operation to finish.".into());
+        }
+        session.key_operation = true;
+        Ok(Self {
+            state,
+            revision: state.key_revision.load(Ordering::Acquire),
+        })
+    }
+
+    /// Caller holds key_change across validation and the write or activation.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        emergency::ensure_unlocked(self.state)?;
+        if self.state.shutting_down.load(Ordering::Acquire) {
+            return Err("Shutdown is in progress.".into());
+        }
+        if self.state.running.load(Ordering::Acquire)
+            || self.state.key_revision.load(Ordering::Acquire) != self.revision
+        {
+            return Err("Key access changed. Try the key operation again.".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for KeyOperation<'_> {
+    fn drop(&mut self) {
+        lock(&self.state.protection).key_operation = false;
+    }
+}
+
+/// Application control files are never valid encryption-key destinations.
+pub(crate) fn ensure_key_destination(state: &AppState, path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if path.components().any(|part| {
+            matches!(part, std::path::Component::Normal(name)
+            if name.encode_wide().any(|unit| unit == b':' as u16))
+        }) {
+            return Err("Choose a regular key file, without a Windows data-stream suffix.".into());
+        }
+    }
+    let Some(directory) = lock(&state.protection)
         .setup_marker
         .as_ref()
-        .and_then(|path| path.parent())
-        .map(|dir| dir.join("workspace.key"))
+        .and_then(|marker| marker.parent())
+        .map(Path::to_path_buf)
+    else {
+        return Ok(());
+    };
+    let candidate = resolved_destination(path);
+    for name in [
+        "settings.json",
+        "emergency-access.verifier",
+        "access-setup.complete",
+        "access-setup.transaction.json",
+        "emergency.lock",
+        "selected-files.json",
+        "encrypted-folders.json",
+    ] {
+        let reserved = directory.join(name);
+        if crate::key_monitor::same_path(&candidate, &resolved_destination(&reserved))
+            || matches!((Source::open(path, false), Source::open(&reserved, false)), (Ok(left), Ok(right))
+                if file_guard::identity(&left.file).ok() == file_guard::identity(&right.file).ok())
+        {
+            return Err(
+                "Choose a key location outside the application's settings and control files."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn resolved_destination(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let normalized = win32_destination(path);
+    #[cfg(windows)]
+    let path = normalized.as_path();
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    absolute
+        .ancestors()
+        .find_map(|ancestor| {
+            std::fs::canonicalize(ancestor)
+                .ok()
+                .map(|parent| parent.join(absolute.strip_prefix(ancestor).unwrap()))
+        })
+        .unwrap_or(absolute)
+}
+
+#[cfg(windows)]
+fn win32_destination(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let units: Vec<_> = path.as_os_str().encode_wide().collect();
+    if units.starts_with(&[92, 92, 63, 92]) || units.starts_with(&[47, 47, 63, 47]) {
+        return path.to_path_buf();
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        if let std::path::Component::Normal(name) = component {
+            let mut units: Vec<_> = name.encode_wide().collect();
+            while units.last().is_some_and(|unit| matches!(*unit, 32 | 46)) {
+                units.pop();
+            }
+            normalized.push(std::ffi::OsString::from_wide(&units));
+        } else {
+            normalized.push(component.as_os_str());
+        }
+    }
+    normalized
 }
 
 pub(crate) fn cancel(state: &AppState) {
@@ -568,15 +960,36 @@ fn prepare_for_path(
         if first_run && !setup_required(state) {
             return Err("Access setup is already complete.".into());
         }
-        if state.running.load(Ordering::Acquire) {
+        if state.shutting_down.load(Ordering::Acquire)
+            || state.running.load(Ordering::Acquire)
+            || key_operation_active(state)
+        {
             return Err("Finish the file job before changing emergency access.".into());
         }
         if !recovery {
             emergency::ensure_unlocked(state)?;
         }
+        if first_run {
+            if let Some(transaction) = read_transaction(&transaction_path(state)?)? {
+                let hash = key_file::read_key_snapshot(&transaction.key_path)
+                    .ok()
+                    .map(|bytes| <[u8; 32]>::from(Sha256::digest(bytes.as_slice())));
+                if hash == Some(transaction.key_hash) {
+                    return Err("The saved setup needs to finish remembering its key location. Retry after the settings location is available.".into());
+                }
+                if hash != transaction.original_key_hash {
+                    return Err("The setup key changed. Preserve the key and recovery information before starting again.".into());
+                }
+                // Serialize journal removal against publication by a commit.
+                // No intended key was published, so no recovery asset is discarded.
+                remove_transaction(state)?;
+                lock(&state.protection).resume_path = Some(transaction.key_path);
+            }
+        }
         let remembered = lock(&state.key_path).clone();
         let path = remembered
             .clone()
+            .or_else(|| lock(&state.protection).resume_path.clone())
             .or_else(|| first_run_path.map(Path::to_path_buf))
             .unwrap_or_default();
         (
@@ -587,6 +1000,9 @@ fn prepare_for_path(
             remembered.is_some(),
         )
     };
+    if first_run {
+        ensure_key_destination(state, &path)?;
+    }
     let mut attempt = Attempt::begin(state)?;
     let access = access_path(state)?;
     let (access_hash, access_identity) = if access.try_exists().map_err(|e| e.to_string())? {
@@ -609,13 +1025,13 @@ fn prepare_for_path(
     let (identity, source_hash, migration_key) = if first_run && !create_new {
         let (source, bytes) = read_source(&path)?;
         observe_key_file(state, &bytes);
-        let needs_migration = needs_current_reference(state);
+        let needs_migration = lock(&state.protection).needs_current_reference;
         // The previous implementation protected the file with the emergency
         // password. Reuse that one password, never ask for a second credential.
         let key = if needs_migration && recovery {
             open(&bytes, None, recovery_code)
         } else {
-            key_file::parse_key_snapshot(&path, &bytes, Some(new_passphrase))
+            key_file::parse_key_snapshot(&path, &bytes, passphrase.or(Some(new_passphrase)))
         }
         .map_err(|_| {
             if needs_migration {
@@ -652,6 +1068,8 @@ fn prepare_for_path(
     let _change = lock(&state.key_change);
     if state.key_revision.load(Ordering::Acquire) != revision
         || state.running.load(Ordering::Acquire)
+        || key_operation_active(state)
+        || state.shutting_down.load(Ordering::Acquire)
     {
         return Err("Key access changed. Start setup again.".into());
     }
@@ -669,6 +1087,7 @@ fn prepare_for_path(
         recovery_code: code.to_string(),
         key_path: path.display().to_string(),
         migration_backup_path: backup_path.as_ref().map(|path| path.display().to_string()),
+        expires_in_seconds: PENDING_LIFETIME.as_secs(),
     };
     lock(&state.protection).pending = Some(Pending {
         token,
@@ -685,6 +1104,7 @@ fn prepare_for_path(
         recovery,
         first_run,
     });
+    lock(&state.protection).disposition = Some("prepared");
     Ok(prepared)
 }
 
@@ -704,115 +1124,210 @@ fn commit_with_activation(
         return Err("Save the recovery code separately before continuing.".into());
     }
     let _change = lock(&state.key_change);
-    let mut session = lock(&state.protection);
-    if session
+    let pending = lock(&state.protection)
         .pending
         .as_ref()
-        .is_none_or(|pending| pending.token != token)
-    {
-        return Err("Start access setup again.".into());
-    }
-    let pending = session.pending.take().unwrap();
-    drop(session);
-    if pending.expires < Instant::now()
+        .filter(|pending| pending.token == token)
+        .cloned()
+        .ok_or("Start access setup again.")?;
+    let journal_exists = pending.first_run
+        && transaction_path(state)?
+            .try_exists()
+            .map_err(|e| e.to_string())?;
+    if (!journal_exists && pending.expires < Instant::now())
         || pending.revision != state.key_revision.load(Ordering::Acquire)
         || state.running.load(Ordering::Acquire)
+        || key_operation_active(state)
+        || state.shutting_down.load(Ordering::Acquire)
     {
+        let mut session = lock(&state.protection);
+        session.pending = None;
+        session.disposition = Some("restartRequired");
         return Err("Key access changed or setup expired. Start setup again.".into());
     }
     if !pending.recovery {
         emergency::ensure_unlocked(state)?;
     }
     let access = access_path(state)?;
-    if let Some(identity) = pending.access_identity {
-        let (source, bytes) = read_source(&access)?;
-        if file_guard::identity(&source.file).map_err(|e| e.to_string())? != identity
-            || Some(<[u8; 32]>::from(Sha256::digest(bytes.as_slice()))) != pending.access_hash
-        {
-            return Err("Emergency access settings changed. Start setup again.".into());
-        }
-    } else if access.try_exists().map_err(|e| e.to_string())? {
-        return Err("Emergency access settings changed. Start setup again.".into());
-    }
     let mut activated_key = None;
+    let mut intended_bytes = None;
     if pending.first_run {
+        ensure_key_destination(state, &pending.path)?;
         if !setup_required(state) {
             return Err("Access setup is already complete.".into());
         }
         let code = activation_code.ok_or("Save the displayed recovery code before continuing.")?;
         AccessRecord::parse(pending.text.as_bytes())?.verify(None, Some(code))?;
-        if let Some(identity) = pending.identity {
+        if let Some(migration) = &pending.key_update {
+            let key = migration.open(code)?;
+            intended_bytes = Some(key_file::key_file_bytes(&key, None).map_err(|e| e.to_string())?);
+            activated_key = Some(key);
+        } else {
             let (source, bytes) = read_source(&pending.path)?;
-            if file_guard::identity(&source.file).map_err(|e| e.to_string())? != identity
-                || Some(<[u8; 32]>::from(Sha256::digest(bytes.as_slice()))) != pending.source_hash
+            if pending.identity
+                != Some(file_guard::identity(&source.file).map_err(|e| e.to_string())?)
+                || pending.source_hash != Some(Sha256::digest(bytes.as_slice()).into())
             {
+                let mut session = lock(&state.protection);
+                session.pending = None;
+                session.disposition = Some("restartRequired");
                 return Err(
                     "The saved key file changed. The original was preserved; start setup again."
                         .into(),
                 );
             }
-            source.check().map_err(|e| e.to_string())?;
-            if let Some(backup) = &pending.backup_path {
-                crypto::write_transformed(backup, false, |writer| {
-                    writer.write_all(bytes.as_slice())?;
-                    Ok(())
-                })
-                .map_err(|e| {
-                    format!("Could not back up the original key; it was left unchanged. {e}")
-                })?;
-                let saved_backup =
-                    key_file::read_key_snapshot(backup).map_err(|e| e.to_string())?;
-                if saved_backup.as_slice() != bytes.as_slice() {
-                    return Err("The original key backup could not be verified; the key was left unchanged.".into());
+            activated_key = Some(
+                key_file::parse_key_snapshot(&pending.path, &bytes, None)
+                    .map_err(|e| e.to_string())?,
+            );
+            intended_bytes = Some(bytes);
+        }
+    }
+    let transaction = intended_bytes.as_ref().map(|bytes| SetupTransaction {
+        version: 1,
+        key_path: pending.path.clone(),
+        key_hash: Sha256::digest(bytes.as_slice()).into(),
+        original_key_hash: pending.source_hash,
+        access_text: pending.text.to_string(),
+        original_access_hash: pending.access_hash,
+        settings_path: settings_path.map(Path::to_path_buf),
+    });
+    let result = (|| -> Result<(), String> {
+        // Validate credentials before journaling. A retry accepts only the exact
+        // intended verifier, never an unrelated credential replacement.
+        if let Ok((source, bytes)) = read_source(&access) {
+            let hash: [u8; 32] = Sha256::digest(bytes.as_slice()).into();
+            if bytes.as_slice() != pending.text.as_bytes()
+                && (Some(hash) != pending.access_hash
+                    || pending.access_identity
+                        != Some(file_guard::identity(&source.file).map_err(|e| e.to_string())?))
+            {
+                return Err("Emergency access settings changed. Start setup again.".into());
+            }
+        } else if access.try_exists().map_err(|e| e.to_string())? || pending.access_hash.is_some() {
+            return Err("Emergency access settings are unavailable or changed. Retry when they are available.".into());
+        }
+        if let Some(transaction) = &transaction {
+            let journal = transaction_path(state)?;
+            if let Some(previous) = read_transaction(&journal)? {
+                if previous.key_path != transaction.key_path
+                    || previous.key_hash != transaction.key_hash
+                    || previous.access_text != transaction.access_text
+                {
+                    return Err("A different setup transaction is pending. Preserve its recovery information.".into());
                 }
-                source.check().map_err(|e| e.to_string())?;
-            }
-            if pending.key_update.is_none() {
-                activated_key = Some(
-                    key_file::parse_key_snapshot(&pending.path, &bytes, None)
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-        }
-        if let Some(migration) = &pending.key_update {
-            let key = migration.open(code)?;
-            let text = Zeroizing::new(format!("FileEncrypt-Key-v1\n{}\n", STANDARD.encode(*key)));
-            if pending.identity.is_some() {
-                crypto::atomic_write(&pending.path, text.as_bytes()).map_err(|e| e.to_string())?;
             } else {
-                crypto::write_transformed(&pending.path, false, |writer| {
-                    writer.write_all(text.as_bytes())?;
-                    Ok(())
-                })
-                .map_err(|e| e.to_string())?;
+                let json = serde_json::to_vec(transaction).map_err(|e| e.to_string())?;
+                crypto::atomic_write(&journal, &json).map_err(|e| e.to_string())?;
             }
-            activated_key = Some(key);
+            lock(&state.protection).disposition = Some("partlyCommitted");
+            lock(&state.protection).resume_path = Some(pending.path.clone());
+            let existing = match read_source(&pending.path) {
+                Ok(value) => Some(value),
+                Err(_) if !pending.path.try_exists().map_err(|e| e.to_string())? => None,
+                Err(error) => return Err(error),
+            };
+            let already_saved = existing.as_ref().is_some_and(|(_, bytes)| {
+                <[u8; 32]>::from(Sha256::digest(bytes.as_slice())) == transaction.key_hash
+            });
+            if !already_saved {
+                if let Some((source, bytes)) = existing {
+                    if pending.identity
+                        != Some(file_guard::identity(&source.file).map_err(|e| e.to_string())?)
+                        || pending.source_hash != Some(Sha256::digest(bytes.as_slice()).into())
+                    {
+                        return Err("The saved key file changed. The original was preserved; start setup again.".into());
+                    }
+                    if let Some(backup) = &pending.backup_path {
+                        ensure_key_destination(state, backup)?;
+                        if !backup.try_exists().map_err(|e| e.to_string())? {
+                            crypto::write_transformed(backup, false, |writer| { writer.write_all(bytes.as_slice())?; Ok(()) })
+                                .map_err(|e| format!("Could not back up the original key; it was left unchanged. {e}"))?;
+                        }
+                        if key_file::read_key_snapshot(backup)
+                            .map_err(|e| e.to_string())?
+                            .as_slice()
+                            != bytes.as_slice()
+                        {
+                            return Err("Could not back up the original key; an existing backup differs and the key was left unchanged.".into());
+                        }
+                        source.check().map_err(|e| e.to_string())?;
+                    }
+                    drop(source);
+                } else if pending.identity.is_some() {
+                    return Err(
+                        "The saved key file is unavailable. Reconnect it before continuing.".into(),
+                    );
+                }
+                let bytes = intended_bytes.as_ref().unwrap();
+                setup_boundary(state, "key")?;
+                if pending.identity.is_some() {
+                    crypto::atomic_write(&pending.path, bytes).map_err(|e| e.to_string())?;
+                } else {
+                    crypto::write_transformed(&pending.path, false, |writer| {
+                        writer.write_all(bytes)?;
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            let bytes = key_file::read_key_snapshot(&pending.path).map_err(|e| e.to_string())?;
+            if <[u8; 32]>::from(Sha256::digest(bytes.as_slice())) != transaction.key_hash {
+                return Err("The saved key changed. Preserve the recovery information.".into());
+            }
+            setup_boundary(state, "verifier")?;
+            publish_transaction_access(state, transaction)?;
+            if let Some(path) = settings_path {
+                setup_boundary(state, "settings")?;
+                commands::write_settings_with_key_path(state, path, &pending.path)?;
+            }
+            let marker = lock(&state.protection)
+                .setup_marker
+                .clone()
+                .ok_or("Setup storage is unavailable.")?;
+            setup_boundary(state, "marker")?;
+            crypto::atomic_write(&marker, SETUP_COMPLETE).map_err(|e| e.to_string())?;
+            remove_transaction(state)?;
+        } else {
+            let transaction = SetupTransaction {
+                version: 1,
+                key_path: pending.path.clone(),
+                key_hash: [0; 32],
+                original_key_hash: None,
+                access_text: pending.text.to_string(),
+                original_access_hash: pending.access_hash,
+                settings_path: None,
+            };
+            publish_transaction_access(state, &transaction)?;
         }
-    }
-    // New installations never replace an unexpected credential file.
-    if pending.access_identity.is_some() {
-        crypto::atomic_write(&access, pending.text.as_bytes()).map_err(|e| e.to_string())?;
-    } else {
-        if let Some(parent) = access.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        // Retain the acknowledged staged operation for retry. It contains only
+        // an encrypted migration and verifiers, and never silently regenerates.
+        if error.contains("changed") || error.contains("different setup") {
+            let mut session = lock(&state.protection);
+            session.pending = None;
+            session.disposition = Some("restartRequired");
         }
-        crypto::write_transformed(&access, false, |writer| {
-            writer.write_all(pending.text.as_bytes())?;
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?;
+        return Err(error);
     }
-    let saved = key_file::read_key_snapshot(&access).map_err(|e| e.to_string())?;
-    if saved.as_slice() != pending.text.as_bytes() {
-        return Err("Emergency access could not be verified. Keep the recovery code.".into());
+    if state.shutting_down.load(Ordering::Acquire)
+        || state.key_revision.load(Ordering::Acquire) != pending.revision
+    {
+        let mut session = lock(&state.protection);
+        session.pending = None;
+        session.disposition = Some("complete");
+        if pending.first_run {
+            session.setup_required = false;
+            session.access_reference_required = false;
+            session.needs_current_reference = false;
+            session.startup_warning = None;
+        }
+        return Err("Access settings were saved, but key access changed before activation. Reopen the app to load the saved key.".into());
     }
     if let Some(key) = activated_key {
         let bytes = key_file::read_key_snapshot(&pending.path).map_err(|e| e.to_string())?;
-        let reopened =
-            key_file::parse_key_snapshot(&pending.path, &bytes, None).map_err(|e| e.to_string())?;
-        if reopened.as_slice() != key.as_slice() {
-            return Err("The saved key changed. Reload it before continuing.".into());
-        }
         lock(&state.emergency).disarm();
         crate::sandbox::revoke(state);
         *lock(&state.key_path) = Some(pending.path.clone());
@@ -823,20 +1338,19 @@ fn commit_with_activation(
         } else {
             commands::advance_key_revision(state);
         }
-        lock(&state.protection).needs_current_reference = false;
     } else {
         commands::advance_key_revision(state);
     }
+    let mut session = lock(&state.protection);
+    session.pending = None;
+    session.disposition = Some("complete");
+    session.resume_path = None;
     if pending.first_run {
-        if let Some(path) = settings_path {
-            commands::write_settings_to_path(state, path)?;
-        }
-        let marker = lock(&state.protection)
-            .setup_marker
-            .clone()
-            .ok_or("Setup storage is unavailable.")?;
-        crypto::atomic_write(&marker, SETUP_COMPLETE).map_err(|e| e.to_string())?;
-        lock(&state.protection).setup_required = false;
+        session.setup_required = false;
+        session.needs_current_reference = false;
+        session.access_reference_required = false;
+        session.setup_upgrade = false;
+        session.startup_warning = None;
     }
     Ok(())
 }
@@ -862,7 +1376,7 @@ pub async fn prepare_first_run(
     if path.as_os_str().is_empty() {
         return Err("Choose a key file location before continuing.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         prepare_for_path(
             &app.state::<AppState>(),
             passphrase.as_deref().map(String::as_str),
@@ -892,7 +1406,7 @@ pub async fn prepare_key_protection(
     let new_passphrase = Zeroizing::new(new_passphrase);
     let confirmation = Zeroizing::new(confirmation);
     let recovery_code = recovery_code.map(Zeroizing::new);
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         prepare(
             &app.state::<AppState>(),
             passphrase.as_deref().map(String::as_str),
@@ -917,19 +1431,30 @@ pub async fn commit_key_protection(
     if window.label() != "main" {
         return Err("Use access settings from the main window.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         let settings = commands::settings_path(&app)?;
-        commit_with_activation(
-            &state,
-            &token,
-            recovery_saved,
-            activation_code.as_deref().map(String::as_str),
-            Some(&settings),
-        )?;
+        let result = if token.is_empty() && recovery_saved {
+            resume_setup_to_path(&state, Some(&settings)).and_then(|()| {
+                if setup_required(&state) {
+                    Err("No setup key has been published yet. Start over to finish setup.".into())
+                } else {
+                    Ok(())
+                }
+            })
+        } else {
+            commit_with_activation(
+                &state,
+                &token,
+                recovery_saved,
+                activation_code.as_deref().map(String::as_str),
+                Some(&settings),
+            )
+        };
         crate::sandbox::close_invalid_previews(&app);
         let status = commands::status(&state);
         let _ = app.emit("key-status-changed", &status);
+        result?;
         Ok(status)
     })
     .await
@@ -937,23 +1462,29 @@ pub async fn commit_key_protection(
 }
 
 #[tauri::command]
-pub fn cancel_key_protection(
-    state: tauri::State<'_, AppState>,
+pub async fn cancel_key_protection(
+    app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     token: String,
 ) -> Result<(), String> {
     if window.label() != "main" {
         return Err("Use access settings from the main window.".into());
     }
-    let mut session = lock(&state.protection);
-    if session
-        .pending
-        .as_ref()
-        .is_some_and(|pending| pending.token == token)
-    {
-        session.pending = None;
-    }
-    Ok(())
+    crate::operation::spawn_blocking(app.clone(), move || {
+        let state = app.state::<AppState>();
+        let _change = lock(&state.key_change);
+        let mut session = lock(&state.protection);
+        if session
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.token == token)
+        {
+            session.pending = None;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(test)]
@@ -1370,5 +1901,213 @@ mod tests {
         let restarted = AppState::default();
         restore_setup(&restarted, marker);
         assert!(setup_required(&restarted));
+    }
+
+    #[test]
+    fn setup_publication_boundaries_retain_the_token_and_resume_without_regenerating_a_saved_key() {
+        for stage in ["key", "verifier", "settings", "marker"] {
+            let directory = TestDir::new();
+            let state = AppState::default();
+            let marker = directory.0.join("access-setup.complete");
+            restore_setup(&state, marker.clone());
+            let key_path = directory.0.join("saved.key");
+            let settings = directory.0.join("settings.json");
+            let setup =
+                prepare_for_path(&state, None, PASSPHRASE, PASSPHRASE, None, Some(&key_path))
+                    .unwrap();
+            lock(&state.protection).fail_setup_at = Some(stage);
+            let failure = commit_with_activation(
+                &state,
+                &setup.token,
+                true,
+                Some(&setup.recovery_code),
+                Some(&settings),
+            );
+            assert!(failure.unwrap_err().contains(stage));
+            assert_eq!(setup_disposition(&state), "partlyCommitted");
+            assert!(setup_required(&state));
+            assert_eq!(
+                lock(&state.protection).pending.as_ref().unwrap().token,
+                setup.token
+            );
+            assert!(lock(&state.key).is_none());
+            let published_before_retry = key_file::read_key_snapshot(&key_path).ok();
+            let restarted = AppState::default();
+            restore_setup(&restarted, marker);
+            resume_setup_to_path(&restarted, Some(&settings)).unwrap();
+            if stage == "key" {
+                assert!(setup_required(&restarted));
+                assert_eq!(
+                    default_key_path(&restarted).as_deref(),
+                    Some(key_path.as_path())
+                );
+                commit_with_activation(
+                    &state,
+                    &setup.token,
+                    true,
+                    Some(&setup.recovery_code),
+                    Some(&settings),
+                )
+                .unwrap();
+            } else {
+                assert!(!setup_required(&restarted));
+                assert_eq!(
+                    key_file::read_key_snapshot(&key_path).unwrap().as_slice(),
+                    published_before_retry.unwrap().as_slice()
+                );
+            }
+            assert!(settings.exists());
+            assert!(!transaction_path(&state).unwrap().exists());
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+            assert_eq!(PathBuf::from(json["key_path"].as_str().unwrap()), key_path);
+        }
+    }
+
+    #[test]
+    fn recoverable_setup_retries_keep_the_same_key_and_expiry_does_not_abort_a_partial_commit() {
+        let directory = TestDir::new();
+        let state = AppState::default();
+        restore_setup(&state, directory.0.join("access-setup.complete"));
+        let path = directory.0.join("saved.key");
+        let settings = directory.0.join("settings.json");
+        let setup =
+            prepare_for_path(&state, None, PASSPHRASE, PASSPHRASE, None, Some(&path)).unwrap();
+        lock(&state.protection).fail_setup_at = Some("settings");
+        assert!(commit_with_activation(
+            &state,
+            &setup.token,
+            true,
+            Some(&setup.recovery_code),
+            Some(&settings)
+        )
+        .is_err());
+        let saved = std::fs::read(&path).unwrap();
+        lock(&state.protection).pending.as_mut().unwrap().expires =
+            Instant::now() - Duration::from_secs(1);
+        commit_with_activation(
+            &state,
+            &setup.token,
+            true,
+            Some(&setup.recovery_code),
+            Some(&settings),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+        assert_eq!(setup_disposition(&state), "complete");
+    }
+
+    #[test]
+    fn control_destinations_and_aliases_are_reserved_but_unrelated_basenames_are_allowed() {
+        let directory = TestDir::new();
+        let state = AppState::default();
+        restore_setup(&state, directory.0.join("access-setup.complete"));
+        for name in [
+            "settings.json",
+            "emergency-access.verifier",
+            "access-setup.complete",
+            "emergency.lock",
+            "access-setup.transaction.json",
+            "selected-files.json",
+            "encrypted-folders.json",
+        ] {
+            let reserved = directory.0.join(name);
+            assert!(ensure_key_destination(&state, &reserved).is_err());
+            assert!(ensure_key_destination(&state, &directory.0.join("subdir").join(name)).is_ok());
+            #[cfg(windows)]
+            {
+                assert!(ensure_key_destination(
+                    &state,
+                    &PathBuf::from(
+                        reserved
+                            .display()
+                            .to_string()
+                            .replace('\\', "/")
+                            .to_uppercase()
+                    )
+                )
+                .is_err());
+                assert!(ensure_key_destination(
+                    &state,
+                    &reserved.with_file_name(format!("{name}. "))
+                )
+                .is_err());
+                assert!(ensure_key_destination(
+                    &state,
+                    &reserved.with_file_name(format!("{name}:recovery"))
+                )
+                .is_err());
+            }
+        }
+        let reserved = directory.0.join("settings.json");
+        std::fs::write(&reserved, b"configuration").unwrap();
+        let alias = directory.0.join("alias.key");
+        std::fs::hard_link(reserved, &alias).unwrap();
+        assert!(ensure_key_destination(&state, &alias).is_err());
+    }
+
+    #[test]
+    fn key_operation_ownership_excludes_jobs_and_revalidates_after_emergency_lock() {
+        let (_directory, state, _path) = fixture();
+        let operation = KeyOperation::begin(&state).unwrap();
+        assert!(KeyOperation::begin(&state).is_err());
+        assert!(crate::operation::Running::begin(&state).is_err());
+        emergency::lock_key(&state).unwrap();
+        assert!(operation.validate().is_err());
+        drop(operation);
+        assert!(!key_operation_active(&state));
+        state.emergency_locked.store(false, Ordering::Release);
+        let running = crate::operation::Running::begin(&state).unwrap();
+        assert!(KeyOperation::begin(&state).is_err());
+        drop(running);
+        assert!(KeyOperation::begin(&state).is_ok());
+    }
+
+    #[test]
+    fn absent_setup_files_are_normal_but_invalid_existing_files_are_reported_and_preserved() {
+        let directory = TestDir::new();
+        let state = AppState::default();
+        let marker = directory.0.join("access-setup.complete");
+        restore_setup(&state, marker.clone());
+        assert!(setup_warning(&state).is_none());
+        let damaged = b"damaged completion marker";
+        std::fs::write(&marker, damaged).unwrap();
+        restore_setup(&state, marker.clone());
+        assert!(setup_warning(&state).unwrap().contains("completion marker"));
+        assert_eq!(std::fs::read(&marker).unwrap(), damaged);
+        assert!(setup_required(&state));
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        restore_setup(&state, marker.clone());
+        assert!(setup_warning(&state).unwrap().contains("unavailable"));
+        assert!(marker.is_dir());
+        std::fs::remove_dir(&marker).unwrap();
+        let verifier = marker.with_file_name("emergency-access.verifier");
+        std::fs::write(&verifier, b"damaged verifier").unwrap();
+        restore_setup(&state, marker);
+        assert!(setup_warning(&state).unwrap().contains("access verifier"));
+        assert_eq!(std::fs::read(verifier).unwrap(), b"damaged verifier");
+    }
+
+    #[test]
+    fn oversized_marker_never_counts_as_completion_and_existing_verifier_requires_upgrade_credentials(
+    ) {
+        let directory = TestDir::new();
+        let state = AppState::default();
+        let marker = directory.0.join("access-setup.complete");
+        std::fs::write(&marker, vec![0; 1_000_000]).unwrap();
+        restore_setup(&state, marker.clone());
+        assert!(setup_required(&state));
+        assert!(setup_warning(&state).unwrap().contains("completion marker"));
+        assert_eq!(std::fs::metadata(&marker).unwrap().len(), 1_000_000);
+        let (access, _) = access_text(PASSPHRASE).unwrap();
+        crypto::atomic_write(&access_path(&state).unwrap(), access.as_bytes()).unwrap();
+        restore_setup(&state, marker.clone());
+        assert!(setup_required(&state));
+        assert!(setup_is_upgrade(&state));
+        crypto::atomic_write(&marker, SETUP_COMPLETE).unwrap();
+        restore_setup(&state, marker);
+        assert!(!setup_required(&state));
+        assert!(setup_warning(&state).is_none());
     }
 }

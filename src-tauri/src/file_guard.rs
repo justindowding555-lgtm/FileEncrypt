@@ -278,9 +278,36 @@ pub fn rename(file: &File, from: &Path, to: &Path, overwrite: bool) -> io::Resul
     {
         let _ = file;
         if overwrite {
-            fs::rename(from, to)
-        } else {
-            fs::hard_link(from, to)?;
+            return fs::rename(from, to);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+            let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+            // SAFETY: both strings remain alive and NUL terminated throughout
+            // this atomic no-replace operation. No check-then-rename race.
+            #[cfg(target_os = "linux")]
+            let result = unsafe {
+                libc::renameat2(
+                    libc::AT_FDCWD,
+                    from.as_ptr(),
+                    libc::AT_FDCWD,
+                    to.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            #[cfg(target_os = "macos")]
+            let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+            if result == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            fs::hard_link(from, to).map_err(|error| io::Error::new(error.kind(), format!("This destination must support atomic no-replace publication through hard links. Choose a supported local volume: {error}")))?;
             fs::remove_file(from)
         }
     }
@@ -393,4 +420,70 @@ pub fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// Hold every output ancestor against Windows rename/junction replacement.
+pub(crate) fn pin_output_parents(output: &Path) -> io::Result<Vec<File>> {
+    #[cfg(windows)]
+    let output = std::path::absolute(output)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let mut held = Vec::new();
+        for path in output
+            .ancestors()
+            .skip(1)
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            let metadata = fs::symlink_metadata(path)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Output parents must be regular folders, without links.",
+                ));
+            }
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .access_mode(0x80)
+                .share_mode(3)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+            let file = options.open(path).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("Cannot protect output folder {}: {error}", path.display()),
+                )
+            })?;
+            if file.metadata()?.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Output folder changed to a link.",
+                ));
+            }
+            held.push((path.to_path_buf(), file));
+        }
+        // Revalidate the full chain after all handles are pinned.
+        for (path, file) in &held {
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .access_mode(0x80)
+                .share_mode(3)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+            if identity(file)? != identity(&options.open(path)?)? {
+                return Err(io::Error::other(
+                    "Output folder changed during preparation.",
+                ));
+            }
+        }
+        Ok(held.into_iter().map(|(_, file)| file).collect())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = output;
+        Ok(Vec::new())
+    }
 }

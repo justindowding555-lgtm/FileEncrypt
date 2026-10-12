@@ -14,6 +14,9 @@ dist-ssr
 fuzz/artifacts
 fuzz/coverage
 fuzz/target
+.audit-tools/
+.dependency-cache/
+__pycache__/
 *.local
 
 # Sandbox CSP hashes are regenerated before dev/build and frontend tests.

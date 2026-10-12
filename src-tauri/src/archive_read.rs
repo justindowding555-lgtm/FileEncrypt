@@ -5,10 +5,12 @@ use crate::archive;
 use std::collections::HashSet;
 #[cfg(test)]
 use std::fs;
+#[cfg(test)]
 use std::fs::File;
 #[cfg(test)]
 use std::io::Write;
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(test)]
 use std::path::Path;
 
 use crate::crypto::{self, CryptoError, ProgressCallback};
@@ -37,10 +39,16 @@ fn u64le(bytes: &[u8], at: usize) -> u64 {
 
 fn read_at<R: Read + Seek>(file: &mut R, offset: u64, bytes: &mut [u8]) -> Result<(), CryptoError> {
     file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(bytes)
-        .map_err(|_| invalid("truncated archive"))
+    file.read_exact(bytes).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            invalid("truncated archive")
+        } else {
+            error.into()
+        }
+    })
 }
 
+#[cfg(test)]
 pub fn entries(path: &Path) -> Result<Vec<Entry>, CryptoError> {
     let mut file = File::open(path)?;
     entries_from_reader(&mut file)
@@ -114,6 +122,11 @@ pub fn entries_from_reader<R: Read + Seek>(mut file: &mut R) -> Result<Vec<Entry
     if central_end != directory_end {
         return Err(invalid("directory exceeds archive"));
     }
+    if central_size > 8 * 1024 * 1024 {
+        return Err(invalid("directory metadata exceeds 8 MiB"));
+    }
+    let mut central = vec![0; central_size as usize];
+    read_at(&mut file, central_offset, &mut central)?;
     let mut cursor = central_offset;
     let mut data_cursor = 0u64;
     let mut seen_names = HashSet::new();
@@ -123,7 +136,8 @@ pub fn entries_from_reader<R: Read + Seek>(mut file: &mut R) -> Result<Vec<Entry
             return Err(invalid("truncated entry directory"));
         }
         let mut header = [0; 46];
-        read_at(&mut file, cursor, &mut header)?;
+        let relative = (cursor - central_offset) as usize;
+        header.copy_from_slice(&central[relative..relative + 46]);
         if u32le(&header, 0) != 0x0201_4b50 {
             return Err(invalid("bad entry directory"));
         }
@@ -143,7 +157,7 @@ pub fn entries_from_reader<R: Read + Seek>(mut file: &mut R) -> Result<Vec<Entry
             return Err(invalid("unexpected entry name"));
         }
         let mut variable = vec![0; name_len + extra_len];
-        read_at(&mut file, cursor + 46, &mut variable)?;
+        variable.copy_from_slice(&central[relative + 46..relative + 46 + name_len + extra_len]);
         let name = std::str::from_utf8(&variable[..name_len])
             .map_err(|_| invalid("entry name is not text"))?;
         if !name.ends_with(".fenc") || !name[..32].bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -276,6 +290,7 @@ pub fn entries_from_reader<R: Read + Seek>(mut file: &mut R) -> Result<Vec<Entry
     Ok(result)
 }
 
+#[cfg(test)]
 pub fn inspect_names(
     path: &Path,
     key: &[u8; 32],
@@ -317,6 +332,7 @@ pub(crate) fn inspect_bundle_from_reader<R: Read + Seek>(
         .ok_or_else(|| invalid("missing directory"))?;
     let manifest = archive::verify_manifest(key, &tail[at + 22..], entries)?;
     let mut names = Vec::with_capacity(entries.len());
+    let mut metadata_bytes = 0usize;
     for entry in entries {
         file.seek(SeekFrom::Start(entry.data_offset))?;
         let (name, binding) =
@@ -325,6 +341,12 @@ pub(crate) fn inspect_bundle_from_reader<R: Read + Seek>(
             return Err(invalid(
                 "bundle membership is missing or does not match this entry",
             ));
+        }
+        metadata_bytes = metadata_bytes
+            .checked_add(name.len())
+            .ok_or_else(|| invalid("name metadata overflow"))?;
+        if metadata_bytes > 8 * 1024 * 1024 {
+            return Err(invalid("name metadata exceeds 8 MiB"));
         }
         names.push(name);
     }
@@ -432,6 +454,61 @@ pub fn extract_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zip_entry_exact_read_exits_after_one_persistent_cancel_callback() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let callback = |_| {
+            assert!(calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10);
+            Err(crate::operation::cancelled("cancelled"))
+        };
+        let entry = Entry {
+            name: "entry.fenc".into(),
+            size: 128,
+            data_offset: 0,
+            crc: 0,
+        };
+        let mut source = io::Cursor::new(vec![0; 128]);
+        let mut reader = entry_reader(&mut source, &entry, Some(&callback)).unwrap();
+        assert_eq!(
+            reader.read_exact(&mut [0; 32]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn directory_reads_preserve_device_permission_and_cancel_errors() {
+        struct Failed {
+            kind: io::ErrorKind,
+        }
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.kind, "original cause"))
+            }
+        }
+        impl Seek for Failed {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Ok(22)
+            }
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::WouldBlock,
+        ] {
+            assert!(
+                matches!(entries_from_reader(&mut Failed{kind}),Err(CryptoError::Io(error)) if error.kind()==kind)
+            );
+        }
+        assert!(entries_from_reader(&mut Failed {
+            kind: io::ErrorKind::UnexpectedEof
+        })
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("truncated"));
+    }
+
     use crate::archive;
     use crate::crypto::JobOptions;
 

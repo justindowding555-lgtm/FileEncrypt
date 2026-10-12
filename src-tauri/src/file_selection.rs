@@ -31,10 +31,28 @@ impl FileSelection {
             return Err("FileEncrypt can remember up to 10,000 selected files.".into());
         }
         let mut seen = HashSet::new();
-        self.paths
-            .retain(|path| !path.is_empty() && seen.insert(path.clone()));
-        self.roots
-            .retain(|path, root| seen.contains(path) && !root.is_empty());
+        self.paths.retain(|path| {
+            !path.is_empty() && seen.insert(crate::commands::comparison_path(Path::new(path)))
+        });
+        let identities: HashMap<_, _> = self
+            .paths
+            .iter()
+            .map(|path| {
+                (
+                    crate::commands::comparison_path(Path::new(path)),
+                    path.clone(),
+                )
+            })
+            .collect();
+        self.roots = self
+            .roots
+            .into_iter()
+            .filter_map(|(path, root)| {
+                let display =
+                    identities.get(&crate::commands::comparison_path(Path::new(&path)))?;
+                (!root.is_empty()).then(|| (display.clone(), root))
+            })
+            .collect();
         Ok(self)
     }
 }
@@ -106,7 +124,7 @@ pub async fn remember_selected_files(
     if window.label() != "main" {
         return Err("Update the file selection from the main window.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         write_selection(
             &app.state::<SelectionStore>(),
             &selection_path(&app)?,
@@ -126,7 +144,7 @@ pub async fn restore_selected_files(
     if window.label() != "main" {
         return Err("Restore the file selection in the main window.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         restore_selection(&state, &selection_path(&app)?)
     })

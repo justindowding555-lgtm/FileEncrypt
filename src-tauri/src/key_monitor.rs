@@ -264,7 +264,7 @@ fn local_volume(_: &std::path::Path) -> Option<bool> {
 }
 
 #[cfg(windows)]
-fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+pub(crate) fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
     let normalize = |path: &std::path::Path| {
@@ -292,7 +292,7 @@ fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+pub(crate) fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
     left == right
 }
 

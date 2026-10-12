@@ -1,4 +1,4 @@
-const previewWindow = { generation: 0, sessionId: null, timer: null, closed: false, loading: false, frame: null, decoded: null, info: null, kind: null, scale: null };
+const previewWindow = { generation: 0, sessionId: null, timer: null, closed: false, loading: false, frame: null, decoded: null, info: null, kind: null, scale: null, controlSize: 1 };
 const previewElement = (id) => document.getElementById(id);
 const previewInvoke = (command, args) => window.__TAURI__.core.invoke(command, args);
 
@@ -57,7 +57,7 @@ function schedulePrivatePreviewCheck() {
   if (previewWindow.closed || !previewWindow.sessionId) return;
   previewWindow.timer = setTimeout(async () => {
     try {
-      await previewDeadline(previewInvoke("check_sandbox", { sessionId: previewWindow.sessionId }));
+      await previewDeadline(previewInvoke("check_sandbox_preview"));
       schedulePrivatePreviewCheck();
     } catch { closePrivatePreview(true); }
   }, 500);
@@ -80,6 +80,20 @@ function updatePrivatePreviewToolbar(info, kind = info.item.kind) {
 function sendPrivatePreviewZoom(detail) {
   if (previewWindow.closed || previewWindow.loading || previewWindow.kind !== "image") return;
   previewWindow.frame?.contentWindow?.postMessage({ channel: "fileencrypt-preview", type: "zoom", ...detail }, "*");
+}
+
+function resizePrivatePreview(value) {
+  if (!Number.isFinite(value) || value < 1 || value > 2 || previewWindow.closed) return;
+  previewWindow.controlSize = value;
+  previewElement("preview-control-size").value = String(value);
+  document.documentElement.style.fontSize = `${14 * value}px`;
+  if (previewWindow.kind !== "image") previewWindow.frame?.contentWindow?.postMessage({ channel: "fileencrypt-preview", type: "size", value }, "*");
+}
+
+function syncPrivatePreviewTheme() {
+  const theme = document.documentElement.dataset.theme;
+  if (theme !== "light" && theme !== "dark") return;
+  previewWindow.frame?.contentWindow?.postMessage({ channel: "fileencrypt-preview", type: "theme", theme }, "*");
 }
 
 function updatePrivatePreviewZoom(scale, fit) {
@@ -129,6 +143,7 @@ function handlePrivatePreviewMessage(event) {
   } else if (data.type === "close") closePrivatePreview();
   else if (data.type === "navigate" && (data.direction === -1 || data.direction === 1)) navigatePrivatePreview(data.direction);
   else if (data.type === "zoom" && previewWindow.kind === "image") updatePrivatePreviewZoom(data.scale, data.fit);
+  else if (data.type === "size" && previewWindow.kind !== "image") resizePrivatePreview(data.value);
 }
 
 function navigatePrivatePreview(direction) {
@@ -156,7 +171,7 @@ async function loadPrivatePreview(direction = 0) {
     updatePrivatePreviewToolbar(info);
     content = await previewInvoke("read_sandbox_preview");
     if (previewWindow.closed || generation !== previewWindow.generation) return;
-    await previewDeadline(previewInvoke("check_sandbox", { sessionId: info.sessionId, fresh: true }));
+    await previewDeadline(previewInvoke("check_sandbox_preview", { fresh: true }));
     if (previewWindow.closed || generation !== previewWindow.generation) return;
     updatePrivatePreviewToolbar(info, content.kind);
     const frame = createSandboxFrame(content, info.item.name);
@@ -171,7 +186,9 @@ async function loadPrivatePreview(direction = 0) {
     if (previewWindow.closed || generation !== previewWindow.generation) return;
     clearTimeout(previewWindow.decoded.timer);
     previewWindow.decoded = null;
-    await previewDeadline(previewInvoke("check_sandbox", { sessionId: info.sessionId, fresh: true }));
+    resizePrivatePreview(previewWindow.controlSize);
+    syncPrivatePreviewTheme();
+    await previewDeadline(previewInvoke("check_sandbox_preview", { fresh: true }));
     if (previewWindow.closed || generation !== previewWindow.generation) return;
     previewElement("preview-content").removeAttribute("aria-hidden");
     previewElement("preview-content").classList.remove("is-preparing");
@@ -209,13 +226,17 @@ async function initPrivatePreview() {
   previewElement("preview-previous-image").addEventListener("click", () => navigatePrivatePreview(-1));
   previewElement("preview-next-image").addEventListener("click", () => navigatePrivatePreview(1));
   window.addEventListener("message", handlePrivatePreviewMessage);
+  window.addEventListener("fileencrypt-theme-changed", syncPrivatePreviewTheme);
+  previewElement("preview-control-size").addEventListener("change", (event) => resizePrivatePreview(Number(event.target.value)));
   document.addEventListener("contextmenu", (event) => {
     if (previewWindow.kind === "image") event.preventDefault();
   }, true);
   // Wheel events inside the opaque frame are handled by its viewer. Cancel
   // browser zoom over the toolbar or loading/error screen as well.
   window.addEventListener("wheel", (event) => {
-    if (event.ctrlKey) event.preventDefault();
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    if (previewWindow.kind !== "image") resizePrivatePreview(Math.max(1, Math.min(2, previewWindow.controlSize + (event.deltaY > 0 ? -0.25 : 0.25))));
   }, { passive: false });
   previewElement("retry-private-preview").addEventListener("click", () => loadPrivatePreview());
   window.addEventListener("pagehide", () => { clearPrivatePreview(); void previewInvoke("cancel_sandbox_preview_read").catch(() => {}); });
@@ -223,7 +244,8 @@ async function initPrivatePreview() {
     if (event.key === "Escape") closePrivatePreview();
     else if (!event.altKey && (event.ctrlKey || event.metaKey) && ["+", "=", "-", "0"].includes(event.key)) {
       event.preventDefault();
-      if (event.key === "0") sendPrivatePreviewZoom({ value: "fit" });
+      if (previewWindow.kind !== "image") resizePrivatePreview(event.key === "0" ? 1 : Math.max(1, Math.min(2, previewWindow.controlSize + (event.key === "-" ? -0.25 : 0.25))));
+      else if (event.key === "0") sendPrivatePreviewZoom({ value: "fit" });
       else sendPrivatePreviewZoom({ direction: event.key === "-" ? -1 : 1 });
     }
     else if (!event.altKey && !event.ctrlKey && !event.metaKey && !["SELECT", "INPUT", "TEXTAREA"].includes(event.target?.tagName)) {

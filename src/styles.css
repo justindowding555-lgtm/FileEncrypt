@@ -4,6 +4,7 @@
   --panel: #ffffff;
   --inset: #f8f9fa;
   --line: #e3e5e8;
+  --control-line: #858b95;
   --text: #24272d;
   --muted: #686e78;
   --accent: #343b48;
@@ -11,7 +12,7 @@
   --accent-ink: #ffffff;
   --focus: #5d7cba;
   --success: #287451;
-  --warning: #ad790b;
+  --warning: #8a5f00;
   --danger: #a63d3d;
   --danger-bg: #fff2f2;
   --shadow: 0 12px 34px rgba(32, 38, 48, 0.045), 0 2px 6px rgba(32, 38, 48, 0.025);
@@ -28,6 +29,7 @@
   --panel: #1c1e21;
   --inset: #202326;
   --line: #34373c;
+  --control-line: #737b86;
   --text: #e9eaed;
   --muted: #a0a5af;
   --accent: #e1e5ec;
@@ -421,7 +423,7 @@ body.drag-over .selection-area {
 .file-verification { display: inline-flex; flex: none; width: 17px; height: 17px; color: var(--muted); }
 .file-verification svg { display: block; width: 100%; height: 100%; }
 .file-verification.is-verified { color: var(--success); }
-.file-verification.is-verified.is-partial { color: #aa7b30; }
+.file-verification.is-verified.is-partial, .file-verification.is-deferred, .file-verification.is-unavailable { color: var(--warning); }
 .file-verification.is-failed { color: var(--danger); }
 .file-verification.is-disconnected { color: var(--warning); }
 .file-verification.is-needsKey { color: var(--focus); }
@@ -776,12 +778,14 @@ footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: s
 #preview-content iframe { display: block; width: 100%; height: 100%; border: 0; background: var(--panel); }
 .private-preview-content:has(#preview-content.is-preparing:not([hidden])) .private-preview-message { position: absolute; inset: 0; z-index: 1; }
 #preview-content.is-preparing { visibility: hidden; pointer-events: none; }
-.preview-image-toolbar { display: flex; flex: none; align-items: center; gap: 16px; min-height: 56px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.preview-image-toolbar { display: flex; flex-wrap: wrap; flex: none; align-items: center; gap: 16px; min-height: 56px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.preview-size-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; padding: .5rem 1rem; border-bottom: 1px solid var(--line); }
+.preview-size-toolbar label, .preview-size-toolbar select { font-size: 1rem; }
 .preview-image-navigation, .preview-image-zoom { display: flex; align-items: center; gap: 6px; flex: none; }
-.preview-image-toolbar button { width: 32px; min-height: 32px; padding: 0; font-size: 1.3rem; font-weight: 400; }
+.preview-image-toolbar button { width: 2.3rem; min-height: 2.3rem; padding: 0; font-size: 1.3rem; font-weight: 400; }
 #preview-image-position { min-width: 44px; text-align: center; color: var(--muted); font-size: 0.75rem; }
 .preview-image-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 0.82rem; }
-.preview-image-zoom select { width: 124px; height: 32px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--inset); color: var(--text); font: inherit; font-size: 0.8rem; }
+.preview-image-zoom select { width: 8.9rem; height: 2.3rem; padding: 0 8px; border: 1px solid var(--control-line); border-radius: 8px; background: var(--inset); color: var(--text); font: inherit; font-size: 0.8rem; }
 @media (max-width: 600px) { .preview-image-name { display: none; } .preview-image-toolbar { justify-content: space-between; gap: 8px; } }
 .private-preview-message {
   --preview-blue: #426fc2;
@@ -815,6 +819,9 @@ footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: s
 .private-preview-message[data-state="error"] .private-preview-emblem { color: var(--warning); }
 .private-preview-message[data-state="locked"] .private-preview-emblem { color: var(--muted); }
 @keyframes private-preview-spin { to { transform: rotate(360deg); } }
+/* Editable fields need clearer boundaries than decorative panel dividers. */
+input[type="text"], input[type="password"], textarea, .explorer-search, .explorer-address { border-color: var(--control-line); }
+.explorer-search:focus-within { border-color: var(--focus); }
 @media (prefers-reduced-motion: reduce) { .private-preview-orbit::after { animation: none; } }
 @media (max-width: 420px), (max-height: 500px) {
   .private-preview-message { padding: 16px; }

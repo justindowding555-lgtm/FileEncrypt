@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "packages": [
+    {
+      "name": "glib",
+      "version": "0.18.5",
+      "archiveSha256": "233daaf6e83ae6a12a52055f568f9d7cf4671dabb78ff9560ab6da230ce00ee5",
+      "treeSha256": "29aaa7ebfcf63e51ab7b2a530129d3b2ee19447cbb09430e15c7546b3814eb83",
+      "tracking": "https://github.com/gtk-rs/gtk-rs-core/pull/1343",
+      "advisory": "RUSTSEC-2024-0429",
+      "edits": [
+        {
+          "glob": "src/variant_iter.rs",
+          "before": "let p: *mut libc::c_char = std::ptr::null_mut();",
+          "after": "let mut p: *mut libc::c_char = std::ptr::null_mut();",
+          "count": 1
+        },
+        {
+          "glob": "src/variant_iter.rs",
+          "before": "                &p,",
+          "after": "                &mut p,",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "glib-macros",
+      "version": "0.18.5",
+      "archiveSha256": "0bb0228f477c0900c880fd78c8759b95c7636dbd7842707f49e132378aa2acdc",
+      "treeSha256": "3e5050f079aa7d961fd0021c5892a64e95fd2d45041f623a86690dedcbc2c0f1",
+      "tracking": "https://docs.rs/manyhow/0.14.0/manyhow/",
+      "edits": [
+        {
+          "glob": "Cargo.toml",
+          "before": "[dependencies.proc-macro-error]\nversion = \"1.0\"",
+          "after": "[dependencies.manyhow]\nversion = \"=0.14.0\"\ndefault-features = false",
+          "count": 1
+        },
+        {
+          "glob": "src/lib.rs",
+          "before": "use proc_macro_error::proc_macro_error;",
+          "after": "mod macro_errors;",
+          "count": 1
+        },
+        {
+          "glob": "src/**/*.rs",
+          "before": "proc_macro_error::",
+          "after": "crate::macro_errors::",
+          "count": 13
+        }
+      ],
+      "macroEntries": 12,
+      "expressionEntries": [
+        "clone",
+        "closure",
+        "closure_local"
+      ]
+    },
+    {
+      "name": "gtk3-macros",
+      "version": "0.18.2",
+      "archiveSha256": "52ff3c5b21f14f0736fed6dcfc0bfb4225ebf5725f3c0209edeec181e4d73e9d",
+      "treeSha256": "b140fadd643da9d00b90d258f0ec00c35680ec424a029201b777ac92a561373d",
+      "tracking": "https://docs.rs/manyhow/0.14.0/manyhow/",
+      "edits": [
+        {
+          "glob": "Cargo.toml",
+          "before": "[dependencies.proc-macro-error]\nversion = \"1.0\"",
+          "after": "[dependencies.manyhow]\nversion = \"=0.14.0\"\ndefault-features = false",
+          "count": 1
+        },
+        {
+          "glob": "src/lib.rs",
+          "before": "use proc_macro_error::proc_macro_error;",
+          "after": "mod macro_errors;",
+          "count": 1
+        },
+        {
+          "glob": "src/**/*.rs",
+          "before": "proc_macro_error::",
+          "after": "crate::macro_errors::",
+          "count": 1
+        }
+      ],
+      "macroEntries": 1,
+      "expressionEntries": []
+    }
+  ]
+}

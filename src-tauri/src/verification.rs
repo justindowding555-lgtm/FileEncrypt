@@ -1,9 +1,10 @@
 //! Background authentication without outputs, deletion, or retained plaintext.
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::Manager;
@@ -31,6 +32,7 @@ pub struct VerificationResult {
 fn check(state: &AppState, revision: u64) -> io::Result<()> {
     if state.key_revision.load(Ordering::Acquire) != revision
         || state.emergency_locked.load(Ordering::Acquire)
+        || state.shutting_down.load(Ordering::Acquire)
         || state.running.load(Ordering::Acquire)
     {
         return Err(io::Error::new(
@@ -47,20 +49,47 @@ struct CheckedReader<'a> {
     file: &'a mut File,
     state: &'a AppState,
     revision: u64,
+    started: Instant,
 }
 impl Read for CheckedReader<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         check(self.state, self.revision)?;
+        if self.started.elapsed() > Duration::from_secs(2) {
+            return Err(crate::operation::cancelled(AUTO_BUDGET));
+        }
         self.file.read(bytes)
     }
 }
 impl Seek for CheckedReader<'_> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         check(self.state, self.revision)?;
+        if self.started.elapsed() > Duration::from_secs(2) {
+            return Err(crate::operation::cancelled(AUTO_BUDGET));
+        }
         self.file.seek(position)
     }
 }
 
+const AUTO_BUDGET: &str = "Automatic verification reached its 2-second/256-MiB work budget. Use Verify for a foreground check.";
+struct VerificationBudget<'a> {
+    state: &'a AppState,
+    revision: u64,
+    started: Instant,
+    remaining: u64,
+}
+impl Write for VerificationBudget<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        check(self.state, self.revision)?;
+        if self.started.elapsed() > Duration::from_secs(2) || bytes.len() as u64 > self.remaining {
+            return Err(crate::operation::cancelled(AUTO_BUDGET));
+        }
+        self.remaining -= bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 fn authenticate(
     state: &AppState,
     key: &[u8; 32],
@@ -69,10 +98,18 @@ fn authenticate(
 ) -> Result<(usize, bool, Option<String>), crypto::CryptoError> {
     check(state, revision)?;
     let mut source = Source::open(path, false)?;
+    let started = Instant::now();
+    let mut budget = VerificationBudget {
+        state,
+        revision,
+        started,
+        remaining: 256 * 1024 * 1024,
+    };
     let mut reader = BufReader::new(CheckedReader {
         file: &mut source.file,
         state,
         revision,
+        started,
     });
     let result = if path
         .extension()
@@ -88,11 +125,11 @@ fn authenticate(
         for entry in &entries {
             check(state, revision)?;
             let mut member = archive_read::entry_reader(&mut reader, entry, None)?;
-            crypto::verify_named_reader(key, &mut member)?;
+            crypto::verify_named_reader_with_sink(key, &mut member, &mut budget)?;
         }
         (entries.len(), info.complete, info.name)
     } else {
-        let name = crypto::verify_reader(key, path, &mut reader, &mut io::sink())?;
+        let name = crypto::verify_reader(key, path, &mut reader, &mut budget)?;
         (1, true, Some(name))
     };
     drop(reader);
@@ -118,6 +155,8 @@ fn verify(state: &AppState, revision: u64, paths: Vec<String>) -> Vec<Verificati
                 else { format!("All {count} files and the ZIP file list authenticated with the loaded key.") }
             } else { format!("All {count} entries authenticated. This older ZIP's complete file list cannot be authenticated.") }, count, complete, name),
             _ if key.is_none() || check(state, revision).is_err() => ("pending", "Waiting to verify with the loaded key.".into(), 0, false, None),
+            Some(Err(crypto::CryptoError::Io(error))) if error.to_string() == AUTO_BUDGET => ("deferred", AUTO_BUDGET.into(), 0, false, None),
+            Some(Err(crypto::CryptoError::Io(error))) if error.kind() == io::ErrorKind::WouldBlock => ("pending", "Verification paused for another operation.".into(), 0, false, None),
             Some(Err(error)) => ("failed", error.to_string(), 0, false, None),
             None => unreachable!(),
         };
@@ -135,7 +174,7 @@ pub async fn verify_selected_files(
     if window.label() != "main" || paths.is_empty() || paths.len() > 32 {
         return Err("Verify between 1 and 32 selected files from the main window.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::operation::spawn_blocking(app.clone(), move || {
         let verifier = app.state::<VerificationState>();
         let _work = lock(&verifier.work);
         verify(&app.state::<AppState>(), key_revision, paths)
@@ -147,6 +186,26 @@ pub async fn verify_selected_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decoded_verification_budget_stops_expansion_and_obeys_foreground_preemption() {
+        let state = AppState::default();
+        let mut budget = VerificationBudget {
+            state: &state,
+            revision: 0,
+            started: Instant::now(),
+            remaining: 3,
+        };
+        budget.write_all(b"abc").unwrap();
+        assert_eq!(budget.write_all(b"d").unwrap_err().to_string(), AUTO_BUDGET);
+        budget.remaining = 10;
+        state.running.store(true, Ordering::Release);
+        assert_eq!(
+            budget.write_all(b"x").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(budget.remaining, 10);
+    }
+
     use crate::{archive, crypto::JobOptions, test_support::TestDir};
     use std::fs;
     use zeroize::Zeroizing;
@@ -268,6 +327,7 @@ mod tests {
             file: &mut file,
             state: &state,
             revision: 2,
+            started: Instant::now(),
         };
         assert_eq!(reader.read(&mut [0; 4]).unwrap(), 4);
         state.running.store(true, Ordering::Release);

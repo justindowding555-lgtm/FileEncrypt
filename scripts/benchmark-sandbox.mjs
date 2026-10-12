@@ -19,12 +19,14 @@ const expected = files.map((item) => item.name).sort(new Intl.Collator(undefined
   numeric: true, sensitivity: "base",
 }).compare);
 
-function measure(label, source) {
+export function measure(label, sources) {
   const context = vm.createContext({
     document: { readyState: "loading", addEventListener() {} },
     window: {}, files,
   });
-  vm.runInContext(source, context);
+  // Every support file comes from the same tree as main.js. Never combine a
+  // historical entry point with today's picker or catalog implementation.
+  for (const [filename, source] of sources) vm.runInContext(source, context, { filename, timeout: 5000 });
   vm.runInContext("sandbox.items=files; indexSandboxFiles()", context);
   const actual = Array.from(vm.runInContext("sandboxVisibleEntries().map(item=>item.label)", context));
   assert.equal(actual.length, expected.length);
@@ -40,9 +42,10 @@ function measure(label, source) {
     const times = [];
     for (let sample = 0; sample < 7; sample++) {
       const start = performance.now();
-      const entries = vm.runInContext(code, context);
+      const entries = vm.runInContext(code, context, { timeout: 5000 });
       times.push(performance.now() - start);
       assert.equal(entries.length, files.length);
+      assert.ok(Array.from(entries).every((entry, index) => entry.label === expected[index]), "Numeric sort/filter order changed");
     }
     times.sort((a, b) => a - b);
     results.push({ version: label, workload, medianMs: Number(times[3].toFixed(3)) });
@@ -50,12 +53,29 @@ function measure(label, source) {
   return results;
 }
 
-const results = [];
-if (args.length) {
-  const baseline = execFileSync("git", ["show", `${args[1]}:src/main.js`], {
-    cwd: root, encoding: "utf8", maxBuffer: 2 * 1024 * 1024,
-  });
-  results.push(...measure(args[1], baseline));
+export function loadSources(ref) {
+  const read = (path) => ref ? execFileSync("git", ["show", `${ref}:${path}`], {
+    cwd: root, encoding: "utf8", maxBuffer: 2 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+  }) : fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+  try {
+    const main = read("src/main.js");
+    const sources = [];
+    if (/\bcreateFilePicker\s*\(/.test(main)) sources.push(["file-picker.js", read("src/file-picker.js")]);
+    sources.push(["main.js", main]);
+    return sources;
+  } catch (error) {
+    throw new Error(`Unsupported benchmark baseline ${ref ?? "working tree"}: cannot load its matching source files`, { cause: error });
+  }
 }
-results.push(...measure("Working tree", fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8")));
-console.log(JSON.stringify({ files: files.length, samples: 7, runtime: process.version, results }, null, 2));
+
+export function runBenchmark(ref) {
+  const results = [];
+  if (ref) {
+    try { results.push(...measure(ref, loadSources(ref))); }
+    catch (error) { throw new Error(`Unsupported benchmark baseline ${ref}: expected the sandbox catalog contract (indexSandboxFiles/sandboxVisibleEntries and matching support files)`, { cause: error }); }
+  }
+  results.push(...measure("Working tree", loadSources()));
+  return { files: files.length, samples: 7, runtime: process.version, results };
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) console.log(JSON.stringify(runBenchmark(args[1]), null, 2));

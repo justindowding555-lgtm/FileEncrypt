@@ -18,6 +18,7 @@ use crate::file_picker::{
 use crate::folder_notifications::{NotificationDebouncer, NotificationSender};
 
 const MAX_CACHED_FOLDERS: usize = 10_000;
+// Count both recursive trees and shallow parents against the native handle cap.
 const MAX_WATCHED_ROOTS: usize = 32;
 const MAX_SAVED_BYTES: u64 = 16 * 1024 * 1024;
 // Native events can be lost without an error on some filesystems. Old results
@@ -74,6 +75,8 @@ type ChangeListener = Arc<dyn Fn(Changes) + Send + Sync>;
 struct WatchState {
     watcher: Option<RecommendedWatcher>,
     epoch: u64,
+    recursive: BTreeMap<PathBuf, PathBuf>,
+    parents: BTreeMap<PathBuf, PathBuf>,
 }
 
 #[derive(Default)]
@@ -196,6 +199,48 @@ fn new_watcher(
     )
 }
 
+type WatchLayout = BTreeMap<PathBuf, (PathBuf, bool)>;
+
+fn watch_layout(roots: &[(PathBuf, PathBuf)]) -> WatchLayout {
+    let mut layout: WatchLayout = roots
+        .iter()
+        .map(|(key, actual)| (key.clone(), (actual.clone(), true)))
+        .collect();
+    for (_, actual) in roots {
+        if let Some(parent) = actual.parent() {
+            let key = normalized(parent);
+            // A recursive ancestor already covers this parent. In particular,
+            // never retain a shallow registration for a promoted tree root.
+            if roots.iter().any(|(root, _)| key.starts_with(root)) {
+                continue;
+            }
+            layout.entry(key).or_insert((parent.to_path_buf(), false));
+        }
+    }
+    layout
+}
+
+fn bounded_watch_plan(existing: Vec<(PathBuf, PathBuf)>, root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let key = normalized(root);
+    let mut roots: Vec<_> = existing
+        .into_iter()
+        .filter(|(child, _)| !child.starts_with(&key))
+        .collect();
+    roots.push((key, root.to_path_buf()));
+    while watch_layout(&roots).len() > MAX_WATCHED_ROOTS {
+        roots.remove(0);
+    }
+    roots
+}
+
+fn obsolete_watches(previous: &WatchLayout, desired: &WatchLayout) -> Vec<PathBuf> {
+    previous
+        .iter()
+        .filter(|(key, (_, recursive))| desired.get(*key).is_none_or(|(_, mode)| mode != recursive))
+        .map(|(_, (actual, _))| actual.clone())
+        .collect()
+}
+
 impl FolderIndex {
     fn watch(&self, root: &Path) -> bool {
         let key = normalized(root);
@@ -203,15 +248,14 @@ impl FolderIndex {
         let epoch = lock(&self.index).watch_epoch;
         if watch.epoch != epoch {
             watch.watcher = None;
+            watch.parents.clear();
+            watch.recursive.clear();
             watch.epoch = epoch;
         }
         {
             let index = lock(&self.index);
             if index.roots.iter().any(|parent| key.starts_with(parent)) {
                 return true;
-            }
-            if index.roots.len() >= MAX_WATCHED_ROOTS {
-                return false;
             }
         }
         if watch.watcher.is_none() {
@@ -234,18 +278,90 @@ impl FolderIndex {
             )
             .ok();
         }
-        let Some(watcher) = &mut watch.watcher else {
-            return false;
-        };
-        if watcher.watch(root, RecursiveMode::Recursive).is_err() {
-            return false;
-        }
+        let existing = lock(&self.index)
+            .roots
+            .iter()
+            .filter_map(|key| {
+                watch
+                    .recursive
+                    .get(key)
+                    .map(|actual| (key.clone(), actual.clone()))
+            })
+            .collect();
+        let roots = bounded_watch_plan(existing, root);
+        let mut desired = watch_layout(&roots);
+        let previous: WatchLayout = watch
+            .parents
+            .iter()
+            .map(|(key, actual)| (key.clone(), (actual.clone(), false)))
+            .chain(
+                watch
+                    .recursive
+                    .iter()
+                    .map(|(key, actual)| (key.clone(), (actual.clone(), true))),
+            )
+            .collect();
+        let applied = (|| -> notify::Result<()> {
+            let watcher = watch
+                .watcher
+                .as_mut()
+                .ok_or_else(|| notify::Error::generic("Watcher unavailable"))?;
+            // Remove obsolete registrations before additions, using exactly the
+            // raw path registered with notify (including Windows long prefixes).
+            for actual in obsolete_watches(&previous, &desired) {
+                watcher.unwatch(&actual)?;
+            }
+            for (key, (actual, recursive)) in &mut desired {
+                if let Some((registered, mode)) =
+                    previous.get(key).filter(|(_, mode)| mode == recursive)
+                {
+                    actual.clone_from(registered);
+                    debug_assert_eq!(mode, recursive);
+                } else {
+                    watcher.watch(
+                        actual,
+                        if *recursive {
+                            RecursiveMode::Recursive
+                        } else {
+                            RecursiveMode::NonRecursive
+                        },
+                    )?;
+                }
+            }
+            Ok(())
+        })();
         let mut index = lock(&self.index);
-        // An error during watch setup must not establish trusted coverage.
-        if index.watch_epoch != epoch {
+        if applied.is_err() || index.watch_epoch != epoch {
+            // Dropping the watcher also clears any registrations created before
+            // a failed promotion; no incomplete coverage can be trusted.
+            watch.watcher = None;
+            watch.parents.clear();
+            watch.recursive.clear();
+            index.roots.clear();
+            index.revision = index.revision.wrapping_add(1);
+            for entry in index.entries.values_mut() {
+                entry.checked = None;
+            }
             return false;
         }
-        index.roots.push(key);
+        let retained: Vec<_> = roots.iter().map(|(key, _)| key.clone()).collect();
+        if index.roots.iter().any(|key| !retained.contains(key)) {
+            index.revision = index.revision.wrapping_add(1);
+            for entry in index.entries.values_mut() {
+                entry.checked = None;
+            }
+        }
+        index.roots = retained;
+        watch.recursive = desired
+            .iter()
+            .filter(|(_, (_, mode))| *mode)
+            .map(|(key, (actual, _))| (key.clone(), actual.clone()))
+            .collect();
+        watch.parents = desired
+            .into_iter()
+            .filter(|(_, (_, mode))| !mode)
+            .map(|(key, (actual, _))| (key, actual))
+            .collect();
         true
     }
 
@@ -308,7 +424,7 @@ impl FolderIndex {
         };
         // Watch the parent as well as descendants so folder moves/deletion are
         // observed. Install the watch before scanning to close the startup gap.
-        let monitored = self.watch(actual.parent().unwrap_or(&actual));
+        let monitored = self.watch(&actual);
         let key = normalized(&actual);
         let metadata = metadata.unwrap();
         let signature = FolderStamp {
@@ -477,7 +593,12 @@ impl FolderIndex {
     }
 
     pub fn stop(&self) {
-        lock(&self.watcher).watcher = None;
+        {
+            let mut watch = lock(&self.watcher);
+            watch.watcher = None;
+            watch.parents.clear();
+            watch.recursive.clear();
+        }
         let notifications = lock(&self.notifications).take();
         drop(notifications);
         *lock(&self.listener) = None;
@@ -494,6 +615,52 @@ mod tests {
     use crate::{crypto::JobOptions, test_support::TestDir};
     use notify::event::{DataChange, ModifyKind};
     use std::cell::Cell;
+
+    #[test]
+    fn shallow_parent_promotion_retains_recursive_registration_and_actual_paths() {
+        let base = std::env::temp_dir().join("FileEncrypt-Watch-Promotion");
+        let child = base.join("Nested");
+        let roots = vec![(normalized(&child), child.clone())];
+        let previous = watch_layout(&roots);
+        assert!(!previous[&normalized(&base)].1);
+        let promoted = bounded_watch_plan(roots, &base);
+        let desired = watch_layout(&promoted);
+        assert!(desired[&normalized(&base)].1);
+        let removals = obsolete_watches(&previous, &desired);
+        assert!(removals.contains(&base));
+        assert!(removals.contains(&child));
+        // Once promoted, parent pruning must never unwatch the recursive root.
+        assert!(obsolete_watches(&desired, &watch_layout(&promoted)).is_empty());
+        assert_eq!(desired[&normalized(&base)].0, base);
+    }
+
+    #[test]
+    fn recursive_and_shallow_native_registrations_share_one_bounded_budget() {
+        let base = std::env::temp_dir().join("FileEncrypt-Watch-Budget");
+        let mut roots = Vec::new();
+        for number in 0..100 {
+            let root = base.join(format!("Parent-{number}")).join("Indexed");
+            roots = bounded_watch_plan(roots, &root);
+            let layout = watch_layout(&roots);
+            assert!(layout.len() <= MAX_WATCHED_ROOTS);
+            assert_eq!(roots.last().unwrap().1, root);
+            assert_eq!(
+                layout.values().filter(|(_, recursive)| *recursive).count(),
+                roots.len()
+            );
+        }
+        assert_eq!(roots.len(), MAX_WATCHED_ROOTS / 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn obsolete_windows_watches_use_the_exact_registered_long_path() {
+        let actual = PathBuf::from(r"\\?\C:\FileEncrypt\MixedCase\Tree");
+        let key = normalized(&actual);
+        assert_ne!(key, actual);
+        let previous = BTreeMap::from([(key, (actual.clone(), true))]);
+        assert_eq!(obsolete_watches(&previous, &BTreeMap::new()), vec![actual]);
+    }
 
     fn changed(path: &Path) -> Event {
         Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
@@ -896,14 +1063,15 @@ mod tests {
         scan(&index, &folder, &count);
         assert_eq!(count.get(), 4);
         index.stop();
-        // Simulate a platform unable to add more watches. Such results may be
-        // shown for this scan, but must never become a trusted negative cache.
+        // Full stale coverage is evicted before a new root is installed.
+        // The newly watched root can be trusted without growing the limit.
         lock(&index.index).roots = (0..MAX_WATCHED_ROOTS)
             .map(|n| dir.0.join(format!("other-{n}")))
             .collect();
         scan(&index, &folder, &count);
         scan(&index, &folder, &count);
-        assert_eq!(count.get(), 6);
+        assert_eq!(count.get(), 5);
+        assert!(lock(&index.index).roots.len() <= MAX_WATCHED_ROOTS);
     }
 
     #[test]

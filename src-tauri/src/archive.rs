@@ -164,6 +164,10 @@ pub fn encrypt_to_zip_with_progress(
     if inputs.len() > 10_000 {
         return Err(CryptoError::NotAFile("select at most 10,000 files".into()));
     }
+    let delete_supported = options.remove_original && cfg!(windows);
+    if delete_supported && inputs.len() > 512 {
+        return Err(CryptoError::NotAFile("Bundles with original deletion are limited to 512 pinned source handles. Turn off deletion or split the selection.".into()));
+    }
     let archive = destination(first, options)?;
     let mut seen = HashSet::with_capacity(inputs.len());
     for input in inputs {
@@ -192,19 +196,15 @@ pub fn encrypt_to_zip_with_progress(
     // modified or replaced in the interval between encrypting it and removing it.
     let mut held = Vec::new();
     let bundle = binding(inputs.len());
-    let published = publication::write_with_receipt(
-        &archive,
-        false,
-        progress,
-        options.remove_original,
-        |writer| {
+    let published =
+        publication::write_with_receipt(&archive, false, progress, delete_supported, |writer| {
             let mut zip = ZipWriter::new(writer);
             for (index, input) in inputs.iter().enumerate() {
                 check(progress)?;
                 if let Some(on_entry) = on_entry {
                     on_entry(index, input);
                 }
-                let source = Source::open(input, options.remove_original)?;
+                let source = Source::open(input, delete_supported)?;
                 let name = crypto::opaque_file_name().to_string_lossy().into_owned();
                 zip.entry(&name, |sink| {
                     crypto::encrypt_bundle_reader(
@@ -217,7 +217,7 @@ pub fn encrypt_to_zip_with_progress(
                         progress,
                     )
                 })?;
-                if options.remove_original {
+                if delete_supported {
                     held.push(source);
                 }
             }
@@ -230,16 +230,15 @@ pub fn encrypt_to_zip_with_progress(
             }
             zip.finish(key, bundle, Some(&display_name))?;
             check(progress)
-        },
-    )?;
-    let removals = if options.remove_original {
+        })?;
+    let removals = if delete_supported {
         held.into_iter()
             .map(|source| deletion::remove(source, std::slice::from_ref(&published), progress))
             .collect()
     } else {
         inputs
             .iter()
-            .map(|path| Removal::not_requested(path))
+            .map(|path| if options.remove_original { Removal::retained(path, "Originals are retained on this platform because mandatory file protection is unavailable.") } else { Removal::not_requested(path) })
             .collect()
     };
     Ok(ArchiveOutcome {
@@ -1062,7 +1061,7 @@ mod tests {
         );
     }
     #[test]
-    fn originals_cannot_change_between_entry_encryption_and_publication() {
+    fn changes_after_entry_encryption_cannot_delete_the_changed_original() {
         let dir = TestDir::new();
         let input = dir.0.join("source.txt");
         fs::write(&input, b"original").unwrap();
@@ -1088,8 +1087,35 @@ mod tests {
             Some(&on_entry),
         );
         if changed.load(std::sync::atomic::Ordering::Relaxed) {
-            assert!(result.is_err());
-            assert_eq!(fs::read(input).unwrap(), b"changed after encryption");
+            assert_eq!(fs::read(&input).unwrap(), b"changed after encryption");
+            if cfg!(windows) {
+                assert!(result.is_err());
+            } else {
+                // Unix releases each source after its checked snapshot is read.
+                // It never deletes originals, including later modified files.
+                let outcome = result.unwrap();
+                assert_eq!(outcome.removals.len(), 1);
+                assert_eq!(
+                    outcome.removals[0].info.state,
+                    crate::deletion::DeletionState::Retained
+                );
+                let extracted = dir.0.join("extracted.fenc");
+                let members = archive_read::entries(&outcome.path).unwrap();
+                assert_eq!(members.len(), 1);
+                archive_read::extract_entry(&outcome.path, &members[0], &extracted, None).unwrap();
+                let restored = crypto::decrypt_file(
+                    &[1; 32],
+                    &extracted,
+                    &JobOptions {
+                        overwrite: false,
+                        remove_original: false,
+                        key_file: None,
+                        output_dir: Some(dir.0.join("restored")),
+                    },
+                )
+                .unwrap();
+                assert_eq!(fs::read(restored).unwrap(), b"original");
+            }
         } else {
             assert!(result.is_ok());
             assert_eq!(input.exists(), !cfg!(windows));

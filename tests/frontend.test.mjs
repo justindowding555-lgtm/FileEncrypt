@@ -4,15 +4,17 @@ import fs from "node:fs";
 import vm from "node:vm";
 import { createHash } from "node:crypto";
 
-function fixture(invoke, script = "main", automaticVerification = false, automaticDecode = true) {
+function fixture(invoke, script = "main", automaticVerification = false, automaticDecode = true, explicitArchiveClassification = false) {
   let created = 0;
   let nextTimer = 0;
   const timers = new Map();
   const refs = new Map();
+  const markup = fs.readFileSync(new URL(`../src/${script === "main" ? "index.html" : "sandbox-preview.html"}`, import.meta.url), "utf8");
+  const markupIds = new Set([...markup.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
   const events = new Map();
   const resizeObservers = [];
   function element(fragment = false) {
-    return { fragment, children: [], handlers: new Map(), attributes: new Map(), value: "", checked: false, style: {}, offsetWidth: 220, offsetHeight: 120,
+    const item = { fragment, children: [], handlers: new Map(), attributes: new Map(), value: "", checked: false, style: {}, offsetWidth: 220, offsetHeight: 120,
       classList: { toggle() {}, add() {}, remove() {} },
       append(...items) { for (const item of items) {
         this.children.push(...(item.fragment ? item.children : [item]));
@@ -23,38 +25,56 @@ function fixture(invoke, script = "main", automaticVerification = false, automat
       } },
       replaceChildren(...items) { this.children = []; this.append(...items); },
       setAttribute(name, value) { this.attributes.set(name, value); }, removeAttribute(name) { this.attributes.delete(name); },
-      addEventListener(name, callback) { this.handlers.set(name, callback); }, focus() { document.activeElement = this; },
+      addEventListener(name, callback) { this.handlers.set(name, callback); }, focus() { if (!this.disabled) document.activeElement = this; },
       getBoundingClientRect() { return { left: 0, top: 0, right: 1100, bottom: 780 }; },
       contains(target) { return this === target || this.children.some((child) => child.contains?.(target)); },
       showModal() { this.open = true; }, close() { this.open = false; this.handlers.get("close")?.(); },
     };
+    Object.defineProperty(item, "id", { get() { return this.elementId; }, set(value) { this.elementId = value; refs.set(value, this); } });
+    return item;
   }
-  const document = { readyState: "loading", addEventListener() {}, defaultView: {
+  const documentHandlers = new Map(), windowHandlers = new Map();
+  const document = { readyState: "loading", documentElement: { dataset: { theme: "light" }, style: {} }, addEventListener(name, callback) { documentHandlers.set(name, callback); }, defaultView: {
     getComputedStyle(target) { return { paddingTop: target.paddingTop || "0px", paddingBottom: target.paddingBottom || "0px", getPropertyValue() { return ""; } }; },
     ResizeObserver: class { constructor(callback) { this.callback = callback; resizeObservers.push(this); } observe(target) { this.target = target; } },
   },
-    getElementById(id) { if (!refs.has(id)) refs.set(id, element()); return refs.get(id); },
-    createElement(tag) { created++; const item = element(); if (tag === "iframe") item.contentWindow = { messages: [], postMessage(data) { this.messages.push(data); } }; return item; }, createDocumentFragment() { return element(true); },
+    getElementById(id) {
+      if (!refs.has(id)) {
+        assert.ok(markupIds.has(id), `Missing real HTML target: #${id}`);
+        refs.set(id, element());
+      }
+      return refs.get(id);
+    },
+    createElement(tag) { created++; const item = element(); item.tagName = tag.toUpperCase(); if (tag === "iframe") item.contentWindow = { messages: [], postMessage(data) { this.messages.push(data); } }; return item; }, createDocumentFragment() { return element(true); },
   };
-  const context = vm.createContext({ document, atob, TextDecoder, Error, window: { addEventListener() {}, __TAURI__: {
+  const context = vm.createContext({ document, atob, TextDecoder, Error, window: { addEventListener(name, callback) { windowHandlers.set(name, callback); }, __TAURI__: {
     core: { invoke(command, args) {
+      if (command === "classify_file_picker_archives" && script === "main" && !explicitArchiveClassification && !refs.get("picker-dialog")?.open) {
+        return Promise.resolve(args.paths.map((input) => ({ input, state: "recognized", encrypted: true })));
+      }
       if (command === "verify_selected_files" && !automaticVerification) {
         return Promise.resolve(args.paths.map((input) => ({ input, state: "verified", complete: true, entryCount: 1 })));
       }
       return invoke?.(command, args);
     } }, event: { async listen(name, callback) { events.set(name, callback); } },
   } },
-    setTimeout(callback, delay) { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
+    setTimeout(callback, delay) { const id = ++nextTimer; if (delay === 16) { queueMicrotask(callback); return id; } timers.set(id, { callback, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
   });
   for (const file of ["explorer-icons.js", "sandbox-viewer.js", "sandbox-hashes.generated.js", "sandbox-content.js", "file-picker.js", `${script}.js`]) {
     vm.runInContext(fs.readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"), context);
   }
-  return { context, refs, timers, events, resize: () => resizeObservers.forEach((observer) => observer.callback()), count: () => created, evaluate: (code) => vm.runInContext(code, context),
+  return { context, refs, timers, events, documentHandlers, windowHandlers, resize: () => resizeObservers.forEach((observer) => observer.callback()), count: () => created, evaluate: (code) => vm.runInContext(code, context),
     fireTimer() {
       const [id, timer] = timers.entries().next().value;
       timers.delete(id);
       return timer.callback();
+    },
+    fireDelay(delay) {
+      const entry = [...timers].find(([, timer]) => timer.delay === delay);
+      if (!entry) return;
+      timers.delete(entry[0]);
+      return entry[1].callback();
     },
   };
 }
@@ -66,7 +86,7 @@ test("added encrypted files and folder ZIPs verify with an icon before the filen
     calls.push({ command, args });
     return new Promise((resolve) => { finish = resolve; });
   }, "main", true);
-  ui.evaluate('state.keyLoaded=true; state.keyRevision=1; fileVerification.ready=true; renderResults([{input:"earlier.txt",ok:true,message:"Encrypted"}]); addSelectedFiles({paths:["C:/folder/one.fenc","C:/folder/bundle.zip","C:/folder/plain.txt"],roots:{"C:/folder/one.fenc":"C:/folder"}})');
+  ui.evaluate('state.keyLoaded=true; state.keyRevision=1; fileVerification.ready=true; state.archiveClasses.set(pathIdentity("C:/folder/bundle.zip"),{state:"recognized"}); renderResults([{input:"earlier.txt",ok:true,message:"Encrypted"}]); addSelectedFiles({paths:["C:/folder/one.fenc","C:/folder/bundle.zip","C:/folder/plain.txt"],roots:{"C:/folder/one.fenc":"C:/folder"}})');
   assert.equal(calls.length, 1);
   assert.equal(calls[0].command, "verify_selected_files");
   assert.equal(JSON.stringify(calls[0].args), '{"paths":["C:/folder/one.fenc","C:/folder/bundle.zip"],"keyRevision":1}');
@@ -93,7 +113,7 @@ test("added encrypted files and folder ZIPs verify with an icon before the filen
   assert.equal(rows[1].children[0].children[0].children[1].textContent, "Photos.zip");
   assert.equal(rows[1].children[0].children[0].children[1].title, "Photos.zip · C:/folder/bundle.zip");
   assert.equal(ui.refs.get("result-summary").textContent, "1 succeeded, 0 failed");
-  assert.equal(ui.refs.has("verify"), false);
+  assert.equal(ui.refs.get("verify").disabled, false);
   assert.doesNotMatch(fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8"), /Expected result/);
 });
 
@@ -308,8 +328,8 @@ test("removing a file on a later page updates the correct selection", () => {
   ui.refs.get("file-pages").children[2].handlers.get("click")();
   const remove = ui.refs.get("file-list").children[0].children[1];
   remove.handlers.get("click")();
-  assert.equal(ui.evaluate('state.fileSet.has("C:/folder/100.txt")'), false);
-  assert.equal(ui.evaluate('state.fileSet.has("C:/folder/0.txt")'), true);
+  assert.equal(ui.evaluate('state.fileSet.has(pathIdentity("C:/folder/100.txt"))'), false);
+  assert.equal(ui.evaluate('state.fileSet.has(pathIdentity("C:/folder/0.txt"))'), true);
   assert.equal(ui.evaluate("state.files.length"), 249);
 });
 
@@ -569,7 +589,7 @@ test("disconnected selection remains editable while a cancelled operation is win
   await settle();
   await ui.refs.get("picker-system").handlers.get("click")();
   await picking;
-  assert.equal(ui.evaluate('state.fileSet.has("C:/new.fenc")'), true);
+  assert.equal(ui.evaluate('state.fileSet.has(pathIdentity("C:/new.fenc"))'), true);
   assert.equal(ui.evaluate("state.busy"), true, "editing the selection must not unlock the pending operation");
   assert.match(ui.refs.get("file-list").children[0].children[0].children[0].children[0].className, /is-disconnected/);
 });
@@ -580,6 +600,86 @@ const pickerDirectory = (path, entries, parent = "C:/") => ({ path, parent, entr
 const pickerEntry = (path, options = {}) => ({ path, name: path.split("/").at(-1), folder: false,
   encrypted: /\.fenc$/i.test(path), archive: /\.zip$/i.test(path), selectable: true, ...options });
 const pickerButton = (ui, path) => ui.refs.get("picker-list").children.map((row) => row.children[0]).find((button) => button.pickerPath === path);
+
+test("bulk picker selection spans the filtered listing, skips blocked entries, and respects the combined limit", async () => {
+  let accepted;
+  const entries = [pickerEntry("c:/existing/0.txt"), pickerEntry("C:/vault/folder", { folder: true }),
+    pickerEntry("C:/vault/blocked.txt", { selectable: false }),
+    ...Array.from({ length: 100 }, (_, n) => pickerEntry(`C:/vault/file-${n}.txt`))];
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", entries);
+    if (command === "expand_dropped_paths") { accepted = [...args.paths]; return { paths: args.paths, roots: {} }; }
+  });
+  ui.evaluate('state.files=Array.from({length:9998},(_,i)=>`C:/existing/${i}.txt`); filePicker.init(); filePicker.open("files")');
+  await settle();
+  ui.refs.get("picker-select-visible").handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "3 files selected");
+  assert.match(ui.refs.get("picker-status").textContent, /limited to 10,000 files in total/);
+  await ui.refs.get("picker-accept").handlers.get("click")();
+  assert.equal(accepted.length, 3);
+  assert.equal(accepted.includes("c:/existing/0.txt"), true, "An already added alias does not consume remaining capacity");
+  assert.equal(accepted.includes("C:/vault/blocked.txt"), false);
+  assert.equal(accepted.includes("C:/vault/folder"), false);
+  ui.context.accepted = accepted;
+  assert.equal(ui.evaluate("new Set([...state.files,...accepted].map(pathIdentity)).size"), 10000);
+
+  const all = fixture(async (command) => command === "browse_file_picker" ? pickerDirectory("C:/vault", entries) : undefined);
+  all.evaluate('filePicker.init(); filePicker.open("files")');
+  await settle();
+  const rendered = all.refs.get("picker-list").children.length;
+  all.refs.get("picker-search").value = "file-";
+  all.refs.get("picker-search").handlers.get("input")(); all.fireDelay(120);
+  all.refs.get("picker-select-visible").handlers.get("click")();
+  assert.equal(all.refs.get("picker-selection").textContent, "100 files selected", "Bulk selection includes matches outside the virtual viewport");
+  assert.ok(rendered < 100);
+  all.evaluate('state.busy=true; state.keyLoaded=true; filePicker.applyActivity()');
+  assert.equal(all.refs.get("picker-clear").disabled, true);
+  assert.equal(all.refs.get("picker-select-visible").disabled, true);
+  all.refs.get("picker-clear").handlers.get("click")();
+  assert.equal(all.refs.get("picker-selection").textContent, "100 files selected");
+  all.evaluate('state.busy=false; filePicker.applyActivity()');
+  all.refs.get("picker-clear").handlers.get("click")();
+  assert.equal(all.refs.get("picker-selection").textContent, "0 files selected");
+});
+
+test("Shift picker ranges follow current sort and filter identities while retaining other folders", async () => {
+  let accepted;
+  const outside = "C:/elsewhere/keep.txt", first = "C:/range/alpha-1.txt", last = "C:/range/alpha-3.txt";
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return args.path === "C:/range" ? pickerDirectory("C:/range", [
+      pickerEntry(first), pickerEntry("C:/range/alpha-2.txt", { selectable: false }), pickerEntry(last), pickerEntry("C:/range/beta.txt"),
+    ]) : pickerDirectory("C:/elsewhere", [pickerEntry(outside)]);
+    if (command === "expand_dropped_paths") { accepted = [...args.paths]; return { paths: args.paths, roots: {} }; }
+  });
+  ui.evaluate('filePicker.init(); filePicker.open("files")');
+  await settle();
+  pickerButton(ui, outside).handlers.get("click")();
+  ui.refs.get("picker-path").value = "C:/range";
+  await ui.refs.get("picker-go").handlers.get("click")();
+  ui.refs.get("picker-search").value = "alpha";
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
+  ui.refs.get("picker-sort").value = "name-desc";
+  ui.refs.get("picker-sort").handlers.get("change")();
+  pickerButton(ui, last).handlers.get("click")();
+  ui.refs.get("picker-sort").value = "name";
+  ui.refs.get("picker-sort").handlers.get("change")();
+  pickerButton(ui, first).handlers.get("click")({ shiftKey: true });
+  assert.equal(ui.refs.get("picker-selection").textContent, "3 files selected");
+  assert.equal(pickerButton(ui, "C:/range/alpha-2.txt").attributes.get("aria-pressed"), "false");
+  assert.equal(pickerButton(ui, "C:/range/beta.txt"), undefined);
+  await ui.refs.get("picker-accept").handlers.get("click")();
+  assert.deepEqual(accepted, [outside, last, first]);
+
+  ui.evaluate('filePicker.open("files")');
+  await settle();
+  ui.refs.get("picker-path").value = "C:/range";
+  await ui.refs.get("picker-go").handlers.get("click")();
+  pickerButton(ui, first).handlers.get("click")();
+  pickerButton(ui, first).handlers.get("keydown")({ key: "End", shiftKey: true, preventDefault() {} });
+  assert.equal(ui.refs.get("picker-selection").textContent, "3 files selected", "Keyboard ranges skip the disabled entry");
+  ui.refs.get("picker-clear").handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "0 files selected");
+});
 
 test("the file picker searches unlocked names and adds the actual encrypted path, without previewing contents", async () => {
   const calls = [];
@@ -606,7 +706,7 @@ test("the file picker searches unlocked names and adds the actual encrypted path
   assert.equal(button.title, "private notes.txt\nC:/vault/opaque.fenc");
   assert.equal(pickerButton(ui, "C:/vault/link.fenc").disabled, true);
   ui.refs.get("picker-search").value = "PRIVATE NOTES";
-  ui.refs.get("picker-search").handlers.get("input")();
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
   assert.equal(ui.refs.get("picker-list").children.length, 1);
   pickerButton(ui, "C:/vault/opaque.fenc").handlers.get("click")();
   await ui.refs.get("picker-accept").handlers.get("click")();
@@ -812,11 +912,11 @@ test("picker indexing progress covers folders, archive checks, and readable name
   assert.equal(ui.refs.get("picker-index-spinner").hidden, false);
   assert.equal(ui.refs.get("indexing-progress").hidden, true);
   ui.refs.get("picker-search").value = "nothing matches";
-  ui.refs.get("picker-search").handlers.get("input")();
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
   assert.equal(ui.refs.get("picker-status").textContent, "(1/5) finished indexing", "The total includes filtered and offscreen items");
   assert.equal(ui.refs.get("indexing-progress").hidden, true);
   ui.refs.get("picker-search").value = "";
-  ui.refs.get("picker-search").handlers.get("input")();
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
   folders(["a", "b"].map((name) => ({ input: `C:/vault/${name}`, containsEncrypted: false, error: null })));
   await settle();
   assert.equal(ui.refs.get("picker-status").textContent, "(3/5) finished indexing");
@@ -947,7 +1047,7 @@ test("the encrypted-only filter hides ordinary ZIPs and recognizes encrypted ZIP
   await settle();
   ui.refs.get("picker-encrypted-only").checked = true;
   ui.refs.get("picker-encrypted-only").handlers.get("change")();
-  assert.equal(ui.refs.get("picker-list").children.length, 2);
+  assert.equal(ui.refs.get("picker-list").children.length, 4, "Unknown archives remain visible until inspected");
   classify([{ input: "C:/vault/ordinary.zip", encrypted: false }, { input: "C:/vault/bundle.zip", encrypted: true }]);
   await settle();
   assert.equal(ui.refs.get("picker-list").children.length, 3);
@@ -1093,7 +1193,7 @@ test("live directory updates preserve search, view, selection, and unchanged fol
   pickerButton(ui, "C:/vault/match.fenc").handlers.get("click")();
   ui.refs.get("picker-grid").handlers.get("click")();
   ui.refs.get("picker-search").value = "match";
-  ui.refs.get("picker-search").handlers.get("input")();
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
   updated = true;
   ui.evaluate('filePicker.applyChanges({paths:["C:/vault/match-new.fenc"]})');
   await settle();
@@ -1325,7 +1425,7 @@ test("the encrypted filter hides empty folder trees, preserves encrypted descend
   assert.equal(ui.refs.get("picker-selection").textContent, "Folder: vault");
   assert.match(pickerButton(ui, "C:/vault/unreadable").children[2].textContent, /Could not fully check/);
   assert.match(pickerButton(ui, "C:/vault/unreadable").title, /Access denied/);
-  assert.match(ui.refs.get("picker-status").textContent, /could not be fully checked/);
+  assert.match(ui.refs.get("picker-status").textContent, /could not be checked/);
   assert.deepEqual(scans.map((batch) => batch.length), [4, 4]);
   setPickerEncryptedOnly(ui, false);
   assert.ok(pickerButton(ui, "C:/vault/empty"));
@@ -1515,7 +1615,7 @@ test("picker scrolling unloads distant rows, preserves selections, and supports 
   scroll.handlers.get("scroll")();
   assert.equal(scroll.scrollTop, parseFloat(list.style.height) - 374, "the final row stays reachable with viewport padding");
   ui.refs.get("picker-search").value = "000";
-  ui.refs.get("picker-search").handlers.get("input")();
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
   assert.equal(scroll.scrollTop, 0);
   assert.equal(list.children.length, 1);
   assert.equal(pickerButton(ui, "C:/vault/000.fenc").attributes.get("aria-pressed"), "true");
@@ -1789,13 +1889,14 @@ test("a preview finishing after disconnect and reconnect cannot reveal stale nam
         return new Promise((resolve) => { finish = resolve; });
       });
       ui.context.loaded = { ...savedKeyStatus, keyRevision: 1 };
-      ui.evaluate('applyStatus(loaded,false); addSelectedFiles(["C:/private.fenc"])');
+      ui.context.inputPath = operation === "encrypt" ? "C:/plain.txt" : "C:/private.fenc";
+      ui.evaluate('applyStatus(loaded,false); addSelectedFiles([inputPath])');
       ui.refs.get("review-first").checked = reviewFirst;
       const preparing = ui.evaluate(`prepareJob("${operation}")`);
       ui.context.disconnected = { ...disconnectedKeyStatus, keyRevision: 2 };
       ui.context.reconnected = { ...savedKeyStatus, keyRevision: 3 };
       ui.evaluate("applyStatus(disconnected,false); applyStatus(reconnected,false)");
-      finish({ canRun: true, items: [{ input: "C:/private.fenc", output: "private name.txt", bytes: 1 }], warnings: [], totalBytes: 1 });
+      finish({ canRun: true, items: [{ input: ui.context.inputPath, output: "private name.txt", bytes: 1 }], warnings: [], totalBytes: 1 });
       await preparing;
       assert.deepEqual(calls, ["preview_job"]);
       assert.equal(ui.evaluate("state.pendingJob"), null);
@@ -1804,6 +1905,38 @@ test("a preview finishing after disconnect and reconnect cannot reveal stale nam
       assert.equal(ui.refs.get("file-list").children.length, 1);
     }
   }
+});
+
+test("optional job review summarizes the effective destructive policies and option changes invalidate it", async () => {
+  const requests = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "get_status") return savedKeyStatus;
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "browse_file_picker") return pickerDirectory("C:/", []);
+    if (command === "preview_job") {
+      requests.push(args.request);
+      return { canRun: true, items: [{ input: "C:/one.txt", output: "C:/one.fenc", bytes: 1 }], warnings: [], totalBytes: 1 };
+    }
+  });
+  await ui.evaluate("init()");
+  assert.equal(ui.refs.get("review-first").checked, false);
+  ui.evaluate('addSelectedFiles(["C:/one.txt"]); $("review-first").checked=true');
+  await ui.evaluate('prepareJob("encrypt")');
+  assert.match(ui.refs.get("preview-summary").textContent, /Existing outputs: preserved\. Originals: retained\./);
+  ui.refs.get("overwrite").checked = ui.refs.get("remove-original").checked = true;
+  ui.refs.get("overwrite").handlers.get("change")();
+  assert.equal(ui.evaluate("state.pendingJob"), null);
+  assert.equal(ui.refs.get("preview-panel").hidden, true);
+  await ui.evaluate('prepareJob("encrypt")');
+  assert.match(ui.refs.get("preview-summary").textContent, /Existing outputs: may be replaced/);
+  assert.match(ui.refs.get("preview-summary").textContent, /deleted after verified success using normal deletion, not secure erasure/);
+  assert.equal(requests.at(-1).removeOriginal, true);
+  ui.evaluate('state.originalDeletionSupported=false');
+  await ui.evaluate('prepareJob("encrypt")');
+  assert.equal(requests.at(-1).removeOriginal, false);
+  assert.match(ui.refs.get("preview-summary").textContent, /Originals: retained/);
+  await ui.evaluate('prepareJob("verify")');
+  assert.doesNotMatch(ui.refs.get("preview-summary").textContent, /Existing outputs|Originals/);
 });
 
 test("reloading the same key discards reviewed work and requires a fresh plan before starting", async () => {
@@ -2373,6 +2506,66 @@ test("sandbox control requires a saved key even when a session key is loaded", (
   assert.match(ui.refs.get("key-message").textContent, /Could not save preferences/);
 });
 
+test("private preview heartbeats use only authorized window-bound commands", async () => {
+  const allowed = new Set(["sandbox_preview_info", "read_sandbox_preview", "check_sandbox_preview", "cancel_sandbox_preview_read", "close_sandbox_preview", "navigate_sandbox_preview"]);
+  const calls = [];
+  const ui = fixture(async (command, args) => {
+    calls.push({ command, args });
+    if (!allowed.has(command)) throw new Error("This command is available only from its authorized window.");
+    if (command === "sandbox_preview_info") return { sessionId: "1", item: { id: 0, name: "private.txt", kind: "text" } };
+    if (command === "read_sandbox_preview") return textPreview();
+  }, "sandbox-preview");
+  await ui.evaluate("initPrivatePreview()");
+  for (let turn = 0; turn < 5; turn++) await ui.fireDelay(500);
+  assert.equal(ui.evaluate("previewWindow.closed"), false);
+  assert.equal(ui.refs.get("preview-content").children.length, 1);
+  const checks = calls.filter(({ command }) => command === "check_sandbox_preview");
+  assert.ok(checks.length >= 7);
+  assert.ok(checks.every(({ args }) => !args || !("sessionId" in args)));
+  assert.ok(!calls.some(({ command }) => command === "close_sandbox_preview"));
+});
+
+test("a preview access failure with a healthy session does not auto-reopen windows", async () => {
+  const { ui, calls, change } = await recoveryFixture();
+  ui.events.get("sandbox-preview-closed")({ payload: { sessionId: "1", itemId: 1, locked: true, sessionActive: true } });
+  assert.equal(ui.evaluate("sandbox.sessionId"), "1");
+  assert.equal(ui.evaluate("sandbox.recovery"), null);
+  assert.equal(ui.evaluate("sandbox.openedItemId"), null);
+  assert.match(ui.refs.get("sandbox-status").textContent, /Open the file again to retry/);
+  for (let turn = 0; turn < 5; turn++) {
+    await ui.fireDelay(1000);
+    change({ ...savedKeyStatus, keyRevision: 1 });
+    await settle();
+  }
+  assert.equal(calls.filter(({ command }) => command === "open_sandbox_preview").length, 1);
+  await ui.evaluate("viewSandboxFile(sandbox.items[1])");
+  assert.equal(calls.filter(({ command }) => command === "open_sandbox_preview").length, 2, "An explicit retry still opens the selected file");
+  ui.evaluate("resetSandbox()");
+});
+
+test("Encrypt is disabled for ciphertext-only selections and mixed jobs include only plaintext", async () => {
+  const requests = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "preview_job") {
+      requests.push(args.request);
+      return { canRun: false, items: [], warnings: [], totalBytes: 0 };
+    }
+  }, "main", false, true, true);
+  ui.evaluate('state.keyLoaded=true; state.archiveClasses.set(pathIdentity("C:/bundle.zip"),{state:"recognized"}); addSelectedFiles(["C:/private.FENC","C:/bundle.zip"])');
+  assert.equal(ui.refs.get("encrypt").disabled, true);
+  await ui.evaluate('prepareJob("encrypt")');
+  assert.equal(requests.length, 0);
+  ui.evaluate('state.archiveClasses.set(pathIdentity("C:/pending.zip"),{state:"checking"}); state.archiveClasses.set(pathIdentity("C:/unavailable.zip"),{state:"unavailable"}); addSelectedFiles(["C:/pending.zip","C:/unavailable.zip"])');
+  assert.equal(ui.refs.get("encrypt").disabled, true);
+  ui.evaluate('addSelectedFiles(["C:/plain.txt"])');
+  assert.equal(ui.refs.get("encrypt").disabled, false);
+  assert.equal(ui.refs.get("encrypt").textContent, "Encrypt file");
+  ui.evaluate('state.archiveClasses.set(pathIdentity("C:/ordinary.zip"),{state:"unrecognized"}); addSelectedFiles(["C:/ordinary.zip"])');
+  assert.equal(ui.refs.get("encrypt").textContent, "Encrypt files");
+  await ui.evaluate('prepareJob("encrypt")');
+  assert.deepEqual(Array.from(requests[0].paths), ["C:/plain.txt", "C:/ordinary.zip"]);
+});
+
 test("native preview isolates file content and permits only the fixed viewer script", async () => {
   const calls = [];
   const content = textPreview('<script>parent.stolen=true</script><img src="https://example.com/leak">');
@@ -2392,7 +2585,7 @@ test("native preview isolates file content and permits only the fixed viewer scr
   assert.match(frame.srcdoc, /default-src 'none'/);
   assert.match(frame.srcdoc, /img-src data:; media-src data:/);
   assert.equal(content.data, "");
-  assert.ok(calls.every(({ command }) => ["sandbox_preview_info", "read_sandbox_preview", "check_sandbox", "cancel_sandbox_preview_read"].includes(command)));
+  assert.ok(calls.every(({ command }) => ["sandbox_preview_info", "read_sandbox_preview", "check_sandbox_preview", "cancel_sandbox_preview_read"].includes(command)));
   ui.evaluate("closePrivatePreview()");
   assert.equal(ui.refs.get("preview-content").children.length, 0);
   assert.equal(ui.evaluate("document.title"), "Private preview - FileEncrypt");
@@ -2630,7 +2823,7 @@ test("key loss discards the entire image viewer including its zoom controls", as
   const ui = fixture(async (command) => {
     if (command === "sandbox_preview_info") return { sessionId: "1", item: { id: 0, name: "photo.png" } };
     if (command === "read_sandbox_preview") return content;
-    if (command === "check_sandbox" && !available) throw new Error("Key file unavailable");
+    if (command === "check_sandbox_preview" && !available) throw new Error("Key file unavailable");
   }, "sandbox-preview");
   await ui.evaluate("initPrivatePreview()");
   assert.match(ui.refs.get("preview-content").children[0].srcdoc, /<main id="preview-stage"/);
@@ -2674,7 +2867,7 @@ function viewerFixture(kind = "image", environment = {}) {
     getBoundingClientRect() { return { left: 24 - stage.scrollLeft, top: 24 - stage.scrollTop }; },
   };
   const context = vm.createContext({ parent, window: { addEventListener(name, action) { handlers.set(name, action); }, ...environment.window },
-    document: { body: { dataset: { kind } }, getElementById(id) {
+    document: { body: { dataset: { kind }, style: {} }, documentElement: { dataset: {} }, getElementById(id) {
       if (id === "preview-media") return media;
       if (id === "preview-stage") return stage;
       if (!elements.has(id)) {
@@ -3031,7 +3224,7 @@ test("loss of key-file access clears already displayed plaintext despite a cache
   const ui = fixture(async (command) => {
     if (command === "sandbox_preview_info") return { sessionId: "1", item: { id: 0, name: "private.txt" } };
     if (command === "read_sandbox_preview") return textPreview();
-    if (command === "check_sandbox" && !available) throw new Error("Key file unavailable");
+    if (command === "check_sandbox_preview" && !available) throw new Error("Key file unavailable");
   }, "sandbox-preview");
   await ui.evaluate("initPrivatePreview()");
   assert.equal(ui.refs.get("preview-content").children.length, 1);
@@ -3045,7 +3238,7 @@ test("loss of key-file access clears already displayed plaintext despite a cache
 
 test("a stalled key check locks after its deadline and cannot revive the preview", async () => {
   let finish;
-  const ui = fixture((command) => command === "check_sandbox" ? new Promise((resolve) => { finish = resolve; }) : Promise.resolve(), "sandbox-preview");
+  const ui = fixture((command) => command === "check_sandbox_preview" ? new Promise((resolve) => { finish = resolve; }) : Promise.resolve(), "sandbox-preview");
   ui.evaluate('previewWindow.sessionId="1"; previewElement("preview-content").append(document.createElement("iframe")); schedulePrivatePreviewCheck()');
   const check = ui.fireTimer();
   assert.equal(ui.timers.values().next().value.delay, 1500);
@@ -3631,13 +3824,42 @@ test("routine first-launch status checks preserve the reference and chosen locat
   assert.equal(ui.refs.get("first-run-key-path").value, "D:/my-key.key");
 });
 
-test("legacy setup reuses one emergency password without a separate key-password field", async () => {
+test("setup file warnings explain preserved state without clearing edits or staged recovery", async () => {
+  const firstLaunch = { ...savedKeyStatus, accessSetupRequired: true, accessSetupDisposition: "required", accessSetupWarning: "The existing setup marker could not be read. It has been preserved." };
+  const ui = fixture(async (command) => {
+    if (command === "get_status") return firstLaunch;
+    if (command === "prepare_first_run") return { token: "warning-setup", recoveryCode: "FE-R1-preserve-this" };
+  });
+  await ui.evaluate("init()");
+  assert.equal(ui.refs.get("access-setup-warning").hidden, false);
+  assert.equal(ui.refs.get("access-setup-warning").textContent, firstLaunch.accessSetupWarning);
+  ui.refs.get("key-passphrase").value = "current emergency password";
+  ui.refs.get("new-key-passphrase").value = ui.refs.get("confirm-key-passphrase").value = "new emergency password";
+  ui.refs.get("first-run-key-path").value = "D:/chosen-key.key";
+  ui.events.get("key-status-changed")({ payload: { ...firstLaunch, accessSetupWarning: "The saved verifier is corrupt and has been preserved." } });
+  assert.equal(ui.refs.get("key-passphrase").value, "current emergency password");
+  assert.equal(ui.refs.get("new-key-passphrase").value, "new emergency password");
+  assert.equal(ui.refs.get("confirm-key-passphrase").value, "new emergency password");
+  assert.equal(ui.refs.get("first-run-key-path").value, "D:/chosen-key.key");
+  await ui.evaluate("prepareKeyProtection()");
+  ui.refs.get("recovery-code-saved").checked = true;
+  ui.events.get("key-status-changed")({ payload: { ...firstLaunch, accessSetupDisposition: "partlyCommitted" } });
+  assert.equal(ui.refs.get("new-recovery-code").value, "FE-R1-preserve-this");
+  assert.equal(ui.refs.get("recovery-code-saved").checked, true);
+  assert.match(ui.refs.get("key-protection-status").textContent, /partly saved/);
+  ui.events.get("key-status-changed")({ payload: { ...firstLaunch, accessSetupWarning: null } });
+  assert.equal(ui.refs.get("access-setup-warning").hidden, true);
+  assert.equal(ui.refs.get("access-setup-warning").textContent, "");
+  assert.equal(ui.refs.get("new-recovery-code").value, "FE-R1-preserve-this");
+});
+
+test("legacy setup exposes the current credential and allows a distinct new password", async () => {
   const firstLaunch = { ...savedKeyStatus, accessSetupRequired: true, accessSetupRequiresCurrentReference: true };
   const ui = fixture(async (command) => command === "get_status" ? firstLaunch : undefined);
   await ui.evaluate("init()");
-  assert.equal(ui.refs.get("current-reference-field").hidden, true);
-  assert.match(ui.refs.get("new-reference-hint").textContent, /only have its recovery code/);
-  assert.equal(ui.refs.get("new-reference-label").textContent, "Password");
+  assert.equal(ui.refs.get("current-reference-field").hidden, false);
+  assert.match(ui.refs.get("new-reference-hint").textContent, /current password above/);
+  assert.equal(ui.refs.get("new-reference-label").textContent, "New password");
   assert.equal(ui.refs.get("key-location-field").hidden, true);
   assert.equal(ui.refs.get("first-run-location").hidden, true);
   assert.equal(ui.refs.get("key-dialog-heading").textContent, "Update emergency access");
@@ -3765,4 +3987,371 @@ test("manually closing a preview does not request key recovery", async () => {
   assert.equal(closed.args.locked, false);
   assert.equal(ui.refs.get("preview-content").children.length, 0);
   assert.equal(ui.timers.size, 0);
+});
+
+test("selection identity merges Windows aliases while preserving distinct Unix case", async () => {
+  const requests = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "verify_selected_files") { requests.push([...args.paths]); return args.paths.map((input) => ({ input, state: "verified" })); }
+  }, "main", true);
+  ui.context.aliases = ["C:\\Vault\\SECRET.fenc", "c:/vault/secret.fenc", "\\\\?\\C:\\VAULT\\secret.fenc", "\\\\Server\\Share\\one.txt", "\\\\?\\UNC\\server\\share\\ONE.txt", "/tmp/A.txt", "/tmp/a.txt"];
+  ui.evaluate('state.keyLoaded=true; fileVerification.ready=true; addSelectedFiles({paths:aliases,roots:{[aliases[1]]:"c:/vault"}})');
+  await settle();
+  assert.equal(ui.evaluate("state.files.length"), 4);
+  assert.equal(ui.evaluate('state.folderRoots.get(aliases[0])'), "c:/vault");
+  const rendered = ui.count();
+  ui.evaluate('addSelectedFiles([aliases[1],aliases[2]])');
+  await settle();
+  assert.equal(requests.length, 1, "Duplicate additions retain authenticated and in-flight results");
+  assert.equal(ui.count(), rendered);
+  ui.refs.get("file-list").children[0].children[1].handlers.get("click")();
+  assert.equal(ui.evaluate('state.fileSet.has(pathIdentity(aliases[2]))'), false);
+});
+
+test("complete rotation selects and persists outputs under the newly active key", async () => {
+  const saves = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "get_status") return { ...savedKeyStatus, keyRevision: 1 };
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "remember_selected_files") saves.push(JSON.parse(JSON.stringify(args.selection)));
+    if (command === "rotate_key") return { results: [{ input: "c:/old/ONE.fenc", output: "D:/new/one.fenc", ok: true }, { input: "C:/old/two.fenc", output: "D:/new/two.fenc", ok: true }], status: { ...savedKeyStatus, keyRevision: 2, fingerprint: "new-key" } };
+  });
+  await ui.evaluate("init()");
+  ui.evaluate('addSelectedFiles({paths:["C:/old/one.fenc","C:/old/two.fenc"],roots:{"C:/old/one.fenc":"C:/old"}})');
+  await ui.refs.get("rotate-key").handlers.get("click")();
+  await ui.evaluate("flushSelectedFiles()");
+  assert.equal(ui.evaluate("JSON.stringify(state.files)"), '["D:/new/one.fenc","D:/new/two.fenc"]');
+  assert.equal(ui.evaluate("state.folderRoots.size"), 0);
+  assert.deepEqual(saves.at(-1), { paths: ["D:/new/one.fenc", "D:/new/two.fenc"], roots: {} });
+});
+
+test("cancelled or unactivated rotation keeps old-key inputs even if every returned output succeeded", async () => {
+  for (const notice of ["Rotation was incomplete.", "The new key could not be activated."]) {
+    const ui = fixture(async (command) => {
+      if (command === "get_status") return savedKeyStatus;
+      if (command === "restore_selected_files") return { paths: [], roots: {} };
+      if (command === "rotate_key") return { results: [{ input: "C:/first.fenc", output: "D:/new/first.fenc", ok: true }], status: savedKeyStatus, notice };
+    });
+    await ui.evaluate("init()");
+    ui.evaluate('addSelectedFiles(["C:/first.fenc","C:/second.fenc"])');
+    await ui.refs.get("rotate-key").handlers.get("click")();
+    assert.equal(ui.evaluate("JSON.stringify(state.files)"), '["C:/first.fenc","C:/second.fenc"]');
+  }
+});
+
+test("main selection classifies ordinary and unavailable ZIPs without treating them as damaged ciphertext", async () => {
+  let available = false;
+  const checks = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "get_status") return savedKeyStatus;
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "classify_file_picker_archives") return args.paths.map((input) => ({ input, state: input.includes("ordinary") ? "unrecognized" : available ? "recognized" : "unavailable", error: available ? null : "Device unavailable" }));
+    if (command === "verify_selected_files") { checks.push([...args.paths]); return args.paths.map((input) => ({ input, state: "verified" })); }
+  }, "main", true, true, true);
+  await ui.evaluate("init()");
+  ui.evaluate('addSelectedFiles(["C:/ordinary.zip"])');
+  await settle();
+  assert.equal(checks.length, 0);
+  assert.equal(ui.refs.get("encrypt").textContent, "Encrypt file");
+  assert.match(ui.refs.get("action-hint").textContent, /1 file ready to encrypt/);
+  ui.evaluate('addSelectedFiles(["C:/bundle.zip"])');
+  await settle();
+  assert.equal(checks.length, 0);
+  assert.match(ui.refs.get("action-hint").textContent, /could not be inspected/);
+  assert.doesNotMatch(ui.refs.get("action-hint").textContent, /failed verification/);
+  available = true;
+  ui.refs.get("recheck-files").handlers.get("click")();
+  await settle();
+  assert.deepEqual(checks, [["C:/bundle.zip"]]);
+  assert.match(ui.refs.get("action-hint").textContent, /1 file verified/);
+});
+
+test("unavailable archives remain visible in the encrypted picker and refresh retries them", async () => {
+  let available = false;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [pickerEntry("C:/vault/bundle.zip")]);
+    if (command === "classify_file_picker_archives") return args.paths.map((input) => ({ input, state: available ? "recognized" : "unavailable", error: available ? null : "Sharing violation" }));
+  });
+  ui.evaluate('filePicker.init(); filePicker.open("files")');
+  await settle();
+  ui.refs.get("picker-encrypted-only").checked = true;
+  ui.refs.get("picker-encrypted-only").handlers.get("change")();
+  await settle();
+  assert.match(pickerButton(ui, "C:/vault/bundle.zip").title, /Sharing violation/);
+  assert.match(pickerButton(ui, "C:/vault/bundle.zip").children[2].textContent, /Refresh to retry/);
+  available = true;
+  await ui.refs.get("picker-refresh").handlers.get("click")();
+  await settle();
+  assert.equal(pickerButton(ui, "C:/vault/bundle.zip").children[3].textContent, "Encrypted ZIP");
+});
+
+test("failed selection persistence stays dirty and retries with a fresh revision", async () => {
+  const revisions = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "remember_selected_files") { revisions.push(args.revision); if (revisions.length === 1) throw new Error("Disk full"); }
+  });
+  ui.evaluate('addSelectedFiles(["C:/one.txt"])');
+  const first = await ui.evaluate("flushSelectedFiles()");
+  assert.equal(first.ok, false);
+  assert.equal(ui.evaluate("savedSelection.dirty"), true);
+  assert.equal(ui.timers.size, 0, "Do not loop automatically against an unavailable destination");
+  const second = await ui.evaluate("flushSelectedFiles()");
+  assert.equal(second.ok, true);
+  assert.ok(revisions[1] > revisions[0]);
+  assert.equal(ui.evaluate("savedSelection.dirty"), false);
+});
+
+test("close-time save failure preserves the window, and retry waits for worker cleanup", async () => {
+  let closing, finishCleanup, failSave = true;
+  let destroyed = false, prepares = 0;
+  const ui = fixture(async (command) => {
+    if (command === "get_status") return savedKeyStatus;
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "remember_selected_files" && failSave) throw new Error("Permission denied");
+    if (command === "prepare_shutdown") { prepares++; return new Promise((resolve) => { finishCleanup = resolve; }); }
+  });
+  ui.context.currentWindow = { async onCloseRequested(callback) { closing = callback; }, async destroy() { destroyed = true; } };
+  ui.evaluate('window.__TAURI__.window={getCurrentWindow:()=>currentWindow}');
+  await ui.evaluate("init()");
+  ui.evaluate('addSelectedFiles(["C:/one.txt"])');
+  await closing({ preventDefault() {} });
+  assert.equal(destroyed, false);
+  assert.equal(prepares, 0);
+  assert.equal(ui.refs.get("selection-save-dialog").open, true);
+  failSave = false;
+  const retrying = ui.refs.get("retry-selection-save").handlers.get("click")();
+  await settle();
+  assert.equal(prepares, 1);
+  assert.equal(destroyed, false);
+  assert.equal(ui.refs.get("add-files").disabled, true);
+  finishCleanup();
+  await retrying;
+  assert.equal(destroyed, true);
+});
+
+test("keyboard removal keeps focus on an adjacent file across page boundaries", () => {
+  const ui = fixture();
+  ui.evaluate('addSelectedFiles(Array.from({length:101},(_,i)=>`C:/file-${i}.txt`))');
+  ui.refs.get("file-pages").children[2].handlers.get("click")();
+  const remove = ui.refs.get("file-list").children[0].children[1];
+  remove.focus(); remove.handlers.get("click")();
+  assert.equal(ui.evaluate("document.activeElement.selectionPath"), "c:/file-99.txt");
+  assert.equal(ui.evaluate('pagedLists.get("file-list").page'), 0);
+  ui.evaluate('state.files=[state.files[0]]; state.fileSet=new Set(state.files.map(pathIdentity)); renderFiles()');
+  const last = ui.refs.get("file-list").children[0].children[1];
+  last.focus(); last.handlers.get("click")();
+  assert.equal(ui.evaluate("document.activeElement === document.getElementById('add-files')"), true);
+});
+
+test("new reports reset pagination and page changes reset inner scroll", () => {
+  const ui = fixture();
+  ui.evaluate('renderResults(Array.from({length:150},(_,i)=>({input:String(i),ok:true,message:"Done"})))');
+  ui.refs.get("results").scrollTop = 900;
+  ui.refs.get("result-pages").children[2].handlers.get("click")();
+  assert.equal(ui.refs.get("results").scrollTop, 0);
+  ui.evaluate('renderResults(Array.from({length:130},(_,i)=>({input:"new-"+i,ok:true,message:"Done"})))');
+  assert.equal(ui.evaluate('pagedLists.get("results").page'), 0);
+});
+
+test("show containing folder reveals a later-page item by identity", () => {
+  const ui = explorerFixture(Array.from({ length: 103 }, (_, id) => ({ id, name: `Folder/file-${String(id).padStart(3,"0")}.txt`, kind: "text" })));
+  ui.evaluate('revealSandboxEntry(sandbox.entries.find((entry)=>entry.id===102))');
+  assert.equal(ui.evaluate('pagedLists.get("sandbox-list").page'), 2);
+  assert.equal(ui.evaluate("document.activeElement.sandboxItemId"), 102);
+  assert.equal(ui.evaluate("sandbox.currentItemId"), 102);
+});
+
+test("non-image enlargement and theme messages preserve the active opaque frame", async () => {
+  const ui = fixture(async (command) => {
+    if (command === "sandbox_preview_info") return { sessionId: "1", item: { id: 0, name: "report.txt", kind: "text" } };
+    if (command === "read_sandbox_preview") return textPreview();
+  }, "sandbox-preview");
+  await ui.evaluate("initPrivatePreview()");
+  const frame = ui.refs.get("preview-content").children[0];
+  ui.evaluate("resizePrivatePreview(2)");
+  assert.equal(frame.contentWindow.messages.at(-1).type, "size");
+  assert.equal(frame.contentWindow.messages.at(-1).value, 2);
+  ui.evaluate('document.documentElement.dataset.theme="dark"; syncPrivatePreviewTheme()');
+  assert.equal(frame.contentWindow.messages.at(-1).theme, "dark");
+  assert.equal(ui.refs.get("preview-content").children[0], frame);
+  const count = frame.contentWindow.messages.length;
+  ui.evaluate('document.documentElement.dataset.theme="hostile"; syncPrivatePreviewTheme(); resizePrivatePreview(9)');
+  assert.equal(frame.contentWindow.messages.length, count);
+  ui.context.activeFrame = frame;
+  ui.evaluate('handlePrivatePreviewMessage({source:activeFrame.contentWindow,origin:"null",data:{channel:"fileencrypt-preview",type:"size",value:1.25}})');
+  assert.equal(ui.evaluate("previewWindow.controlSize"), 1.25);
+  ui.documentHandlers.get("keydown")({ key: "0", ctrlKey: true, preventDefault() {} });
+  assert.equal(ui.evaluate("previewWindow.controlSize"), 1);
+});
+
+test("automatic verification defers oversized work without repeated background retries", async () => {
+  let calls = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "verify_selected_files") { calls++; return args.paths.map((input) => ({ input, state: "deferred", message: "Use Verify for a foreground check." })); }
+  }, "main", true);
+  ui.evaluate('state.keyLoaded=true; fileVerification.ready=true; addSelectedFiles(["C:/large.fenc"])');
+  await settle();
+  ui.evaluate("startAutomaticVerification()");
+  await settle();
+  assert.equal(calls, 1);
+  assert.match(ui.refs.get("action-hint").textContent, /automatic verification budget/);
+  assert.match(ui.refs.get("file-list").children[0].children[0].children[0].children[0].className, /is-deferred/);
+});
+
+test("update installation uses the displayed version and cancellation ends before installation", async () => {
+  let finishInstall, installedArgs, cancels = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "get_status") return { ...savedKeyStatus, updatesConfigured: true };
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "check_for_updates") return { version: "2.0.0" };
+    if (command === "install_update") { installedArgs = args; return new Promise((resolve) => { finishInstall = resolve; }); }
+    if (command === "cancel_update") cancels++;
+  });
+  await ui.evaluate("init()");
+  await ui.refs.get("check-update").handlers.get("click")();
+  const installation = ui.refs.get("install-update").handlers.get("click")();
+  await settle();
+  assert.equal(installedArgs.expectedVersion, "2.0.0");
+  ui.events.get("update-progress")({ payload: { stage: "downloading", downloaded: 50, total: 100 } });
+  assert.match(ui.refs.get("update-status").textContent, /50%/);
+  await ui.refs.get("cancel-update").handlers.get("click")();
+  assert.equal(cancels, 1);
+  ui.events.get("update-progress")({ payload: { stage: "installing" } });
+  assert.equal(ui.refs.get("cancel-update").hidden, true);
+  await ui.refs.get("cancel-update").handlers.get("click")();
+  assert.equal(cancels, 1);
+  finishInstall("Installed");
+  await installation;
+  assert.equal(ui.refs.get("check-update").disabled, false);
+});
+
+test("platform deletion policy is visible and removes ineffective deletion requests", async () => {
+  let request;
+  const ui = fixture(async (command, args) => {
+    if (command === "get_status") return { ...savedKeyStatus, originalDeletionSupported: false };
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "preview_job") { request = args.request; return { canRun: false, items: [], warnings: [], totalBytes: 0 }; }
+  });
+  await ui.evaluate("init()");
+  ui.evaluate('addSelectedFiles(["C:/one.txt"]); document.getElementById("remove-original").checked=true');
+  await ui.evaluate('prepareJob("encrypt")');
+  assert.equal(request.removeOriginal, false);
+  assert.equal(ui.refs.get("remove-original").disabled, true);
+  assert.match(ui.refs.get("original-deletion-hint").textContent, /Originals are retained/);
+});
+
+test("light warning text meets the small-text contrast threshold", () => {
+  const css = fs.readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const warning = css.match(/--warning:\s*(#[\da-f]{6})/i)[1];
+  const luminance = (hex) => hex.slice(1).match(/../g).map((value) => parseInt(value,16)/255)
+    .map((value) => value <= .04045 ? value/12.92 : ((value+.055)/1.055)**2.4)
+    .reduce((total, value, index) => total + value * [.2126,.7152,.0722][index], 0);
+  for (const background of ["#ffffff", "#f8f9fa"]) assert.ok((luminance(background)+.05)/(luminance(warning)+.05) >= 4.5);
+  const borders = [...css.matchAll(/--control-line:\s*(#[\da-f]{6})/gi)].map((match) => match[1]);
+  for (const background of ["#ffffff", "#f8f9fa"]) assert.ok((luminance(background)+.05)/(luminance(borders[0])+.05) >= 3);
+  for (const background of ["#1c1e21", "#202326"]) assert.ok((luminance(borders[1])+.05)/(luminance(background)+.05) >= 3);
+});
+
+test("private viewer validates theme and sizing messages without resetting playback", () => {
+  for (const kind of ["text", "image", "audio", "video"]) {
+    const viewer = viewerFixture(kind);
+    viewer.media.currentTime = 37;
+    const message = (data, source = viewer.parent) => viewer.handlers.get("message")({ source, data: { channel: "fileencrypt-preview", ...data } });
+    message({ type: "theme", theme: "dark" });
+    assert.equal(vm.runInContext("document.documentElement.dataset.theme", viewer.context), "dark");
+    message({ type: "theme", theme: "light" });
+    assert.equal(vm.runInContext("document.documentElement.dataset.theme", viewer.context), "light");
+    message({ type: "theme", theme: "invalid" });
+    message({ type: "theme", theme: "dark" }, {});
+    assert.equal(vm.runInContext("document.documentElement.dataset.theme", viewer.context), "light");
+    if (kind !== "image") {
+      message({ type: "size", value: 2 });
+      assert.equal(vm.runInContext("document.body.style.zoom", viewer.context), "2");
+      message({ type: "size", value: 8 });
+      assert.equal(vm.runInContext("document.body.style.zoom", viewer.context), "2");
+      viewer.handlers.get("keydown")({ key: "0", ctrlKey: true, preventDefault() {} });
+      assert.equal(viewer.sent.at(-1).type, "size");
+      assert.equal(viewer.sent.at(-1).value, 1);
+    }
+    assert.equal(viewer.media.currentTime, 37);
+  }
+});
+
+test("picker metadata batches update rows without remounting the unchanged viewport", async () => {
+  let finishFolders;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", Array.from({ length: 400 }, (_, id) => pickerEntry(`C:/vault/folder-${id}`, { folder: true })));
+    if (command === "classify_file_picker_folders") {
+      if (!finishFolders) return new Promise((resolve) => { finishFolders = () => resolve(args.paths.map((input) => ({ input, containsEncrypted: false }))); });
+      return args.paths.map((input) => ({ input, containsEncrypted: false }));
+    }
+  });
+  ui.evaluate('filePicker.init(); filePicker.open("files")');
+  await settle();
+  const before = ui.count();
+  const button = ui.refs.get("picker-list").children[0].children[0];
+  finishFolders();
+  await settle();
+  assert.equal(ui.count(), before);
+  assert.equal(ui.refs.get("picker-list").children[0].children[0], button);
+  assert.match(ui.refs.get("picker-status").textContent, /400\/400/);
+});
+
+test("changed selected files invalidate verification while unrelated files keep their results", async () => {
+  const calls = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "verify_selected_files") { calls.push([...args.paths]); return args.paths.map((input) => ({ input, state: "verified" })); }
+  }, "main", true);
+  ui.evaluate('state.keyLoaded=true; fileVerification.ready=true; addSelectedFiles(["C:/Folder/one.fenc","C:/Else/two.fenc"])');
+  await settle();
+  ui.evaluate('invalidateSelectedFiles({paths:["c:\\\\folder"]})');
+  await settle();
+  assert.deepEqual(calls.at(-1), ["C:/Folder/one.fenc"]);
+  assert.equal(ui.evaluate('fileVerification.entries.get("C:/Else/two.fenc").state'), "verified");
+});
+
+test("prepared setup expiry clears the staged code while partial commits retain retry state", async () => {
+  for (const disposition of ["prepared", "partlyCommitted"]) {
+    const initial = { ...savedKeyStatus, accessSetupRequired: true, accessSetupDisposition: disposition };
+    const ui = fixture(async (command) => {
+      if (command === "get_status") return initial;
+      if (command === "prepare_first_run") return { token: "staged", recoveryCode: "FE-R1-code", expiresInSeconds: 600 };
+    });
+    await ui.evaluate("init()");
+    ui.refs.get("new-key-passphrase").value = ui.refs.get("confirm-key-passphrase").value = "new long password";
+    await ui.evaluate("prepareKeyProtection()");
+    assert.match(ui.refs.get("key-protection-status").textContent, /within 10 minutes/);
+    ui.fireDelay(600000);
+    assert.equal(ui.evaluate("keyProtection.token"), disposition === "prepared" ? null : "staged");
+    assert.equal(ui.refs.get("new-recovery-code").value, disposition === "prepared" ? "" : "FE-R1-code");
+  }
+});
+
+test("restart recovery can finish an already saved setup journal without an expired token", async () => {
+  let args;
+  const ui = fixture(async (command, value) => {
+    if (command === "get_status") return { ...savedKeyStatus, accessSetupRequired: true, accessSetupDisposition: "partlyCommitted" };
+    if (command === "commit_key_protection") { args = value; return { ...savedKeyStatus, accessSetupRequired: false, accessSetupDisposition: "complete" }; }
+  });
+  await ui.evaluate("init()");
+  assert.equal(ui.refs.get("retry-saved-setup").hidden, false);
+  await ui.refs.get("retry-saved-setup").handlers.get("click")();
+  assert.equal(args.token, "");
+  assert.equal(args.recoverySaved, true);
+  assert.equal(ui.evaluate("state.accessSetupRequired"), false);
+});
+
+test("choosing an output folder surfaces save failure while keeping the usable selection", async () => {
+  let chosen = false;
+  const warning = "Output folder is usable for this session, but could not be saved for next launch: Disk full";
+  const ui = fixture(async (command) => {
+    if (command === "get_status") return { ...savedKeyStatus, message: "Key loaded.", preferenceSaveWarning: chosen ? warning : null };
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "pick_output_dir") { chosen = true; return "D:/Outputs"; }
+  });
+  await ui.evaluate("init()");
+  await ui.refs.get("choose-output").handlers.get("click")();
+  await settle();
+  assert.equal(ui.refs.get("output-dir").value, "D:/Outputs");
+  assert.equal(ui.refs.get("alert").textContent, warning);
 });

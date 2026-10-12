@@ -104,7 +104,7 @@ const SANDBOX_STYLE = "html{color-scheme:light dark}body{margin:16px;font:14px s
   .video-player .range input::-moz-range-thumb{width:11px;height:11px;background:var(--video-accent)}
   .video-player .range input:focus-visible{outline-color:var(--video-accent)}
   .video-controls,.video-transport,.video-volume-group,.video-view-tools{display:flex;align-items:center}
-  .video-controls{gap:14px;min-width:0}
+  .video-controls{gap:14px;min-width:0;flex-wrap:wrap}
   .video-transport{gap:5px;flex:none}
   .video-player .video-play{width:38px;height:38px;margin-right:4px;border-radius:11px;background:var(--video-accent);color:light-dark(#fff,#211c37)}
   .video-player .video-play:hover{background:light-dark(#5342b9,#c4b8ff);color:light-dark(#fff,#211c37)}
@@ -150,6 +150,8 @@ function sandboxImageBody(url) {
 }
 
 function sandboxMediaName(name, fallback = "Audio") {
+  // Remove control characters from a display label; this is intentionally a control-character regex.
+  // eslint-disable-next-line no-control-regex
   const base = String(name ?? "").split(/[\\/]/).pop()?.replace(/[\u0000-\u001f\u007f]/g, "").trim();
   return escapeSandboxText(base || fallback);
 }

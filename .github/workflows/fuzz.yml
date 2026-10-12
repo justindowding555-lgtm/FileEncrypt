@@ -1,4 +1,4 @@
-name: ZIP parser fuzz smoke test
+name: Bounded format fuzz coverage
 
 on:
   push:
@@ -6,22 +6,33 @@ on:
   workflow_dispatch:
 
 jobs:
-  zip-parser:
-    runs-on: ubuntu-latest
+  format-parsers:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [zip_reader, encrypted_formats, key_formats, authenticated_metadata, cancellation]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+        with:
+          toolchain: nightly-2026-10-09
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13.7'
       - name: Install Tauri Linux libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential pkg-config curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Prepare verified Linux dependency patches
+        run: python3 scripts/prepare-dependencies.py
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
-      - name: Fuzz FileEncrypt ZIP directory parser
+      - name: Fuzz bounded in-memory format target
         working-directory: fuzz
-        run: cargo fuzz run zip_reader --fuzz-dir . -- -max_total_time=60 -max_len=262144
-      - uses: actions/upload-artifact@v4
+        run: cargo fuzz run ${{ matrix.target }} --fuzz-dir . -- -max_total_time=60 -max_len=262144 -rss_limit_mb=1024
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
-          name: zip-fuzz-findings
+          name: ${{ matrix.target }}-fuzz-findings
           path: fuzz/artifacts

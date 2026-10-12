@@ -10,13 +10,20 @@ $tag = "v$version"
 $artifactDirectory = Join-Path $projectRoot 'src-tauri/target/release/bundle/nsis'
 $installer = Join-Path $artifactDirectory "FileEncrypt_${version}_x64-setup.exe"
 $manifestPath = Join-Path $artifactDirectory 'latest.json'
-node (Join-Path $PSScriptRoot 'verify-update.mjs') $installer $manifestPath
-if ($LASTEXITCODE -ne 0) { throw 'Release artifact validation failed.' }
 $notes = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $NotesPath).Path)
 Push-Location $projectRoot
 try {
-    if (git status --porcelain) { throw 'Commit the release source before publishing.' }
+    $sourceStatus = git status --porcelain
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect release source status.' }
+    if ($sourceStatus) { throw 'Commit the release source before publishing.' }
     $commit = (git rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the release source commit.' }
+    # Bind the signed bytes to this clean, fully checked source before any upload.
+    node scripts/release-provenance.mjs verify $installer
+    if ($LASTEXITCODE -ne 0) { throw 'Release build provenance validation failed.' }
+    node scripts/verify-update.mjs $installer $manifestPath
+    if ($LASTEXITCODE -ne 0) { throw 'Release artifact validation failed.' }
+    $artifactPaths = @($installer, "$installer.sig", $manifestPath, "$installer.provenance.json")
     $credentialLines = "protocol=https`nhost=github.com`n`n" | git credential fill
     if ($LASTEXITCODE -ne 0) { throw 'GitHub credentials are unavailable.' }
     $credentialFields = @{}
@@ -46,7 +53,7 @@ try {
         $body = @{name="FileEncrypt $version";body=$notes} | ConvertTo-Json
         $release = Invoke-RestMethod -Method Patch -Uri "$api/releases/$($release.id)" -Headers $headers -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($body))
     }
-    foreach ($path in @($installer, "$installer.sig", $manifestPath)) {
+    foreach ($path in $artifactPaths) {
         $name = [IO.Path]::GetFileName($path)
         $localHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
         $existing = @($release.assets) | Where-Object { $_.name -eq $name } | Select-Object -First 1
@@ -60,7 +67,7 @@ try {
         Write-Host "Uploaded and verified $name"
     }
     $release = Invoke-RestMethod -Uri "$api/releases/$($release.id)" -Headers $headers
-    foreach ($path in @($installer, "$installer.sig", $manifestPath)) {
+    foreach ($path in $artifactPaths) {
         $name = [IO.Path]::GetFileName($path)
         $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
         $asset = @($release.assets) | Where-Object { $_.name -eq $name } | Select-Object -First 1

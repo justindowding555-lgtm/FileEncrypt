@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 pub struct PublishedFile {
     pub path: PathBuf,
     file: File,
+    _parents: Vec<File>,
     identity: file_guard::Identity,
     size: u64,
     #[cfg(windows)]
@@ -101,6 +102,7 @@ pub fn write_with_receipt(
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
+    let parents = file_guard::pin_output_parents(output)?;
     let path = output.with_file_name(format!(
         ".fe-partial-{}",
         crate::crypto::opaque_file_name().to_string_lossy()
@@ -165,6 +167,7 @@ pub fn write_with_receipt(
     })();
     match result {
         Ok((identity, size, _receipt)) => Ok(PublishedFile {
+            _parents: parents,
             path: output.to_path_buf(),
             file: partial.file.take().unwrap(),
             identity,
@@ -190,6 +193,25 @@ pub fn write_with_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn output_ancestors_cannot_move_during_plaintext_publication() {
+        let dir = crate::test_support::TestDir::new();
+        let parent = dir.0.join("restored");
+        fs::create_dir(&parent).unwrap();
+        let output = parent.join("private.txt");
+        let moved = dir.0.join("moved");
+        let published = write(&output, false, None, |writer| {
+            writer.write_all(b"plaintext")?;
+            assert!(fs::rename(&parent, &moved).is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert!(fs::rename(&parent, &moved).is_err());
+        drop(published);
+        assert_eq!(fs::read(&output).unwrap(), b"plaintext");
+    }
+
     use crate::test_support::TestDir;
 
     #[cfg(windows)]

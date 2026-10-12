@@ -272,8 +272,16 @@ pub(crate) fn verify_named_reader(
     key: &[u8; 32],
     reader: &mut dyn Read,
 ) -> Result<String, CryptoError> {
+    verify_named_reader_with_sink(key, reader, &mut io::sink())
+}
+
+pub(crate) fn verify_named_reader_with_sink(
+    key: &[u8; 32],
+    reader: &mut dyn Read,
+    sink: &mut dyn Write,
+) -> Result<String, CryptoError> {
     let opened = open_named(reader, key)?;
-    decrypt_named_body(reader, &mut io::sink(), &opened)?;
+    decrypt_named_body(reader, sink, &opened)?;
     Ok(opened.name)
 }
 
@@ -643,6 +651,7 @@ pub fn decrypt_file_with_progress(
     transform(Direction::Decrypt, key, input, options, Some(callback))
 }
 
+#[cfg(test)]
 pub fn inspect_output_name(
     key: &[u8; 32],
     input: &Path,
@@ -702,7 +711,7 @@ pub(crate) fn verify_reader(
         | BUNDLE_VERSION
         | COMPRESSED_BUNDLE_VERSION
         | AUTH_BUNDLE_VERSION
-        | AUTH_COMPRESSED_BUNDLE_VERSION => verify_named_reader(key, &mut reader),
+        | AUTH_COMPRESSED_BUNDLE_VERSION => verify_named_reader_with_sink(key, &mut reader, sink),
         AEGIS_VERSION | LEGACY_VERSION => {
             if prefix[4] == AEGIS_VERSION {
                 decrypt_aegis(key, &mut reader, sink)?;
@@ -782,7 +791,9 @@ fn transform(
                             )
                         };
                         result?;
-                        check_progress(callback)
+                        check_progress(callback)?;
+                        source.check()?;
+                        Ok(())
                     },
                 )
             })
@@ -809,7 +820,9 @@ fn transform(
                                 decrypt_stream(key, &mut reader, writer)
                             };
                             result?;
-                            check_progress(callback)
+                            check_progress(callback)?;
+                            source.check()?;
+                            Ok(())
                         },
                     )
                 })
@@ -835,7 +848,9 @@ fn transform(
                                 decrypt_aegis(key, &mut reader, writer)
                             };
                             result?;
-                            check_progress(callback)
+                            check_progress(callback)?;
+                            source.check()?;
+                            Ok(())
                         },
                     )
                 })
@@ -942,7 +957,7 @@ fn decrypt_named(
         options,
         source,
         callback,
-        move |destination, _| {
+        move |destination, source| {
             publication::write_with_receipt(
                 destination,
                 options.overwrite,
@@ -950,7 +965,9 @@ fn decrypt_named(
                 options.remove_original,
                 |writer| {
                     decrypt_named_body(&mut reader, writer, &opened)?;
-                    check_progress(callback)
+                    check_progress(callback)?;
+                    source.check()?;
+                    Ok(())
                 },
             )
         },
@@ -1116,6 +1133,34 @@ struct OpenedNamed {
     original_size: Option<u64>,
     version: u8,
     binding: Option<BundleBinding>,
+}
+
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_authenticated_named(
+    master: &[u8; 32],
+    name: &str,
+    body: &[u8],
+    compressed: bool,
+    declared_size: u64,
+) -> Result<Vec<u8>, CryptoError> {
+    let mut output = Vec::new();
+    encrypt_aegis_bound(
+        master,
+        name,
+        &mut io::Cursor::new(body),
+        &mut output,
+        if compressed {
+            AUTH_COMPRESSED_BUNDLE_VERSION
+        } else {
+            AUTH_BUNDLE_VERSION
+        },
+        compressed.then_some(declared_size),
+        Some(BundleBinding {
+            id: [0x41; 16],
+            count: 1,
+        }),
+    )?;
+    Ok(output)
 }
 
 fn open_named(reader: &mut dyn Read, master: &[u8; 32]) -> Result<OpenedNamed, CryptoError> {
@@ -1558,9 +1603,11 @@ fn encrypt_stream(
     let aad = &header[..AAD_LEN];
     let chunk = CHUNK_SIZE as usize;
 
-    let mut current = SecretBytes(read_up_to(reader, chunk)?);
+    let mut current = SecretBytes(Vec::with_capacity(chunk + TAG_LEN));
+    let mut next = SecretBytes(Vec::with_capacity(chunk + TAG_LEN));
+    fill_buffer(reader, &mut current.0, chunk)?;
     loop {
-        let next = SecretBytes(read_up_to(reader, chunk)?);
+        fill_buffer(reader, &mut next.0, chunk)?;
         if next.0.is_empty() {
             encryptor
                 .encrypt_last_in_place(aad, &mut current.0)
@@ -1572,7 +1619,7 @@ fn encrypt_stream(
             .encrypt_next_in_place(aad, &mut current.0)
             .map_err(|_| CryptoError::EncryptFailed)?;
         writer.write_all(&current.0)?;
-        current = next;
+        std::mem::swap(&mut current, &mut next);
     }
     Ok(())
 }
@@ -1588,12 +1635,14 @@ fn decrypt_stream(
     let frame = header.chunk_size + TAG_LEN;
     let aad = header.aad.as_slice();
 
-    let mut current = SecretBytes(read_up_to(reader, frame)?);
+    let mut current = SecretBytes(Vec::with_capacity(frame));
+    let mut next = SecretBytes(Vec::with_capacity(frame));
+    fill_buffer(reader, &mut current.0, frame)?;
     if current.0.is_empty() {
         return Err(CryptoError::Truncated);
     }
     loop {
-        let next = SecretBytes(read_up_to(reader, frame)?);
+        fill_buffer(reader, &mut next.0, frame)?;
         if next.0.is_empty() {
             if current.0.len() < TAG_LEN {
                 return Err(CryptoError::Truncated);
@@ -1611,7 +1660,7 @@ fn decrypt_stream(
             .decrypt_next_in_place(aad, &mut current.0)
             .map_err(|_| CryptoError::AuthenticationFailed)?;
         writer.write_all(&current.0)?;
-        current = next;
+        std::mem::swap(&mut current, &mut next);
     }
     Ok(())
 }
@@ -1680,26 +1729,6 @@ fn fill_buffer(reader: &mut dyn Read, buf: &mut Vec<u8>, max: usize) -> Result<(
     }
     buf.truncate(filled);
     Ok(())
-}
-
-fn read_up_to(reader: &mut dyn Read, max: usize) -> Result<Vec<u8>, CryptoError> {
-    let mut buf = vec![0u8; max];
-    let mut filled = 0;
-    while filled < max {
-        let read = match reader.read(&mut buf[filled..]) {
-            Ok(read) => read,
-            Err(err) => {
-                buf.zeroize();
-                return Err(err.into());
-            }
-        };
-        match read {
-            0 => break,
-            n => filled += n,
-        }
-    }
-    buf.truncate(filled);
-    Ok(buf)
 }
 
 pub(crate) fn write_transformed(
@@ -1826,6 +1855,67 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_at_exact_header_nonce_and_name_boundaries_finishes() {
+        let dir = crate::test_support::TestDir::new();
+        let source = dir.0.join("secret.txt");
+        fs::write(&source, b"secret").unwrap();
+        let key = [7; 32];
+        let options = JobOptions {
+            overwrite: false,
+            remove_original: false,
+            key_file: None,
+            output_dir: None,
+        };
+        let encrypted = encrypt_file(&key, &source, &options).unwrap();
+        let bytes = fs::read(&encrypted).unwrap();
+        struct CancelAt<'a> {
+            bytes: &'a [u8],
+            at: usize,
+            consumed: usize,
+            calls: usize,
+        }
+        impl Read for CancelAt<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                assert!(self.calls < 2000, "cancellation retried indefinitely");
+                if self.consumed >= self.at {
+                    return Err(crate::operation::cancelled("job cancelled"));
+                }
+                let n = out.len().min(1).min(self.bytes.len());
+                out[..n].copy_from_slice(&self.bytes[..n]);
+                self.bytes = &self.bytes[n..];
+                self.consumed += n;
+                Ok(n)
+            }
+        }
+        for at in [
+            0,
+            1,
+            4,
+            5,
+            AEGIS_HEADER_LEN - 1,
+            AEGIS_HEADER_LEN,
+            AEGIS_HEADER_LEN + 31,
+            AEGIS_HEADER_LEN + 32,
+            AEGIS_HEADER_LEN + 33,
+        ] {
+            let mut reader = CancelAt {
+                bytes: &bytes,
+                at,
+                consumed: 0,
+                calls: 0,
+            };
+            let result = verify_reader(&key, &encrypted, &mut reader, &mut io::sink());
+            assert!(
+                matches!(result,Err(CryptoError::Io(error)) if error.kind()==io::ErrorKind::WouldBlock)
+            );
+            assert_eq!(reader.calls, at + 1);
+        }
+        // No protected source handle is retained after cancellation.
+        fs::write(&encrypted, &bytes).unwrap();
+    }
+
     use std::assert_matches;
     use std::sync::atomic::{AtomicU64, Ordering};
 

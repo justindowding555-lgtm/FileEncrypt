@@ -1,3 +1,6 @@
+// Fuzz builds expose only in-memory probes; application orchestration is unused.
+#![cfg_attr(fuzzing, allow(dead_code))]
+
 mod archive;
 mod archive_read;
 mod commands;
@@ -9,9 +12,14 @@ mod file_picker;
 mod file_selection;
 mod folder_index;
 mod folder_notifications;
+#[cfg(fuzzing)]
+pub mod fuzz_support;
+#[cfg(all(test, target_os = "linux"))]
+mod gtk_dependency_tests;
 mod key_file;
 mod key_monitor;
 mod key_protection;
+mod operation;
 mod publication;
 mod sandbox;
 mod source;
@@ -42,6 +50,13 @@ pub fn run() {
         .manage(verification::VerificationState::default())
         .manage(folder_index::FolderIndex::default())
         .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let state = window.state::<commands::AppState>();
+                    if !state.shutting_down.load(std::sync::atomic::Ordering::Acquire)
+                        || !commands::shutdown_ready(&state) { api.prevent_close(); }
+                }
+            }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 sandbox::preview_closed(window.app_handle(), window.label());
             }
@@ -56,12 +71,14 @@ pub fn run() {
             key_protection::restore(app.handle(), app.state::<commands::AppState>().inner())?;
             emergency::restore(app.handle(), app.state::<commands::AppState>().inner())?;
             commands::restore_saved_key(app.handle(), app.state::<commands::AppState>().inner());
+            key_protection::resume_setup(app.handle(), app.state::<commands::AppState>().inner());
             emergency::start_shortcuts(app.handle().clone());
             commands::start_key_monitor(app.handle().clone());
             sandbox::start_monitor(app.handle().clone());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler({
+            let handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> = Box::new(tauri::generate_handler![
             commands::get_status,
             commands::recheck_key_file,
             emergency::emergency_lock,
@@ -102,9 +119,12 @@ pub fn run() {
             commands::rotate_key,
             commands::check_for_updates,
             commands::install_update,
+            commands::cancel_update,
+            commands::prepare_shutdown,
             sandbox::open_sandbox,
             sandbox::read_sandbox_file,
             sandbox::check_sandbox,
+            sandbox::check_sandbox_preview,
             sandbox::close_sandbox,
             sandbox::open_sandbox_preview,
             sandbox::sandbox_preview_info,
@@ -112,13 +132,96 @@ pub fn run() {
             sandbox::cancel_sandbox_preview_read,
             sandbox::navigate_sandbox_preview,
             sandbox::close_sandbox_preview,
-        ])
+            ]);
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+                if !command_allowed(invoke.message.webview_ref().label(), invoke.message.command()) {
+                    invoke.resolver.reject("This command is available only from its authorized window.");
+                    return true;
+                }
+                let state = invoke.message.webview_ref().state::<commands::AppState>();
+                if state.shutting_down.load(std::sync::atomic::Ordering::Acquire)
+                    && !matches!(invoke.message.command(), "prepare_shutdown" | "get_status" | "cancel_job" | "cancel_update" | "remember_selected_files") {
+                    invoke.resolver.reject("Shutdown is waiting for file cleanup. Close the window again when cleanup finishes.");
+                    return true;
+                }
+                handler(invoke)
+            }
+        })
         .build(tauri::generate_context!())
         .expect("error while building FileEncrypt")
         .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = &event {
+                commands::request_shutdown(app.state::<commands::AppState>().inner());
+                if !commands::shutdown_ready(app.state::<commands::AppState>().inner()) {
+                    api.prevent_exit();
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        match commands::prepare_shutdown(app.clone()).await {
+                            Ok(()) => app.exit(0),
+                            Err(error) => { use tauri::Emitter; let _ = app.emit("shutdown-waiting", error); }
+                        }
+                    });
+                }
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<folder_index::FolderIndex>().stop();
                 commands::clear_key_on_close(app.state::<commands::AppState>().inner());
             }
         });
+}
+
+fn command_allowed(label: &str, command: &str) -> bool {
+    label == "main"
+        || (label.starts_with("sandbox-preview-")
+            && matches!(
+                command,
+                "sandbox_preview_info"
+                    | "check_sandbox_preview"
+                    | "read_sandbox_preview"
+                    | "cancel_sandbox_preview_read"
+                    | "navigate_sandbox_preview"
+                    | "close_sandbox_preview"
+            ))
+}
+#[cfg(test)]
+mod authorization_tests {
+    use super::command_allowed;
+    #[test]
+    fn previews_cannot_invoke_key_jobs_or_raw_sandbox_commands() {
+        for command in [
+            "generate_key",
+            "run_job",
+            "rotate_key",
+            "read_sandbox_file",
+            "check_sandbox",
+            "emergency_unlock",
+            "prepare_first_run",
+            "install_update",
+        ] {
+            assert!(command_allowed("main", command));
+            assert!(!command_allowed("sandbox-preview-1-1-1", command));
+            assert!(!command_allowed("unknown", command));
+        }
+        assert!(command_allowed(
+            "sandbox-preview-1-1-1",
+            "read_sandbox_preview"
+        ));
+        assert!(!command_allowed("unknown", "read_sandbox_preview"));
+    }
+
+    #[test]
+    fn every_private_preview_command_has_its_window_scoped_authorization() {
+        let source = include_str!("../../src/sandbox-preview.js");
+        for tail in source.split("previewInvoke(\"").skip(1) {
+            let command = tail.split('"').next().unwrap();
+            assert!(
+                command_allowed("sandbox-preview-1-1-1", command),
+                "Preview invokes a denied command: {command}"
+            );
+            assert!(!command_allowed("unknown", command));
+        }
+        for command in ["navigate_sandbox_preview", "sandbox_preview_info"] {
+            assert!(command_allowed("sandbox-preview-1-1-1", command));
+        }
+    }
 }

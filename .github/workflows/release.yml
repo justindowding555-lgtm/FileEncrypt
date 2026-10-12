@@ -4,45 +4,79 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
     runs-on: windows-latest
-    env:
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
+    # Configure required reviewers and branch restrictions for this environment
+    # in the repository settings. Store the signing secrets there.
+    environment: release
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          node-version: 22
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.14.1'
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Check signing configuration
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13.7'
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+        with:
+          toolchain: '1.99.0'
+          components: rustfmt, clippy
+      - name: Install locked dependencies and advisory checker
         shell: pwsh
         run: |
-          if (-not $env:TAURI_SIGNING_PRIVATE_KEY -or -not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
-            throw 'Set both TAURI_SIGNING_PRIVATE_KEY secrets before running this workflow.'
-          }
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
+          .\scripts\with-msvc.ps1 cargo install cargo-audit --version 0.22.2 --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo-audit installation failed.' }
       - name: Set updater public key
         shell: pwsh
         run: |
           $public = (Get-Content src-tauri/tauri.release.conf.json -Raw | ConvertFrom-Json).plugins.updater.pubkey
           if (-not $public) { throw 'The release public key is missing.' }
           "FILEENCRYPT_UPDATER_PUBKEY=$public" >> $env:GITHUB_ENV
-      - run: npm ci
+      - name: Run shared quality gates for the release commit
+        run: node scripts/quality-gate.mjs
       - name: Build signed NSIS updater artifact
-        run: npm run tauri build -- --config src-tauri/tauri.release.conf.json --bundles nsis
-      - name: Prepare update manifest and draft release
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        shell: pwsh
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY -or -not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+            throw 'Set both signing secrets on the protected release environment.'
+          }
+          npm run tauri build -- --locked --config src-tauri/tauri.release.conf.json --bundles nsis
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri release build failed.' }
+      - name: Record and validate build provenance
         shell: pwsh
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $installer = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter '*-setup.exe' | Select-Object -First 1
-          if (-not $installer) { throw 'NSIS installer was not generated.' }
-          .\scripts\create-update-manifest.ps1 -Version $version -InstallerPath $installer.FullName
-          $signature = "$($installer.FullName).sig"
-          $manifest = Join-Path $installer.DirectoryName 'latest.json'
-          gh release create "v$version" $installer.FullName $signature $manifest --target $env:GITHUB_SHA --draft --generate-notes
+          $installer = "src-tauri/target/release/bundle/nsis/FileEncrypt_${version}_x64-setup.exe"
+          node scripts/release-provenance.mjs record $installer
+          if ($LASTEXITCODE -ne 0) { throw 'Build provenance recording failed.' }
+          .\scripts\create-update-manifest.ps1 -Version $version -InstallerPath $installer -Repository '${{ github.repository }}'
+          node scripts/release-provenance.mjs verify $installer
+          if ($LASTEXITCODE -ne 0) { throw 'Build provenance validation failed.' }
+      - name: Create verified draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $installer = "src-tauri/target/release/bundle/nsis/FileEncrypt_${version}_x64-setup.exe"
+          $manifest = 'src-tauri/target/release/bundle/nsis/latest.json'
+          node scripts/release-provenance.mjs verify $installer
+          if ($LASTEXITCODE -ne 0) { throw 'Build provenance validation failed.' }
+          node scripts/verify-update.mjs $installer $manifest $env:GH_REPO
+          if ($LASTEXITCODE -ne 0) { throw 'Release artifact validation failed.' }
+          gh release create "v$version" $installer "$installer.sig" $manifest "$installer.provenance.json" --target $env:GITHUB_SHA --draft --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed.' }

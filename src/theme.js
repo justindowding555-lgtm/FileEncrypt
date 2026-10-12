@@ -25,6 +25,7 @@
   function applyTheme() {
     const theme = preference || (systemTheme.matches ? "dark" : "light");
     document.documentElement.dataset.theme = theme;
+    window.dispatchEvent(new CustomEvent("fileencrypt-theme-changed", { detail: { theme } }));
     syncWindowTheme(theme);
     const button = document.getElementById("theme-toggle");
     if (!button) return;

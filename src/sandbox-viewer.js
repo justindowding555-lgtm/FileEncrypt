@@ -6,7 +6,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
   const kind = document.body.dataset.kind;
   const media = document.getElementById("preview-media");
   const stage = document.getElementById("preview-stage");
-  let ready = false, failed = false, fit = true, scale = 1, gestureScale = null;
+  let ready = false, failed = false, fit = true, scale = 1, gestureScale = null, controlSize = 1;
   const send = (type, detail = {}) => parent.postMessage({ channel, type, ...detail }, "*");
   const fail = () => { if (!failed) { failed = true; send("error", { kind }); } };
   const fitScale = () => Math.min(1, Math.max(1, stage.clientWidth - 48) / media.naturalWidth, Math.max(1, stage.clientHeight - 48) / media.naturalHeight);
@@ -40,6 +40,13 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
   window.addEventListener("message", (event) => {
     if (event.source !== parent || event.data?.channel !== channel) return;
     const data = event.data;
+    if (data.type === "theme" && (data.theme === "light" || data.theme === "dark")) document.documentElement.dataset.theme = data.theme;
+    if (data.type === "size" && kind !== "image" && Number.isFinite(data.value) && data.value >= 1 && data.value <= 2) {
+      controlSize = data.value;
+      document.body.style.zoom = String(controlSize);
+      // Enlarged controls must remain reachable even in fixed-height players.
+      document.body.style.overflow = controlSize > 1 ? "auto" : "";
+    }
     if (data.type === "zoom" && kind === "image") {
       if (data.value === "fit") zoom("fit");
       else if (Number.isFinite(data.value)) zoom(data.value);
@@ -351,6 +358,11 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     paint();
   }
   document.addEventListener("keydown", (event) => {
+    if (kind !== "image" && !event.altKey && (event.ctrlKey || event.metaKey) && ["+", "=", "-", "0"].includes(event.key)) {
+      event.preventDefault();
+      send("size", { value: event.key === "0" ? 1 : Math.max(1, Math.min(2, controlSize + (event.key === "-" ? -0.25 : 0.25))) });
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       if (kind === "video" && document.getElementById("player")?.mediaKeys?.leaveFocus()) return;
@@ -380,6 +392,11 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       }
     }
   }, true);
+  if (kind !== "image") window.addEventListener("wheel", (event) => {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    send("size", { value: Math.max(1, Math.min(2, controlSize + (event.deltaY > 0 ? -0.25 : 0.25))) });
+  }, { passive: false });
   if (media) {
     media.addEventListener("error", fail);
     if (kind === "image") {
