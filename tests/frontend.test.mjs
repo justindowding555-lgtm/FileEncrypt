@@ -8,6 +8,8 @@ function fixture(invoke, script = "main", automaticVerification = false, automat
   let created = 0;
   let nextTimer = 0;
   const timers = new Map();
+  const frames = new Map();
+  let nextFrame = 0;
   const refs = new Map();
   const markup = fs.readFileSync(new URL(`../src/${script === "main" ? "index.html" : "sandbox-preview.html"}`, import.meta.url), "utf8");
   const markupIds = new Set([...markup.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
@@ -35,6 +37,8 @@ function fixture(invoke, script = "main", automaticVerification = false, automat
   }
   const documentHandlers = new Map(), windowHandlers = new Map();
   const document = { readyState: "loading", documentElement: { dataset: { theme: "light" }, style: {} }, addEventListener(name, callback) { documentHandlers.set(name, callback); }, defaultView: {
+    requestAnimationFrame(callback) { frames.set(++nextFrame, callback); return nextFrame; },
+    cancelAnimationFrame(id) { frames.delete(id); },
     getComputedStyle(target) { return { paddingTop: target.paddingTop || "0px", paddingBottom: target.paddingBottom || "0px", getPropertyValue() { return ""; } }; },
     ResizeObserver: class { constructor(callback) { this.callback = callback; resizeObservers.push(this); } observe(target) { this.target = target; } },
   },
@@ -64,7 +68,8 @@ function fixture(invoke, script = "main", automaticVerification = false, automat
   for (const file of ["explorer-icons.js", "sandbox-viewer.js", "sandbox-hashes.generated.js", "sandbox-content.js", "file-picker.js", `${script}.js`]) {
     vm.runInContext(fs.readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"), context);
   }
-  return { context, refs, timers, events, documentHandlers, windowHandlers, resize: () => resizeObservers.forEach((observer) => observer.callback()), count: () => created, evaluate: (code) => vm.runInContext(code, context),
+  return { context, refs, timers, frames, events, documentHandlers, windowHandlers, resize: () => resizeObservers.forEach((observer) => observer.callback()), count: () => created, evaluate: (code) => vm.runInContext(code, context),
+    fireFrame() { for (const [id, callback] of [...frames]) { frames.delete(id); callback(); } },
     fireTimer() {
       const [id, timer] = timers.entries().next().value;
       timers.delete(id);
@@ -659,7 +664,7 @@ test("bulk picker selection spans the filtered listing, skips blocked entries, a
   await settle();
   const rendered = all.refs.get("picker-list").children.length;
   all.refs.get("picker-search").value = "file-";
-  all.refs.get("picker-search").handlers.get("input")(); all.fireDelay(120);
+  all.refs.get("picker-search").handlers.get("input")(); all.fireFrame();
   all.refs.get("picker-select-visible").handlers.get("click")();
   assert.equal(all.refs.get("picker-selection").textContent, "100 files selected", "Bulk selection includes matches outside the virtual viewport");
   assert.ok(rendered < 100);
@@ -688,7 +693,7 @@ test("Shift picker ranges follow current sort and filter identities while retain
   ui.refs.get("picker-path").value = "C:/range";
   await ui.refs.get("picker-go").handlers.get("click")();
   ui.refs.get("picker-search").value = "alpha";
-  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireFrame();
   ui.refs.get("picker-sort").value = "name-desc";
   ui.refs.get("picker-sort").handlers.get("change")();
   pickerButton(ui, last).handlers.get("click")();
@@ -755,7 +760,7 @@ test("the file picker searches unlocked names and adds the actual encrypted path
   assert.equal(button.title, "private notes.txt\nC:/vault/opaque.fenc");
   assert.equal(pickerButton(ui, "C:/vault/link.fenc").disabled, true);
   ui.refs.get("picker-search").value = "PRIVATE NOTES";
-  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireFrame();
   assert.equal(ui.refs.get("picker-list").children.length, 1);
   pickerButton(ui, "C:/vault/opaque.fenc").handlers.get("click")();
   await ui.refs.get("picker-accept").handlers.get("click")();
@@ -764,7 +769,7 @@ test("the file picker searches unlocked names and adds the actual encrypted path
   assert.equal(ui.evaluate("state.selectionBusy"), false);
   assert.equal(ui.refs.get("picker-dialog").open, false);
   assert.equal(ui.refs.get("picker-list").children.length, 0);
-  assert.deepEqual(calls.map(({ command }) => command), ["browse_file_picker", "read_file_picker_names", "classify_file_picker_archives", "classify_file_picker_folders", "expand_dropped_paths"]);
+  assert.deepEqual(calls.map(({ command }) => command), ["browse_file_picker", "read_file_picker_names", "classify_file_picker_archives", "expand_dropped_paths"]);
 });
 
 test("picker dismissal keeps its layout until every exit transition finishes", async () => {
@@ -1017,7 +1022,7 @@ test("an unavailable startup folder falls back to Home and budget-limited work i
   assert.equal(ui.refs.get("indexing-progress").hidden, false);
   assert.equal(ui.refs.get("indexing-progress-count").textContent, "Indexing deferred (0 / 1)", "Stopped work must not look like a running index");
   assert.equal(ui.refs.get("indexing-progress-bar").hidden, true);
-  assert.match(ui.refs.get("indexing-progress-bar").attributes.get("aria-valuetext"), /remaining checks run when browsing/);
+  assert.match(ui.refs.get("indexing-progress-bar").attributes.get("aria-valuetext"), /remaining checks run with Encrypted only/);
 });
 
 test("background indexing keeps incomplete results across pauses and does not report false completion", async () => {
@@ -1084,16 +1089,17 @@ test("picker indexing progress covers folders, archive checks, and readable name
     if (command === "classify_file_picker_folders") return new Promise((resolve) => { folders = resolve; });
   });
   ui.evaluate("filePicker.init(); state.keyLoaded=true; filePicker.open('files')");
+  setPickerEncryptedOnly(ui, true);
   await settle();
   assert.equal(ui.refs.get("picker-status").textContent, "(1/5) finished indexing");
   assert.equal(ui.refs.get("picker-index-spinner").hidden, false);
   assert.equal(ui.refs.get("indexing-progress").hidden, true);
   ui.refs.get("picker-search").value = "nothing matches";
-  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireFrame();
   assert.equal(ui.refs.get("picker-status").textContent, "(1/5) finished indexing", "The total includes filtered and offscreen items");
   assert.equal(ui.refs.get("indexing-progress").hidden, true);
   ui.refs.get("picker-search").value = "";
-  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireFrame();
   folders(["a", "b"].map((name) => ({ input: `C:/vault/${name}`, containsEncrypted: false, error: null })));
   await settle();
   assert.equal(ui.refs.get("picker-status").textContent, "(3/5) finished indexing");
@@ -1115,6 +1121,7 @@ test("picker indexing progress covers folders, archive checks, and readable name
   assert.equal(bundle.children[1].textContent, "Photos.zip");
   assert.equal(bundle.children[2].hidden, true);
   assert.equal(bundle.title, "Photos.zip\nC:/vault/bundle.zip");
+  setPickerEncryptedOnly(ui, false);
   assert.ok(pickerButton(ui, "C:/vault/a"), "unchecked filter must keep empty folders browsable");
   ui.refs.get("picker-cancel").handlers.get("click")();
   assert.equal(ui.refs.get("picker-index-spinner").hidden, true);
@@ -1139,6 +1146,7 @@ test("the header indicator hides throughout picker work and returns after closin
   assert.equal(ui.evaluate("document.activeElement"), focus);
   assert.equal(indicator.hidden, false);
   ui.evaluate("filePicker.open('files')");
+  setPickerEncryptedOnly(ui, true);
   assert.equal(indicator.hidden, true, "Opening the picker immediately hides the background indicator");
   assert.deepEqual(layers, []);
   await settle();
@@ -1187,6 +1195,7 @@ test("picker folder indexing pauses during file jobs and discards the older batc
     if (command === "classify_file_picker_folders") return new Promise((resolve) => requests.push({ args, resolve }));
   });
   ui.evaluate("filePicker.init(); filePicker.open('files')");
+  setPickerEncryptedOnly(ui, true);
   await settle();
   ui.evaluate("state.jobRunning=true; renderControls()");
   assert.match(ui.refs.get("picker-status").textContent, /Paused during file processing/);
@@ -1213,7 +1222,7 @@ test("the encrypted-only filter hides ordinary ZIPs and recognizes encrypted ZIP
       pickerEntry("C:/vault/subfolder", { folder: true }), pickerEntry("C:/vault/link.zip", { selectable: false }),
     ]);
     if (command === "classify_file_picker_archives") {
-      assert.equal(JSON.stringify(args.paths), '["C:/vault/ordinary.zip","C:/vault/bundle.zip"]');
+      assert.deepEqual([...args.paths].sort(), ["C:/vault/bundle.zip", "C:/vault/ordinary.zip"]);
       return new Promise((resolve) => { classify = resolve; });
     }
     if (command === "classify_file_picker_folders") return args.paths.map((input) => ({ input, containsEncrypted: true, error: null }));
@@ -1318,9 +1327,9 @@ test("a backend batch rechecks affected folders immediately and normalizes Windo
   assert.ok(pickerButton(ui, "C:/vault/a"), "an invalidated negative must stay visible pending its new check");
   assert.equal(pickerButton(ui, "C:/vault/b"), undefined);
   assert.equal(ui.timers.size, 0, "the frontend must not add a second debounce window");
-  assert.equal(scans.length, 3, "the batch starts revalidation synchronously");
+  assert.equal(scans.length, 2, "the batch starts revalidation synchronously");
   await settle();
-  assert.deepEqual(scans, [["C:/vault/a", "C:/vault/b"], ["C:/vault/a", "C:/vault/b"], ["C:/vault/a"]]);
+  assert.deepEqual(scans, [["C:/vault/a", "C:/vault/b"], ["C:/vault/a"]]);
   assert.equal(browses, 1, "a deep change must not reread the current directory");
   assert.ok(pickerButton(ui, "C:/vault/a"));
   ui.refs.get("picker-cancel").handlers.get("click")();
@@ -1370,7 +1379,7 @@ test("live directory updates preserve search, view, selection, and unchanged fol
   pickerButton(ui, "C:/vault/match.fenc").handlers.get("click")();
   ui.refs.get("picker-grid").handlers.get("click")();
   ui.refs.get("picker-search").value = "match";
-  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireFrame();
   updated = true;
   ui.evaluate('filePicker.applyChanges({paths:["C:/vault/match-new.fenc"]})');
   await settle();
@@ -1380,7 +1389,7 @@ test("live directory updates preserve search, view, selection, and unchanged fol
   assert.equal(ui.refs.get("picker-list").className, "explorer-grid");
   assert.equal(ui.refs.get("picker-selection").textContent, "1 file selected");
   assert.equal(ui.refs.get("picker-back").disabled, true, "refreshing must not add a history entry");
-  assert.deepEqual(scans, [["C:/vault/empty"], ["C:/vault/empty"]]);
+  assert.deepEqual(scans, [["C:/vault/empty"]]);
   ui.refs.get("picker-cancel").handlers.get("click")();
   await picking;
 });
@@ -1405,13 +1414,13 @@ test("manual refresh and watcher reset force folder revalidation without losing 
   pickerButton(ui, "C:/vault/one.fenc").handlers.get("click")();
   await ui.refs.get("picker-refresh").handlers.get("click")();
   await settle();
-  assert.equal(scans, 3);
+  assert.equal(scans, 2);
   assert.equal(pickerButton(ui, "C:/vault/sub"), undefined);
   assert.equal(pickerButton(ui, "C:/vault/one.fenc").attributes.get("aria-pressed"), "true");
   assert.equal(ui.refs.get("picker-refresh").disabled, false);
   ui.evaluate('filePicker.applyChanges({reset:true})');
   await settle();
-  assert.equal(scans, 4);
+  assert.equal(scans, 3);
   assert.equal(commands.filter((command) => command === "refresh_file_picker_index").length, 2);
   ui.refs.get("picker-cancel").handlers.get("click")();
   await picking;
@@ -1590,7 +1599,7 @@ test("the encrypted filter hides empty folder trees, preserves encrypted descend
   ui.evaluate("filePicker.init()");
   const picking = ui.evaluate('filePicker.open("folder")');
   await settle();
-  assert.equal(scans.length, 1, "opening the picker starts indexing before enabling the filter");
+  assert.equal(scans.length, 0, "ordinary browsing defers recursive checks");
   pickerButton(ui, "C:/vault/empty").handlers.get("click")();
   assert.equal(ui.refs.get("picker-selection").textContent, "Folder: empty");
   setPickerEncryptedOnly(ui, true);
@@ -1603,7 +1612,7 @@ test("the encrypted filter hides empty folder trees, preserves encrypted descend
   assert.match(pickerButton(ui, "C:/vault/unreadable").children[2].textContent, /Could not fully check/);
   assert.match(pickerButton(ui, "C:/vault/unreadable").title, /Access denied/);
   assert.match(ui.refs.get("picker-status").textContent, /could not be checked/);
-  assert.deepEqual(scans.map((batch) => batch.length), [4, 4]);
+  assert.deepEqual(scans.map((batch) => batch.length), [4]);
   setPickerEncryptedOnly(ui, false);
   assert.ok(pickerButton(ui, "C:/vault/empty"));
   assert.ok(pickerButton(ui, "C:/vault/link"));
@@ -1611,7 +1620,7 @@ test("the encrypted filter hides empty folder trees, preserves encrypted descend
   setPickerEncryptedOnly(ui, true);
   await settle();
   assert.ok(pickerButton(ui, "C:/vault/empty"), "toggling the filter refreshes folders changed on disk");
-  assert.equal(scans.length, 3);
+  assert.equal(scans.length, 2);
   ui.refs.get("picker-cancel").handlers.get("click")();
   await picking;
 });
@@ -1632,7 +1641,7 @@ test("folder presence checks use small batches and finish with an empty list whe
   setPickerEncryptedOnly(ui, true);
   assert.equal(ui.refs.get("picker-index-spinner").hidden, false);
   await settle();
-  assert.deepEqual(batches, [4, 4, 1, 4, 4, 1]);
+  assert.deepEqual(batches, [4, 4, 1]);
   assert.equal(ui.refs.get("picker-list").children.length, 0);
   assert.equal(ui.refs.get("picker-empty").hidden, false);
   assert.equal(ui.refs.get("picker-index-spinner").hidden, true);
@@ -1652,7 +1661,7 @@ test("late folder scans cannot undo a forced refresh, replace a new location, or
   await settle();
   setPickerEncryptedOnly(ui, true);
   setPickerEncryptedOnly(ui, false);
-  assert.equal(ui.refs.get("picker-index-spinner").hidden, false, "indexing continues before the filter is enabled");
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, true, "turning off the filter stops foreground indexing");
   await ui.refs.get("picker-refresh").handlers.get("click")();
   await settle();
   setPickerEncryptedOnly(ui, true);
@@ -1792,7 +1801,7 @@ test("picker scrolling unloads distant rows, preserves selections, and supports 
   scroll.handlers.get("scroll")();
   assert.equal(scroll.scrollTop, parseFloat(list.style.height) - 374, "the final row stays reachable with viewport padding");
   ui.refs.get("picker-search").value = "000";
-  ui.refs.get("picker-search").handlers.get("input")(); ui.fireDelay(120);
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireFrame();
   assert.equal(scroll.scrollTop, 0);
   assert.equal(list.children.length, 1);
   assert.equal(pickerButton(ui, "C:/vault/000.fenc").attributes.get("aria-pressed"), "true");
@@ -4928,11 +4937,12 @@ test("picker metadata batches update rows without remounting the unchanged viewp
   const ui = fixture(async (command, args) => {
     if (command === "browse_file_picker") return pickerDirectory("C:/vault", Array.from({ length: 400 }, (_, id) => pickerEntry(`C:/vault/folder-${id}`, { folder: true })));
     if (command === "classify_file_picker_folders") {
-      if (!finishFolders) return new Promise((resolve) => { finishFolders = () => resolve(args.paths.map((input) => ({ input, containsEncrypted: false }))); });
-      return args.paths.map((input) => ({ input, containsEncrypted: false }));
+      if (!finishFolders) return new Promise((resolve) => { finishFolders = () => resolve(args.paths.map((input) => ({ input, containsEncrypted: true }))); });
+      return args.paths.map((input) => ({ input, containsEncrypted: true }));
     }
   });
   ui.evaluate('filePicker.init(); filePicker.open("files")');
+  setPickerEncryptedOnly(ui, true);
   await settle();
   const before = ui.count();
   const button = ui.refs.get("picker-list").children[0].children[0];
@@ -4941,6 +4951,209 @@ test("picker metadata batches update rows without remounting the unchanged viewp
   assert.equal(ui.count(), before);
   assert.equal(ui.refs.get("picker-list").children[0].children[0], button);
   assert.match(ui.refs.get("picker-status").textContent, /400\/400/);
+});
+
+test("picker search coalesces input in one frame and cancels it on navigation and close", async () => {
+  const ui = fixture(async (command, args) => command === "browse_file_picker"
+    ? pickerDirectory(args.path || "C:/vault", [pickerEntry(`${args.path || "C:/vault"}/one.txt`), pickerEntry(`${args.path || "C:/vault"}/two.txt`)]) : undefined);
+  ui.evaluate('filePicker.init(); filePicker.open("files")');
+  await settle();
+  const search = ui.refs.get("picker-search");
+  for (const query of ["one", "two"]) { search.value = query; search.handlers.get("input")(); }
+  assert.equal(ui.frames.size, 1);
+  assert.equal(ui.refs.get("picker-item-count").textContent, "2 items");
+  assert.equal(ui.timers.size, 0);
+  ui.fireFrame();
+  assert.equal(ui.refs.get("picker-item-count").textContent, "1 item");
+  assert.ok(pickerButton(ui, "C:/vault/two.txt"));
+  search.value = "old query"; search.handlers.get("input")();
+  ui.refs.get("picker-path").value = "D:/other";
+  await ui.refs.get("picker-go").handlers.get("click")();
+  assert.equal(ui.frames.size, 0);
+  ui.fireFrame();
+  assert.equal(search.value, "");
+  assert.equal(ui.refs.get("picker-item-count").textContent, "2 items");
+  search.handlers.get("input")();
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  assert.equal(ui.frames.size, 0);
+});
+
+test("watched picker directories and names survive navigation and reopening but names clear on key changes", async () => {
+  let browses = 0, names = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") { browses++; const path = args.path || "C:/vault"; return { ...pickerDirectory(path, [pickerEntry(`${path}/opaque.fenc`)]), cacheable: true }; }
+    if (command === "read_file_picker_names") { names++; return args.paths.map((input) => ({ input, originalName: `private-${args.keyRevision}.txt` })); }
+  });
+  ui.evaluate('filePicker.init(); state.keyLoaded=true; state.keyRevision=1; filePicker.open("files")');
+  await settle();
+  for (const path of ["D:/other", "C:/vault"]) {
+    ui.refs.get("picker-path").value = path;
+    await ui.refs.get("picker-go").handlers.get("click")();
+    await settle();
+  }
+  assert.equal(browses, 2); assert.equal(names, 2);
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  ui.evaluate('filePicker.open("files")'); await settle();
+  assert.equal(browses, 2); assert.equal(names, 2);
+  assert.equal(pickerButton(ui, "C:/vault/opaque.fenc").children[1].textContent, "private-1.txt");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  ui.evaluate('state.keyLoaded=false; filePicker.applyStatus(); filePicker.open("files")'); await settle();
+  assert.equal(pickerButton(ui, "C:/vault/opaque.fenc").children[1].textContent, "opaque.fenc");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  ui.evaluate('state.keyLoaded=true; state.keyRevision=2; filePicker.applyStatus(); filePicker.open("files")'); await settle();
+  assert.equal(browses, 2); assert.equal(names, 3);
+  assert.equal(pickerButton(ui, "C:/vault/opaque.fenc").children[1].textContent, "private-2.txt");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("closed picker caches invalidate on file edits, ancestor changes, resets, and emergency lock", async () => {
+  for (const change of [{ paths: ["c:/VAULT/one.fenc"] }, { paths: ["C:/vault"] }, { reset: true }, { lock: true }]) {
+    let browses = 0, names = 0;
+    const ui = fixture(async (command, args) => {
+      if (command === "browse_file_picker") { browses++; return { ...pickerDirectory("C:/vault", [pickerEntry("C:/vault/one.fenc")]), cacheable: true }; }
+      if (command === "read_file_picker_names") return args.paths.map((input) => ({ input, originalName: `version-${++names}.txt` }));
+    });
+    ui.evaluate('filePicker.init(); state.keyLoaded=true; state.keyRevision=1; filePicker.open("files")'); await settle();
+    ui.refs.get("picker-cancel").handlers.get("click")();
+    ui.evaluate('filePicker.applyChanges({paths:["C:/vault-other/one.fenc"]}); filePicker.open("files")'); await settle();
+    assert.equal(browses, 1, "A prefix sibling must not invalidate the cached directory");
+    ui.refs.get("picker-cancel").handlers.get("click")();
+    if (change.lock) ui.evaluate('state.emergencyLocked=true; filePicker.applyStatus(); state.emergencyLocked=false; filePicker.applyStatus()');
+    else { ui.context.change = change; ui.evaluate('filePicker.applyChanges(change)'); }
+    ui.evaluate('filePicker.open("files")'); await settle();
+    assert.equal(browses, 2); assert.equal(names, 2);
+    assert.equal(pickerButton(ui, "C:/vault/one.fenc").children[1].textContent, "version-2.txt");
+    ui.refs.get("picker-cancel").handlers.get("click")();
+  }
+});
+
+test("picker caches expire, bypass unmonitored folders, and always honor manual refresh", async () => {
+  for (const cacheable of [true, false]) {
+    let browses = 0, refreshes = 0, now = 1000;
+    const ui = fixture(async (command) => {
+      if (command === "browse_file_picker") { browses++; return { ...pickerDirectory("C:/vault", []), cacheable }; }
+      if (command === "refresh_file_picker_index") refreshes++;
+    });
+    ui.context.Date = class extends Date { static now() { return now; } };
+    ui.evaluate('filePicker.init(); filePicker.open("files")'); await settle();
+    ui.refs.get("picker-cancel").handlers.get("click")();
+    ui.evaluate('filePicker.open("files")'); await settle();
+    assert.equal(browses, cacheable ? 1 : 2);
+    await ui.refs.get("picker-refresh").handlers.get("click")(); await settle();
+    assert.equal(refreshes, 1); assert.equal(browses, cacheable ? 2 : 3);
+    ui.refs.get("picker-cancel").handlers.get("click")();
+    now += 31000;
+    ui.evaluate('filePicker.open("files")'); await settle();
+    assert.equal(browses, cacheable ? 3 : 4);
+    ui.refs.get("picker-cancel").handlers.get("click")();
+  }
+});
+
+test("late names cannot fill a cached directory after the picker has closed and reopened", async () => {
+  const requests = [];
+  let browses = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") { browses++; return { ...pickerDirectory("C:/vault", [pickerEntry("C:/vault/opaque.fenc")]), cacheable: true }; }
+    if (command === "read_file_picker_names") return new Promise((resolve) => requests.push({ args, resolve }));
+  });
+  ui.evaluate('filePicker.init(); state.keyLoaded=true; filePicker.open("files")'); await settle();
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  ui.evaluate('filePicker.open("files")'); await settle();
+  assert.equal(browses, 1); assert.equal(requests.length, 2);
+  requests[0].resolve([{ input: "C:/vault/opaque.fenc", originalName: "stale.txt" }]); await settle();
+  assert.equal(pickerButton(ui, "C:/vault/opaque.fenc").children[1].textContent, "opaque.fenc");
+  requests[1].resolve([{ input: "C:/vault/opaque.fenc", originalName: "current.txt" }]); await settle();
+  assert.equal(pickerButton(ui, "C:/vault/opaque.fenc").children[1].textContent, "current.txt");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("picker name batches prioritize the viewport again after scrolling", async () => {
+  const requests = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", Array.from({ length: 100 }, (_, index) => pickerEntry(`C:/vault/file-${String(index).padStart(3, "0")}.fenc`)));
+    if (command === "read_file_picker_names") return new Promise((resolve) => requests.push({ args, resolve }));
+  });
+  ui.evaluate('filePicker.init(); state.keyLoaded=true; filePicker.open("files")'); await settle();
+  assert.equal(requests[0].args.paths[0], "C:/vault/file-000.fenc");
+  const scroll = ui.refs.get("picker-scroll");
+  scroll.scrollTop = 60 * 56; scroll.handlers.get("scroll")();
+  requests[0].resolve(requests[0].args.paths.map((input) => ({ input, originalName: input.split("/").at(-1) }))); await settle();
+  assert.deepEqual([...requests[1].args.paths].slice(0, 16), Array.from({ length: 16 }, (_, index) => `C:/vault/file-${String(index + 56).padStart(3, "0")}.fenc`));
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("ordinary picker browsing defers recursive folders and offscreen ZIPs until needed", async () => {
+  const archives = [], folders = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [pickerEntry("C:/vault/folder", { folder: true }),
+      ...Array.from({ length: 40 }, (_, index) => pickerEntry(`C:/vault/a-${index}.txt`)), pickerEntry("C:/vault/z-one.zip"), pickerEntry("C:/vault/z-two.zip")]);
+    if (command === "classify_file_picker_archives") { archives.push([...args.paths]); return args.paths.map((input) => ({ input, encrypted: false })); }
+    if (command === "classify_file_picker_folders") { folders.push([...args.paths]); return args.paths.map((input) => ({ input, containsEncrypted: false })); }
+  });
+  ui.evaluate('filePicker.init(); filePicker.open("files")'); await settle();
+  assert.equal(archives.length, 0); assert.equal(folders.length, 0);
+  assert.equal(ui.refs.get("picker-index-spinner").hidden, true);
+  const scroll = ui.refs.get("picker-scroll");
+  scroll.scrollTop = 40 * 56; scroll.handlers.get("scroll")(); await settle();
+  assert.deepEqual(archives, [["C:/vault/z-one.zip", "C:/vault/z-two.zip"]]);
+  assert.equal(folders.length, 0);
+  setPickerEncryptedOnly(ui, true); await settle();
+  assert.deepEqual(folders, [["C:/vault/folder"]]);
+  assert.equal(ui.refs.get("picker-list").children.length, 0);
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("search still discovers original names inside ZIPs initially outside the viewport", async () => {
+  const archives = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [
+      ...Array.from({ length: 40 }, (_, index) => pickerEntry(`C:/vault/a-${index}.txt`)), pickerEntry("C:/vault/z-opaque.zip")]);
+    if (command === "classify_file_picker_archives") { archives.push([...args.paths]); return args.paths.map((input) => ({ input, encrypted: true })); }
+    if (command === "read_file_picker_names") return args.paths.map((input) => ({ input, originalName: "Private notes.zip" }));
+  });
+  ui.evaluate('filePicker.init(); state.keyLoaded=true; filePicker.open("files")'); await settle();
+  assert.equal(archives.length, 0);
+  const search = ui.refs.get("picker-search");
+  search.value = "Private"; search.handlers.get("input")(); ui.fireFrame(); await settle();
+  assert.deepEqual(archives, [["C:/vault/z-opaque.zip"]]);
+  assert.equal(ui.refs.get("picker-item-count").textContent, "1 item");
+  assert.equal(pickerButton(ui, "C:/vault/z-opaque.zip").children[1].textContent, "Private notes.zip");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("a late startup browse cannot replace the cache populated by manual refresh", async () => {
+  let browses = 0, finishStartup;
+  const ui = fixture(async (command) => {
+    if (command !== "browse_file_picker") return;
+    browses++;
+    if (browses === 1) return new Promise((resolve) => { finishStartup = resolve; });
+    return { ...pickerDirectory("C:/vault", [pickerEntry(`C:/vault/${browses === 2 ? "before" : "after"}.txt`)]), cacheable: true };
+  });
+  ui.evaluate('filePicker.init(); filePicker.startWarmup(); filePicker.open("files")'); await settle();
+  await ui.refs.get("picker-refresh").handlers.get("click")(); await settle();
+  finishStartup({ ...pickerDirectory("C:/vault", [pickerEntry("C:/vault/stale.txt")]), cacheable: true }); await settle();
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  ui.evaluate('filePicker.open("files")'); await settle();
+  assert.equal(browses, 3);
+  assert.ok(pickerButton(ui, "C:/vault/after.txt"));
+  assert.equal(pickerButton(ui, "C:/vault/stale.txt"), undefined);
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("a deep change while closed invalidates cached folder presence without rereading its parent", async () => {
+  let browses = 0, scans = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") { browses++; return { ...pickerDirectory("C:/vault", [pickerEntry("C:/vault/sub", { folder: true })]), cacheable: true }; }
+    if (command === "classify_file_picker_folders") { scans++; return args.paths.map((input) => ({ input, containsEncrypted: scans > 1 })); }
+  });
+  ui.evaluate('filePicker.init(); filePicker.open("files")');
+  setPickerEncryptedOnly(ui, true); await settle();
+  assert.equal(ui.refs.get("picker-list").children.length, 0);
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  ui.evaluate('filePicker.applyChanges({folders:["c:/VAULT/sub"],paths:["C:/vault/sub/deep/new.fenc"]}); filePicker.open("files")'); await settle();
+  assert.equal(browses, 1); assert.equal(scans, 2);
+  assert.ok(pickerButton(ui, "C:/vault/sub"));
+  ui.refs.get("picker-cancel").handlers.get("click")();
 });
 
 test("changed selected files invalidate verification while unrelated files keep their results", async () => {

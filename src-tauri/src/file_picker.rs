@@ -132,6 +132,7 @@ pub struct PickerDirectory {
     parent: Option<String>,
     entries: Vec<PickerEntry>,
     locations: Vec<PickerLocation>,
+    cacheable: bool,
 }
 
 #[derive(Serialize)]
@@ -162,7 +163,8 @@ pub struct PickerFolder {
 // accumulating descendant paths, and report incomplete scans separately from
 // empty folders so an unreadable subtree cannot hide encrypted files.
 fn folder_contains_encrypted(path: &Path, limit: usize) -> Result<bool, String> {
-    let mut budget = ScanBudget::limited(limit, None, &|| false);
+    let mut budget = ScanBudget::background(&|| false);
+    budget.remaining = limit;
     scan_folder(path, &mut budget)
 }
 
@@ -202,8 +204,7 @@ fn scan_folder(path: &Path, budget: &mut ScanBudget<'_>) -> Result<bool, String>
             continue;
         }
         if kind.is_dir() {
-            let path = entry.path();
-            match fs::symlink_metadata(&path) {
+            match entry.metadata() {
                 Ok(metadata) if crate::file_guard::is_link(&metadata) => continue,
                 Ok(_) => {}
                 Err(error) => {
@@ -359,7 +360,7 @@ fn directory(path: &Path) -> Result<PickerDirectory, String> {
         }
         let entry = entry.map_err(|error| error.to_string())?;
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        let metadata = entry.metadata().map_err(|error| error.to_string())?;
         let link = crate::file_guard::is_link(&metadata);
         let folder = appears_as_folder(&metadata);
         let selectable = !link && (folder || metadata.is_file());
@@ -394,6 +395,7 @@ fn directory(path: &Path) -> Result<PickerDirectory, String> {
             .transpose()?,
         entries,
         locations: Vec::new(),
+        cacheable: false,
     })
 }
 
@@ -515,7 +517,11 @@ pub async fn browse_file_picker(
             .map(PathBuf::from)
             .map(Ok)
             .unwrap_or_else(|| app.path().home_dir().map_err(|error| error.to_string()))?;
+        let index = app.state::<crate::folder_index::FolderIndex>();
+        let monitored = index.monitor_directory(&path);
+        let revision = index.revision();
         let mut result = directory(&path)?;
+        result.cacheable = monitored && revision == index.revision();
         result.locations = locations(&app);
         Ok(result)
     })

@@ -14,6 +14,7 @@ The performance audit changes are implemented without changing ciphertext format
 | Preview allocations | Reserve from ciphertext size within existing preview limits. Grow compressed previews only as needed and wipe the old plaintext allocation before replacement. |
 | Preflight | Cache path normalization and shared-parent metadata within one plan. Discard these caches before the next plan. |
 | Selection persistence | Coalesce rapid changes over 150 ms, serialize writes, and retain revision ordering. Main-window close waits for the final pending save. |
+| File picker | Reuse directory-entry metadata, schedule search on the next animation frame, prioritize visible headers, and cache monitored directories and key-scoped names in memory. |
 
 ## Catalog measurement
 
@@ -34,6 +35,24 @@ Measured on this Windows development environment with Node v24.14.1:
 | Search filter, all names match | 1,170.3 ms | 0.473 ms |
 
 These are JavaScript catalog measurements, not full UI timings or encryption throughput benchmarks. Runtime, locale, and machine load affect the results.
+
+## File picker measurement (2026-10-12)
+
+Run `node scripts/benchmark-file-picker.mjs` to measure the actual directory and selection functions on synthetic folders and the picker catalog in a mock DOM. Native functions are compiled with unoptimized development settings; nine warmed samples provide each median. The comparison changes only the per-entry metadata call in the listing function.
+
+| Files | Separate metadata queries | Directory-entry metadata | Updated folder collection |
+| --- | ---: | ---: | ---: |
+| 100 | 3.728 ms | 0.231 ms | 0.453 ms |
+| 1,000 | 33.315 ms | 1.597 ms | 2.658 ms |
+| 10,000 | 318.715 ms | 13.914 ms | 22.397 ms |
+
+These measurements exclude IPC, native watcher setup, webview layout and paint, encrypted headers, and network/cloud latency. They are not direct Everything Search comparisons. Search now coalesces input on one animation frame; the benchmark exercises the 16 ms fallback instead of the previous fixed 120 ms delay.
+
+Listings cache only when the native directory watch is available and no filesystem change occurred during enumeration. The cache retains at most 24 directories and 20,000 entries, expires after 30 seconds, and invalidates on filesystem changes even while the picker is closed. Refresh always rereads the directory. Original names stay in memory and clear on key changes, key loss, disconnection, or emergency lock.
+
+Visible names take priority in each batch. Ordinary browsing inspects only visible ZIPs; search, type sorting, and Encrypted only inspect other archives when needed. Recursive folder checks run for Encrypted only. Startup warm-up stops at its existing 250 ms / 2,000-entry budget, and remaining trees are deferred to the filter. Archive-header work also counts toward the full folder scan limit.
+
+Validation for these changes: 236 JavaScript tests and 224 Rust library tests passed, including cache/key invalidation, delayed responses, native directory recreation notifications, and existing junction/selection guards. ESLint, HTML checks, Rust formatting, and strict Clippy passed. No smoke tests, production builds, installers, or release packages were run.
 
 ## Validation
 

@@ -13,9 +13,16 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
   const selectionLimit = 10000;
   const picker = { active: false, mode: "files", path: "", parent: null, lastPath: null,
     entries: [], entryPaths: new Map(), locations: [], selected: new Map(), folder: null, history: [], historyIndex: -1,
-    generation: 0, nameGeneration: 0, folderGeneration: 0, archiveGeneration: 0, loading: false, refreshing: false, navigationFailed: false, reading: false, checkingFolders: false, accepting: false,
+    generation: 0, nameGeneration: 0, folderGeneration: 0, archiveGeneration: 0, loading: false, refreshing: false, navigationFailed: false, reading: false, checkingFolders: false, classifyingArchives: false, accepting: false,
     query: "", encryptedOnly: false, sort: "name", view: "details", error: "", selectionMessage: "", anchor: null, rows: new Map(), resolve: null };
-  let keyRevision = null, keyLoaded = false, keyFingerprint = null;
+  let keyRevision = null, keyLoaded = false, keyFingerprint = null, namesBlocked = false;
+  const directories = new Map();
+  const cacheLifetime = 30000, cachedEntryLimit = 20000, cachedDirectoryLimit = 24;
+  let cachedEntries = 0, cacheEpoch = 0, homePath = null;
+  const requestFrame = (callback) => document.defaultView?.requestAnimationFrame
+    ? document.defaultView.requestAnimationFrame(callback) : setTimeout(callback, 16);
+  const cancelFrame = (id) => document.defaultView?.cancelAnimationFrame
+    ? document.defaultView.cancelAnimationFrame(id) : clearTimeout(id);
   let closingPresentation = null, hiddenClosures = 0;
   const warmup = { started: false, running: false, done: false, folders: null, processed: 0, activity: 0,
     request: 0, requestOffset: 0, progress: 0, incomplete: 0 };
@@ -29,7 +36,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
   const issueEntries = new Set();
   let indexedTotal = 0;
   const updateCompletion = (entry) => {
-    const checked = entry.folder ? entry.containsEncrypted !== undefined
+    const checked = entry.folder ? !picker.encryptedOnly || entry.containsEncrypted !== undefined
       : entry.archive ? entry.encryptedArchive !== undefined && (!entry.encryptedArchive || !getState().keyLoaded
         || entry.originalName !== undefined || entry.nameError !== undefined)
         : entry.encrypted && getState().keyLoaded ? entry.originalName !== undefined || entry.nameError !== undefined : true;
@@ -65,6 +72,66 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
   const initialPath = () => picker.lastPath || parentOf(getState().files[0]) || parentOf(getState().keyPath);
   const busyIndexing = () => Boolean(getState().busy || getState().jobRunning);
   const selectionBlocked = () => !picker.active || picker.loading || picker.refreshing || picker.accepting || isBlocked();
+
+  function forgetDirectory(key) {
+    const cached = directories.get(key);
+    if (cached) { cachedEntries -= cached.directory.entries.length; directories.delete(key); }
+  }
+
+  function cacheDirectory(directory, epoch) {
+    if (!directory?.path || epoch !== cacheEpoch) return;
+    const key = pathKey(directory.path);
+    forgetDirectory(key);
+    if (!directory.cacheable || getState().emergencyLocked || getState().keyDisconnected) return;
+    directories.set(key, { directory, checked: Date.now() });
+    cachedEntries += directory.entries.length;
+    while (directories.size > cachedDirectoryLimit || cachedEntries > cachedEntryLimit) forgetDirectory(directories.keys().next().value);
+  }
+
+  async function browseDirectory(path, fresh = false) {
+    const key = pathKey(path || homePath);
+    if (fresh) forgetDirectory(key);
+    const cached = directories.get(key);
+    if (cached && Date.now() - cached.checked < cacheLifetime) {
+      directories.delete(key); directories.set(key, cached);
+      // Unavailable headers are retried on the next visit, rather than cached.
+      for (const entry of cached.directory.entries) {
+        if (entry.nameError) { delete entry.originalName; delete entry.nameError; }
+        if (entry.archiveError) { delete entry.encryptedArchive; delete entry.archiveError; }
+        if (entry.folderError) { delete entry.containsEncrypted; delete entry.folderError; }
+      }
+      return cached.directory;
+    }
+    const epoch = cacheEpoch;
+    const directory = await invoke("browse_file_picker", { path: path || null });
+    if (!path && directory?.path) homePath = directory.path;
+    cacheDirectory(directory, epoch);
+    return directory;
+  }
+
+  function invalidateDirectories({ paths = [], folders = [], reset = false }) {
+    cacheEpoch++;
+    if (reset) { directories.clear(); cachedEntries = 0; return; }
+    const changed = paths.map(pathKey), affected = new Set(folders.map(pathKey));
+    for (const [key, cached] of directories) {
+      if (changed.some((path) => within(key, path) || pathKey(parentOf(path)) === key)) forgetDirectory(key);
+      else for (const entry of cached.directory.entries) {
+        if (affected.has(pathKey(entry.path))) { delete entry.containsEncrypted; delete entry.folderError; }
+      }
+    }
+  }
+
+  function pendingEntries(predicate, all = true) {
+    const visible = virtual.entries.slice(virtual.start, virtual.end).filter(predicate);
+    if (!all) return visible;
+    const paths = new Set(visible.map((entry) => entry.path));
+    return visible.concat(picker.entries.filter((entry) => !paths.has(entry.path) && predicate(entry)));
+  }
+
+  function startMetadata() {
+    if (!picker.active || picker.loading || picker.refreshing || picker.accepting || pendingChanges.directory || busyIndexing()) return;
+    readNames(); classifyArchives(); checkFolders();
+  }
 
   function selectEntries(entries) {
     if (selectionBlocked() || picker.mode !== "files") return;
@@ -119,7 +186,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     element.classList.toggle("is-complete", complete);
     progress.hidden = complete || deferred || incomplete;
     const description = complete ? "Indexing complete" : total ? `${finished} of ${total} items checked${paused ? "; paused during file processing"
-      : deferred ? "; remaining checks run when browsing" : ""}${warmup.incomplete ? `; ${warmup.incomplete} ${warmup.incomplete === 1 ? "folder" : "folders"} could not be fully checked. Browse them to retry.` : ""}`
+      : deferred ? "; remaining checks run with Encrypted only" : ""}${warmup.incomplete ? `; ${warmup.incomplete} ${warmup.incomplete === 1 ? "folder" : "folders"} could not be fully checked. Browse them to retry.` : ""}`
       : warmup.done ? "No startup folders to index" : warmup.started ? "Preparing indexing" : "Waiting to index";
     progress.setAttribute("aria-valuemax", String(total || 1));
     progress.setAttribute("aria-valuenow", String(finished));
@@ -155,11 +222,11 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       if (warmup.folders === null) {
         const initial = initialPath() || null;
         let directory;
-        try { directory = await invoke("browse_file_picker", { path: initial }); }
+        try { directory = await browseDirectory(initial); }
         catch (error) {
           if (!initial) throw error;
           if (picker.active || busyIndexing()) { paused = true; return; }
-          directory = await invoke("browse_file_picker", { path: null });
+          directory = await browseDirectory(null);
         }
         warmup.folders = directory.entries.filter((entry) => entry.folder && entry.selectable).slice(0, 16).map((entry) => entry.path);
       }
@@ -176,8 +243,8 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       warmup.incomplete += Math.max(0, Math.min(processed, Number(result.incomplete) || 0));
       warmup.progress = warmup.processed;
       paused = result.paused;
-      // The backend continues past the startup budget. Only foreground
-      // interruptions resume here; do not repeatedly retry terminal failures.
+      // Keep startup work within its budget. Interrupted passes can resume;
+      // deferred trees are checked when the encrypted-only filter needs them.
       warmup.done = !paused || warmup.processed >= warmup.folders.length;
     } catch {
       warmup.done = true; // Unavailable startup folders must not block launch.
@@ -196,7 +263,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       if (paused) {
         picker.folderGeneration++;
         picker.checkingFolders = false;
-      } else checkFolders();
+      } else startMetadata();
       renderSelection();
     }
     resumeWarmup();
@@ -215,7 +282,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
   }
 
   function clear({ preservePresentation = false } = {}) {
-    clearTimeout(renderTimer); clearTimeout(searchTimer);
+    clearTimeout(renderTimer); cancelFrame(searchTimer);
     renderTimer = searchTimer = null;
     clearChanges();
     picker.active = false;
@@ -235,7 +302,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     picker.history = [];
     picker.query = "";
     picker.error = "";
-    picker.reading = picker.checkingFolders = picker.loading = picker.refreshing = picker.accepting = false;
+    picker.reading = picker.checkingFolders = picker.classifyingArchives = picker.loading = picker.refreshing = picker.accepting = false;
     if (!preservePresentation) clearPresentation();
     renderIndexProgress();
   }
@@ -291,12 +358,14 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     const progress = `(${finished}/${total}) finished indexing`;
     renderIndexProgress();
     const paused = busyIndexing();
-    $("index-spinner").hidden = Boolean(picker.error || picker.loading || picker.accepting || picker.refreshing || paused || finished === total);
+    const indexing = picker.reading || picker.checkingFolders || picker.classifyingArchives;
+    $("index-spinner").hidden = Boolean(picker.error || picker.loading || picker.accepting || picker.refreshing || paused || !indexing || finished === total);
     $("status").textContent = picker.error || (picker.loading ? "Loading folder…"
       : picker.accepting ? "Adding selection…" : picker.refreshing ? "Refreshing folder…"
         : `${progress}${paused && finished < total ? " · Paused during file processing."
           : issueEntries.size ? " · Some items could not be checked. Refresh to retry."
-            : !state.keyLoaded ? " · Names are locked." : ""}${picker.selectionMessage ? ` · ${picker.selectionMessage}` : ""}`);
+            : !indexing && finished < total ? " · Remaining checks run when needed."
+              : !state.keyLoaded ? " · Names are locked." : ""}${picker.selectionMessage ? ` · ${picker.selectionMessage}` : ""}`);
     const count = picker.selected.size;
     $("selection").textContent = picker.mode === "folder" ? `Folder: ${baseName(picker.folder || picker.path) || "Choose a folder"}`
       : `${count} ${count === 1 ? "file" : "files"} selected`;
@@ -351,6 +420,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     $("empty-message").textContent = picker.query ? "Try an original name or an encrypted filename."
       : picker.error ? "Enter another folder path or use the system picker." : "Choose another folder or change the filter.";
     renderStatus();
+    startMetadata();
   }
 
   function scheduleRender(orderChanged = false, filterChanged = false) {
@@ -477,13 +547,18 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
   }
 
   async function classifyArchives() {
+    if (!picker.active || picker.loading || picker.refreshing || picker.accepting || picker.classifyingArchives || busyIndexing()) return;
     const generation = picker.generation;
     const epoch = ++picker.archiveGeneration;
-    const archives = picker.entries.filter((entry) => entry.archive && entry.selectable && entry.encryptedArchive === undefined);
+    const pending = () => pendingEntries((entry) => entry.archive && entry.selectable && entry.encryptedArchive === undefined,
+      Boolean(picker.encryptedOnly || picker.query.trim() || picker.sort === "type"));
+    let batch = pending().slice(0, 32);
+    if (!batch.length) return;
+    picker.classifyingArchives = true;
+    renderStatus();
     try {
-      for (let offset = 0; offset < archives.length; offset += 32) {
+      while (batch.length) {
         if (!picker.active || generation !== picker.generation || epoch !== picker.archiveGeneration) return;
-        const batch = archives.slice(offset, offset + 32);
         const results = await invoke("classify_file_picker_archives", { paths: batch.map((entry) => entry.path) });
         if (!picker.active || generation !== picker.generation || epoch !== picker.archiveGeneration) return;
         for (const entry of batch) {
@@ -493,36 +568,43 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
           entry.archiveError = state === "unavailable" ? result?.error || "The archive could not be inspected." : null;
           updateCompletion(entry);
         }
-        scheduleRender(picker.sort === "type", picker.encryptedOnly);
+        scheduleRender(picker.sort === "type", picker.encryptedOnly && batch.some((entry) => entry.encryptedArchive === false));
         readNames();
+        batch = pending().slice(0, 32);
       }
     } catch (error) {
       // Match folder checks: a failed batch is an unavailable result, not a
       // permanent "still indexing" state and not a reason to hide the archive.
       if (!(picker.active && generation === picker.generation && epoch === picker.archiveGeneration)) return;
-      for (const entry of archives) {
+      for (const entry of batch) {
         if (entry.encryptedArchive !== undefined) continue;
         entry.encryptedArchive = null;
         entry.archiveError = String(error);
         updateCompletion(entry);
       }
       scheduleRender(picker.sort === "type", picker.encryptedOnly);
+    } finally {
+      if (picker.active && generation === picker.generation && epoch === picker.archiveGeneration) {
+        picker.classifyingArchives = false;
+        scheduleRender();
+      }
     }
   }
 
   async function checkFolders() {
-    if (!picker.active || picker.loading || picker.accepting || picker.checkingFolders || busyIndexing()) return;
+    if (!picker.active || !picker.encryptedOnly || picker.loading || picker.refreshing || picker.accepting || picker.checkingFolders || busyIndexing()) return;
     const generation = picker.generation;
     const epoch = ++picker.folderGeneration;
-    const folders = picker.entries.filter((entry) => entry.folder && entry.selectable && entry.containsEncrypted === undefined);
+    const pending = () => pendingEntries((entry) => entry.folder && entry.selectable && entry.containsEncrypted === undefined);
+    const folders = pending();
+    if (!folders.length) return;
     const current = () => picker.active
-      && generation === picker.generation && epoch === picker.folderGeneration;
+      && picker.encryptedOnly && generation === picker.generation && epoch === picker.folderGeneration;
     picker.checkingFolders = folders.length > 0;
     renderStatus();
     try {
-      for (let offset = 0; offset < folders.length; offset += 4) {
+      for (let batch = pending().slice(0, 4); batch.length; batch = pending().slice(0, 4)) {
         if (!current()) return;
-        const batch = folders.slice(offset, offset + 4);
         const results = await invoke("classify_file_picker_folders", { paths: batch.map((entry) => entry.path) });
         if (!current()) return;
         for (const entry of batch) {
@@ -532,32 +614,32 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
           updateCompletion(entry);
           if (picker.encryptedOnly && entry.containsEncrypted === false && picker.folder === entry.path) picker.folder = null;
         }
-        scheduleRender(false, picker.encryptedOnly);
+        scheduleRender(false, picker.encryptedOnly && batch.some((entry) => entry.containsEncrypted === false));
       }
     } catch (error) {
       if (current()) for (const entry of folders) {
         if (entry.containsEncrypted === undefined) { entry.containsEncrypted = null; entry.folderError = String(error); updateCompletion(entry); }
       }
     } finally {
-      if (current()) { picker.checkingFolders = false; scheduleRender(false, picker.encryptedOnly); }
+      if (current()) { picker.checkingFolders = false; scheduleRender(); }
     }
   }
 
   async function readNames() {
     const state = getState();
-    if (!picker.active || !state.keyLoaded || picker.loading || picker.reading) return;
+    if (!picker.active || !state.keyLoaded || state.emergencyLocked || state.keyDisconnected || picker.loading || picker.refreshing || picker.accepting || picker.reading || busyIndexing()) return;
     const generation = picker.generation;
     const epoch = ++picker.nameGeneration;
     const revision = state.keyRevision;
-    const entries = picker.entries.filter((entry) => encrypted(entry) && entry.selectable
+    const pending = () => pendingEntries((entry) => encrypted(entry) && entry.selectable
       && entry.originalName === undefined && entry.nameError === undefined);
+    const entries = pending();
     if (!entries.length) return;
     picker.reading = entries.length > 0;
     renderStatus();
     try {
-      for (let offset = 0; offset < entries.length; offset += 32) {
+      for (let batch = pending().slice(0, 32); batch.length; batch = pending().slice(0, 32)) {
         if (!picker.active || generation !== picker.generation || epoch !== picker.nameGeneration || !getState().keyLoaded) return;
-        const batch = entries.slice(offset, offset + 32);
         const results = await invoke("read_file_picker_names", { paths: batch.map((entry) => entry.path), keyRevision: revision });
         if (!picker.active || generation !== picker.generation || epoch !== picker.nameGeneration
           || revision !== getState().keyRevision || !getState().keyLoaded) return;
@@ -594,10 +676,11 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     picker.nameGeneration++;
     picker.folderGeneration++;
     picker.archiveGeneration++;
+    cancelFrame(searchTimer); searchTimer = null;
     picker.loading = true;
     picker.refreshing = false;
     picker.navigationFailed = false;
-    picker.reading = picker.checkingFolders = false;
+    picker.reading = picker.checkingFolders = picker.classifyingArchives = false;
     picker.error = "";
     setEntries([]);
     picker.folder = null;
@@ -606,7 +689,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     picker.query = $("search").value = "";
     render(true);
     try {
-      const directory = await invoke("browse_file_picker", { path: path || null });
+      const directory = await browseDirectory(path);
       if (!picker.active || generation !== picker.generation) return null;
       picker.path = picker.lastPath = directory.path;
       picker.parent = directory.parent;
@@ -662,12 +745,14 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     if (!picker.active || picker.loading || picker.accepting || picker.refreshing || !picker.path) return;
     const generation = picker.generation;
     const path = picker.path;
+    cacheEpoch++;
+    forgetDirectory(pathKey(path));
     picker.refreshing = true;
     picker.error = "";
     picker.nameGeneration++;
     picker.folderGeneration++;
     picker.archiveGeneration++;
-    picker.reading = picker.checkingFolders = false;
+    picker.reading = picker.checkingFolders = picker.classifyingArchives = false;
     if (force) {
       for (const entry of picker.entries) invalidateEntry(entry);
     }
@@ -675,6 +760,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     try {
       if (force) await invoke("refresh_file_picker_index", { path });
       if (!picker.active || generation !== picker.generation) return;
+      const epoch = cacheEpoch;
       const directory = await invoke("browse_file_picker", { path });
       if (!picker.active || generation !== picker.generation) return;
       const previous = picker.entryPaths;
@@ -687,6 +773,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
         }
         return entry;
       }));
+      cacheDirectory(directory, epoch);
       for (const [key, old] of previous) {
         const entry = picker.entryPaths.get(key);
         if (!old.folder && (!entry?.selectable || entry.folder)) picker.selected.delete(pathKey(old.path));
@@ -723,6 +810,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
   }
 
   function applyChanges({ folders = [], paths = [], reset = false } = {}) {
+    invalidateDirectories({ folders, paths, reset });
     if (!picker.active) return;
     if (picker.loading) {
       // A batch can arrive after browse has read its directory but before the
@@ -748,7 +836,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     picker.nameGeneration++;
     picker.folderGeneration++;
     picker.archiveGeneration++;
-    picker.reading = picker.checkingFolders = false;
+    picker.reading = picker.checkingFolders = picker.classifyingArchives = false;
     pendingChanges.directory ||= listingChanged;
     pendingChanges.metadata = true;
     pendingChanges.reset ||= reset;
@@ -766,7 +854,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       picker.nameGeneration++;
       picker.folderGeneration++;
       picker.archiveGeneration++;
-      picker.reading = picker.checkingFolders = picker.loading = picker.refreshing = false;
+      picker.reading = picker.checkingFolders = picker.classifyingArchives = picker.loading = picker.refreshing = false;
     }
     picker.accepting = true;
     picker.error = "";
@@ -792,9 +880,13 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
 
   function applyStatus() {
     const state = getState();
+    const blocked = Boolean(state.emergencyLocked || state.keyDisconnected);
     if (closingPresentation && (state.emergencyLocked || state.keyDisconnected
         || keyRevision !== state.keyRevision || keyLoaded !== state.keyLoaded || keyFingerprint !== state.keyFingerprint)) clearPresentation();
-    if (keyRevision === state.keyRevision && keyLoaded === state.keyLoaded && keyFingerprint === state.keyFingerprint) return;
+    if (keyRevision === state.keyRevision && keyLoaded === state.keyLoaded && keyFingerprint === state.keyFingerprint && namesBlocked === blocked) return;
+    for (const cached of directories.values()) for (const entry of cached.directory.entries) { delete entry.originalName; delete entry.nameError; }
+    namesBlocked = blocked;
+    if (blocked) { directories.clear(); cachedEntries = 0; cacheEpoch++; }
     keyRevision = state.keyRevision;
     keyLoaded = state.keyLoaded;
     keyFingerprint = state.keyFingerprint;
@@ -810,6 +902,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
 
   function open(mode) {
     if (picker.active) return Promise.resolve({ paths: [], roots: {} });
+    applyStatus();
     clearPresentation();
     picker.active = true;
     renderIndexProgress();
@@ -859,11 +952,15 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     $("go").addEventListener("click", () => navigate($("path").value.trim()));
     $("path").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); navigate($("path").value.trim()); } });
     $("search").addEventListener("input", () => {
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => { searchTimer = null; picker.query = $("search").value; render(true); }, 120);
+      if (searchTimer !== null) return;
+      searchTimer = requestFrame(() => {
+        searchTimer = null;
+        if (picker.active) { picker.query = $("search").value; render(true); }
+      });
     });
     $("encrypted-only").addEventListener("change", () => {
       picker.encryptedOnly = $("encrypted-only").checked;
+      if (!picker.encryptedOnly) { picker.folderGeneration++; picker.checkingFolders = false; }
       if (picker.encryptedOnly) {
         if (picker.entries.some((entry) => entry.path === picker.folder && entry.containsEncrypted === false)) picker.folder = null;
         // Finish an ongoing browse pass without duplicating its requests.
@@ -871,14 +968,15 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
         // expiry and missed-event recovery still apply.
         if (!picker.checkingFolders) for (const entry of picker.entries) { delete entry.containsEncrypted; delete entry.folderError; updateCompletion(entry); }
       }
+      picker.entries.forEach(updateCompletion);
       render(true);
       checkFolders();
     });
     $("sort").addEventListener("change", () => { picker.sort = $("sort").value; render(true); });
     for (const view of ["grid", "details"]) $(view).addEventListener("click", () => { picker.view = view; render(true); });
-    $("scroll").addEventListener("scroll", () => { if (picker.active) drawWindow(); }, { passive: true });
+    $("scroll").addEventListener("scroll", () => { if (picker.active) { drawWindow(); startMetadata(); } }, { passive: true });
     if (document.defaultView?.ResizeObserver) new document.defaultView.ResizeObserver(() => {
-      if (picker.active) drawWindow(true);
+      if (picker.active) { drawWindow(true); startMetadata(); }
     }).observe($("scroll"));
     $("select-visible").addEventListener("click", () => { selectEntries(virtual.entries); renderSelection(); });
     $("clear").addEventListener("click", () => {

@@ -974,11 +974,14 @@ fn walk_paths(
     let mut directories: Vec<fs::ReadDir> = Vec::new();
     let mut next = Some(root.to_path_buf());
     loop {
-        let path = if let Some(path) = next.take() {
-            path
+        let (path, entry) = if let Some(path) = next.take() {
+            (path, None)
         } else if let Some(directory) = directories.last_mut() {
             match directory.next() {
-                Some(entry) => entry.map_err(|err| err.to_string())?.path(),
+                Some(entry) => {
+                    let entry = entry.map_err(|err| err.to_string())?;
+                    (entry.path(), Some(entry))
+                }
                 None => {
                     directories.pop();
                     continue;
@@ -994,8 +997,14 @@ fn walk_paths(
                     .into(),
             );
         }
-        let metadata =
-            fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        // Windows directory entries already contain non-following metadata.
+        // The selected root is still checked directly; operation-time source
+        // and output guards continue to validate every file before use.
+        let metadata = match entry {
+            Some(entry) => entry.metadata(),
+            None => fs::symlink_metadata(&path),
+        }
+        .map_err(|err| format!("{}: {err}", path.display()))?;
         if file_guard::is_link(&metadata) {
             continue;
         }

@@ -20,6 +20,7 @@ use crate::folder_notifications::{NotificationDebouncer, NotificationSender};
 const MAX_CACHED_FOLDERS: usize = 10_000;
 // Count both recursive trees and shallow parents against the native handle cap.
 const MAX_WATCHED_ROOTS: usize = 32;
+const MAX_DIRECTORY_WATCHES: usize = 32;
 const MAX_SAVED_BYTES: u64 = 16 * 1024 * 1024;
 // Native events can be lost without an error on some filesystems. Old results
 // are revalidated on use rather than being trusted indefinitely.
@@ -80,9 +81,19 @@ struct WatchState {
 }
 
 #[derive(Default)]
+struct DirectoryWatchState {
+    watcher: Option<RecommendedWatcher>,
+    epoch: u64,
+    roots: Vec<(PathBuf, PathBuf)>,
+    paths: BTreeMap<PathBuf, PathBuf>,
+    stamps: BTreeMap<PathBuf, FolderStamp>,
+}
+
+#[derive(Default)]
 pub struct FolderIndex {
     index: Arc<Mutex<Index>>,
     watcher: Mutex<WatchState>,
+    directory_watcher: Mutex<DirectoryWatchState>,
     work: Mutex<()>,
     saved_path: Mutex<Option<PathBuf>>,
     listener: Mutex<Option<ChangeListener>>,
@@ -242,6 +253,135 @@ fn obsolete_watches(previous: &WatchLayout, desired: &WatchLayout) -> Vec<PathBu
 }
 
 impl FolderIndex {
+    pub(crate) fn revision(&self) -> u64 {
+        lock(&self.index).revision
+    }
+
+    // Browsing needs only immediate-child events and ancestor rename events.
+    // Share the existing event batcher without recursively watching the tree.
+    pub(crate) fn monitor_directory(&self, path: &Path) -> bool {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !path.is_absolute() || !metadata.is_dir() || crate::file_guard::is_link(&metadata) {
+            return false;
+        }
+        let signature = FolderStamp {
+            created: metadata.created().ok(),
+            modified: metadata.modified().ok(),
+        };
+        let Ok(actual) = fs::canonicalize(path) else {
+            return false;
+        };
+        let Some(listener) = lock(&self.listener).clone() else {
+            return false;
+        };
+        let sender = {
+            let mut notifications = lock(&self.notifications);
+            if notifications.is_none() {
+                let Ok(debouncer) = NotificationDebouncer::new(listener) else {
+                    return false;
+                };
+                *notifications = Some(debouncer);
+            }
+            notifications.as_ref().unwrap().sender()
+        };
+        let mut watch = lock(&self.directory_watcher);
+        let epoch = lock(&self.index).watch_epoch;
+        if watch.epoch != epoch {
+            *watch = DirectoryWatchState {
+                epoch,
+                ..Default::default()
+            };
+        }
+        let key = normalized(&actual);
+        if watch.stamps.get(&key) == Some(&signature) {
+            return true;
+        }
+        // A directory can be deleted and recreated at the same path while
+        // closed. Its old native handle must not make the new listing cacheable.
+        if let Some(previous) = watch.paths.remove(&key) {
+            if watch
+                .watcher
+                .as_mut()
+                .is_none_or(|watcher| watcher.unwatch(&previous).is_err())
+            {
+                *watch = DirectoryWatchState::default();
+                sender.push(Changes {
+                    folders: Vec::new(),
+                    paths: Vec::new(),
+                    reset: true,
+                });
+                watch.epoch = epoch;
+            }
+        }
+        if watch.watcher.is_none() {
+            watch.watcher = new_watcher(Arc::downgrade(&self.index), Some(sender.clone())).ok();
+        }
+        let mut roots = watch.roots.clone();
+        roots.retain(|(root, _)| *root != key);
+        roots.push((key.clone(), actual));
+        let layout = |roots: &[(PathBuf, PathBuf)]| {
+            let mut paths = BTreeMap::new();
+            for (_, actual) in roots {
+                for path in std::iter::once(actual.as_path()).chain(actual.parent()) {
+                    paths.insert(normalized(path), path.to_path_buf());
+                }
+            }
+            paths
+        };
+        while layout(&roots).len() > MAX_DIRECTORY_WATCHES {
+            roots.remove(0);
+        }
+        let desired = layout(&roots);
+        let previous = watch.paths.clone();
+        let applied = (|| -> notify::Result<()> {
+            let watcher = watch
+                .watcher
+                .as_mut()
+                .ok_or_else(|| notify::Error::generic("Watcher unavailable"))?;
+            for (key, actual) in &previous {
+                if !desired.contains_key(key) {
+                    watcher.unwatch(actual)?;
+                }
+            }
+            for (key, actual) in &desired {
+                if !previous.contains_key(key) {
+                    watcher.watch(actual, RecursiveMode::NonRecursive)?;
+                }
+            }
+            Ok(())
+        })();
+        if applied.is_err() || lock(&self.index).watch_epoch != epoch {
+            *watch = DirectoryWatchState::default();
+            sender.push(Changes {
+                folders: Vec::new(),
+                paths: Vec::new(),
+                reset: true,
+            });
+            return false;
+        }
+        let removed: Vec<_> = watch
+            .roots
+            .iter()
+            .filter(|(key, _)| !roots.iter().any(|(retained, _)| retained == key))
+            .map(|(_, path)| path.display().to_string())
+            .collect();
+        watch.roots = roots;
+        watch.paths = desired;
+        let retained: Vec<_> = watch.roots.iter().map(|(key, _)| key.clone()).collect();
+        watch.stamps.retain(|key, _| retained.contains(key));
+        watch.stamps.insert(key, signature);
+        if !removed.is_empty() {
+            sender.push(Changes {
+                folders: Vec::new(),
+                paths: removed,
+                reset: false,
+            });
+        }
+        true
+    }
+
     fn watch(&self, root: &Path) -> bool {
         let key = normalized(root);
         let mut watch = lock(&self.watcher);
@@ -378,43 +518,7 @@ impl FolderIndex {
         progress: impl FnMut(usize),
     ) -> PickerWarmup {
         let paused = || busy() || self.foreground.load(Ordering::Acquire) > 0;
-        self.warm_continuing_with(paths, ScanBudget::warmup(&paused), &paused, progress)
-    }
-
-    fn warm_continuing_with(
-        &self,
-        paths: Vec<String>,
-        initial_budget: ScanBudget<'_>,
-        paused: &dyn Fn() -> bool,
-        mut progress: impl FnMut(usize),
-    ) -> PickerWarmup {
-        let mut result = self.warm_with(paths.clone(), initial_budget, paused, &mut progress);
-        if result.paused {
-            return result;
-        }
-        // The startup budget is a fast first pass, not the end of indexing.
-        // Finish each remaining folder on this worker with its own scan limit.
-        // Foreground requests still interrupt between filesystem/header reads.
-        for input in paths.into_iter().skip(result.processed) {
-            if paused() {
-                result.paused = true;
-                break;
-            }
-            let mut budget = ScanBudget::background(paused);
-            let folder = self.get_with(input, |input| check_folder_with_budget(input, &mut budget));
-            if paused() || budget.interrupt == Some(ScanInterrupt::Paused) {
-                result.paused = true;
-                break;
-            }
-            if folder.contains_encrypted.is_none() {
-                // A terminal scan limit or unreadable tree is not an empty
-                // folder. Report it separately and continue to other folders.
-                result.incomplete += 1;
-            }
-            result.processed += 1;
-            progress(result.processed);
-        }
-        result
+        self.warm_with(paths, ScanBudget::warmup(&paused), &paused, progress)
     }
 
     fn warm_with(
@@ -656,6 +760,7 @@ impl FolderIndex {
     }
 
     pub fn stop(&self) {
+        *lock(&self.directory_watcher) = DirectoryWatchState::default();
         {
             let mut watch = lock(&self.watcher);
             watch.watcher = None;
@@ -678,6 +783,47 @@ mod tests {
     use crate::{crypto::JobOptions, test_support::TestDir};
     use notify::event::{DataChange, ModifyKind};
     use std::cell::Cell;
+
+    #[test]
+    fn browsed_directory_events_survive_recreation_without_recursive_indexing() {
+        let dir = TestDir::new();
+        let folder = dir.0.join("browse");
+        fs::create_dir(&folder).unwrap();
+        let index = FolderIndex::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *lock(&index.listener) = Some(Arc::new(move |changes| {
+            let _ = tx.send(changes);
+        }));
+        assert!(index.monitor_directory(&folder));
+        // Monitoring a plain listing must not invoke encrypted-tree indexing.
+        assert!(lock(&index.index).entries.is_empty());
+        let receive_path = |path: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let changes = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                if changes
+                    .paths
+                    .iter()
+                    .any(|input| normalized(Path::new(input)) == normalized(path))
+                {
+                    break;
+                }
+            }
+        };
+        let first = folder.join("first.txt");
+        fs::write(&first, b"synthetic").unwrap();
+        receive_path(&first);
+        fs::remove_file(first).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        fs::create_dir(&folder).unwrap();
+        assert!(index.monitor_directory(&folder));
+        let second = folder.join("second.txt");
+        fs::write(&second, b"synthetic").unwrap();
+        receive_path(&second);
+        index.stop();
+    }
 
     #[test]
     fn shallow_parent_promotion_retains_recursive_registration_and_actual_paths() {
@@ -846,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn background_indexing_finishes_all_16_folders_after_the_first_exhausts_startup_budget() {
+    fn startup_budget_defers_remaining_folder_trees_until_the_filter_needs_them() {
         let dir = TestDir::new();
         let paths: Vec<_> = (0..16)
             .map(|n| {
@@ -865,7 +1011,7 @@ mod tests {
         let index = monitored_index(&dir.0);
         let paused = || false;
         let mut progress = Vec::new();
-        let result = index.warm_continuing_with(
+        let result = index.warm_with(
             paths.clone(),
             ScanBudget::limited(2, Some(Instant::now() + Duration::from_secs(5)), &paused),
             &paused,
@@ -874,20 +1020,20 @@ mod tests {
                 progress.push(processed);
             },
         );
-        assert_eq!(result.processed, 16);
+        assert_eq!(result.processed, 0);
         assert_eq!(result.incomplete, 0);
         assert!(!result.paused);
-        assert_eq!(progress, (1..=16).collect::<Vec<_>>());
-        let entries = lock(&index.index);
-        for (n, input) in paths.iter().enumerate() {
-            let key = normalized(&fs::canonicalize(input).unwrap());
-            assert_eq!(entries.entries[&key].found, Some(n != 0));
-            assert!(entries.entries[&key].checked.is_some());
-        }
+        assert!(progress.is_empty());
+        let key = normalized(&fs::canonicalize(&paths[0]).unwrap());
+        assert_eq!(lock(&index.index).entries[&key].found, None);
+        assert!(lock(&index.index).entries[&key].checked.is_none());
+        assert_eq!(lock(&index.index).entries.len(), 1);
+        assert_eq!(index.get(paths[0].clone()).contains_encrypted, Some(false));
+        assert_eq!(index.get(paths[1].clone()).contains_encrypted, Some(true));
     }
 
     #[test]
-    fn background_continuation_pauses_and_resumes_after_an_expired_startup_budget() {
+    fn expired_startup_budget_defers_work_and_later_warmup_can_resume() {
         let dir = TestDir::new();
         let paths: Vec<_> = ["first", "second"]
             .into_iter()
@@ -901,7 +1047,7 @@ mod tests {
         let pause = Cell::new(false);
         let paused = || pause.get();
         let mut progress = Vec::new();
-        let result = index.warm_continuing_with(
+        let result = index.warm_with(
             paths.clone(),
             ScanBudget::limited(100, Some(Instant::now() - Duration::from_secs(1)), &paused),
             &paused,
@@ -910,10 +1056,10 @@ mod tests {
                 pause.set(true);
             },
         );
-        assert_eq!(result.processed, 1);
+        assert_eq!(result.processed, 0);
         assert_eq!(result.incomplete, 0);
-        assert!(result.paused);
-        assert_eq!(progress, [1]);
+        assert!(!result.paused);
+        assert!(progress.is_empty());
         let second = normalized(&fs::canonicalize(&paths[1]).unwrap());
         assert!(!lock(&index.index).entries.contains_key(&second));
         pause.set(false);
@@ -928,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn background_continuation_reports_unreadable_folders_and_checks_later_folders() {
+    fn startup_warmup_reports_unreadable_folders_and_checks_later_folders() {
         let dir = TestDir::new();
         let readable = dir.0.join("readable");
         fs::create_dir(&readable).unwrap();
@@ -936,12 +1082,12 @@ mod tests {
         let index = monitored_index(&dir.0);
         let paused = || false;
         let mut progress = Vec::new();
-        let result = index.warm_continuing_with(
+        let result = index.warm_with(
             vec![
                 dir.0.join("missing").display().to_string(),
                 readable.display().to_string(),
             ],
-            ScanBudget::limited(100, Some(Instant::now() - Duration::from_secs(1)), &paused),
+            ScanBudget::limited(100, Some(Instant::now() + Duration::from_secs(5)), &paused),
             &paused,
             |processed| progress.push(processed),
         );
