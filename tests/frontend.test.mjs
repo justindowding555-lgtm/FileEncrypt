@@ -5421,15 +5421,101 @@ test("update installation uses the displayed version and cancellation ends befor
   assert.equal(installedArgs.expectedVersion, "2.0.0");
   ui.events.get("update-progress")({ payload: { stage: "downloading", downloaded: 50, total: 100 } });
   assert.match(ui.refs.get("update-status").textContent, /50%/);
+  assert.equal(ui.refs.get("cancel-update").hidden, false);
   await ui.refs.get("cancel-update").handlers.get("click")();
   assert.equal(cancels, 1);
+  ui.events.get("update-progress")({ payload: { stage: "preparing" } });
+  assert.match(ui.refs.get("update-status").textContent, /waiting for file cleanup/);
+  assert.equal(ui.refs.get("cancel-update").hidden, true);
   ui.events.get("update-progress")({ payload: { stage: "installing" } });
+  assert.equal(ui.refs.get("update-status").textContent, "Installing update…");
   assert.equal(ui.refs.get("cancel-update").hidden, true);
   await ui.refs.get("cancel-update").handlers.get("click")();
   assert.equal(cancels, 1);
   finishInstall("Installed");
   await installation;
   assert.equal(ui.refs.get("check-update").disabled, false);
+});
+
+test("an update can be downloaded for later without installing or clearing the key", async () => {
+  const commands = [];
+  const ui = fixture(async (command, args) => {
+    commands.push({ command, args });
+    if (command === "get_status") return { ...savedKeyStatus, updatesConfigured: true };
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "check_for_updates") return { version: "2.0.0", downloaded: false };
+    if (command === "download_update") return { version: "2.0.0", downloaded: true };
+  });
+  await ui.evaluate("init()");
+  await ui.refs.get("check-update").handlers.get("click")();
+  assert.equal(ui.refs.get("download-update").hidden, false);
+  await ui.refs.get("download-update").handlers.get("click")();
+  assert.equal(commands.find(({ command }) => command === "download_update").args.expectedVersion, "2.0.0");
+  assert.equal(commands.some(({ command }) => command === "install_update" || command === "prepare_shutdown"), false);
+  assert.equal(ui.evaluate("state.keyLoaded"), true);
+  assert.equal(ui.refs.get("download-update").hidden, true);
+  assert.equal(ui.refs.get("install-update").textContent, "Install downloaded update");
+  assert.match(ui.refs.get("update-status").textContent, /even offline/);
+});
+
+test("a cached update is offered after launch and installs without checking the network", async () => {
+  const commands = [];
+  const ui = fixture(async (command, args) => {
+    commands.push({ command, args });
+    if (command === "get_status") return { ...savedKeyStatus, updatesConfigured: true };
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "get_downloaded_update") return { version: "2.0.0", downloaded: true, notes: "Saved notes" };
+    if (command === "check_for_updates" || command === "download_update") throw new Error("Offline");
+    if (command === "install_update") return "Installed version 2.0.0. Restart FileEncrypt to use it.";
+  });
+  await ui.evaluate("init()");
+  assert.equal(ui.refs.get("install-update").hidden, false);
+  assert.match(ui.refs.get("update-status").textContent, /Saved notes/);
+  await ui.refs.get("install-update").handlers.get("click")();
+  assert.equal(commands.find(({ command }) => command === "install_update").args.expectedVersion, "2.0.0");
+  assert.equal(commands.some(({ command }) => command === "check_for_updates" || command === "download_update"), false);
+  assert.equal(ui.refs.get("install-update").hidden, true);
+});
+
+test("update installation waits for pending selection saving and stops if saving fails", async () => {
+  for (const fail of [false, true]) {
+    let finishSave, installs = 0;
+    const ui = fixture(async (command) => {
+      if (command === "get_status") return { ...savedKeyStatus, updatesConfigured: true };
+      if (command === "restore_selected_files") return { paths: [], roots: {} };
+      if (command === "get_downloaded_update") return { version: "2.0.0", downloaded: true };
+      if (command === "remember_selected_files") return new Promise((resolve, reject) => {
+        finishSave = () => fail ? reject(new Error("Storage unavailable")) : resolve();
+      });
+      if (command === "install_update") { installs++; return "Installed"; }
+    });
+    await ui.evaluate("init()");
+    ui.evaluate('savedSelection.dirty=true; savedSelection.revision++; state.files=["C:/pending.fenc"]');
+    const installing = ui.refs.get("install-update").handlers.get("click")();
+    await settle();
+    assert.equal(installs, 0, "the installer must wait for selection persistence");
+    assert.equal(ui.refs.get("install-update").disabled, true);
+    finishSave();
+    await installing;
+    assert.equal(installs, fail ? 0 : 1);
+    assert.equal(ui.evaluate("state.busy"), false);
+    if (fail) assert.equal(ui.refs.get("install-update").textContent, "Install downloaded update");
+  }
+});
+
+test("a failed installer retains a downloaded update for retry", async () => {
+  const ui = fixture(async (command) => {
+    if (command === "get_status") return { ...savedKeyStatus, updatesConfigured: true };
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "get_downloaded_update") return { version: "2.0.0", downloaded: true };
+    if (command === "install_update") throw new Error("Access denied");
+  });
+  await ui.evaluate("init()");
+  await ui.refs.get("install-update").handlers.get("click")();
+  assert.equal(ui.refs.get("install-update").disabled, false);
+  assert.equal(ui.refs.get("install-update").textContent, "Install downloaded update");
+  assert.equal(ui.refs.get("download-update").hidden, true);
+  assert.equal(ui.refs.get("cancel-update").hidden, true);
 });
 
 test("platform deletion policy is visible and removes ineffective deletion requests", async () => {

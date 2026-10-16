@@ -46,6 +46,7 @@ pub struct AppState {
     pub(crate) active_workers: AtomicUsize,
     update_cancelled: AtomicBool,
     update_installing: AtomicBool,
+    pub(crate) update_preparing: AtomicBool,
     deletions: Mutex<DeletionRegistry>,
 }
 
@@ -75,6 +76,7 @@ impl Default for AppState {
             active_workers: AtomicUsize::new(0),
             update_cancelled: AtomicBool::new(false),
             update_installing: AtomicBool::new(false),
+            update_preparing: AtomicBool::new(false),
             deletions: Mutex::new(DeletionRegistry::default()),
         }
     }
@@ -156,6 +158,43 @@ const UPDATE_URL: &str =
 pub struct UpdateInfo {
     version: String,
     notes: Option<String>,
+    downloaded: bool,
+}
+
+fn update_info(update: &tauri_plugin_updater::Update, downloaded: bool) -> UpdateInfo {
+    UpdateInfo {
+        version: update.version.clone(),
+        notes: update.body.clone(),
+        downloaded,
+    }
+}
+
+fn update_cache_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_cache_dir()
+        .map(|path| path.join("updates/pending-update.bin"))
+        .map_err(|error| error.to_string())
+}
+
+async fn downloaded_update(
+    app: &tauri::AppHandle,
+) -> Result<Option<crate::update_cache::CachedUpdate>, String> {
+    let updater = update_builder(app)?;
+    let path = update_cache_path(app)?;
+    crate::operation::spawn_blocking(app.clone(), move || {
+        crate::update_cache::load(&path, &updater)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_downloaded_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
+    let state = app.state::<AppState>();
+    let _running = crate::operation::Running::begin(&state)?;
+    Ok(downloaded_update(&app)
+        .await?
+        .map(|cached| update_info(&cached.update, true)))
 }
 
 fn updater_key() -> Result<&'static str, String> {
@@ -201,16 +240,35 @@ pub async fn check_for_updates(app: tauri::AppHandle) -> Result<Option<UpdateInf
     let _running = crate::operation::Running::begin(&state)?;
     state.update_cancelled.store(false, Ordering::Release);
     let updater = update_builder(&app)?;
-    Ok(await_update(&state, updater.check())
-        .await?
-        .map(|update| UpdateInfo {
-            version: update.version,
-            notes: update.body,
+    let update = await_update(&state, updater.check()).await?;
+    let cached = downloaded_update(&app).await?;
+    ensure_update_not_cancelled(&state)?;
+    Ok(update
+        .as_ref()
+        .map(|update| {
+            let downloaded = cached
+                .as_ref()
+                .is_some_and(|cached| cached.update.version == update.version);
+            update_info(update, downloaded)
+        })
+        .or_else(|| {
+            cached
+                .as_ref()
+                .map(|cached| update_info(&cached.update, true))
         }))
 }
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum UpdateStage {
+    Downloading,
+    Preparing,
+    Installing,
+}
+
 #[derive(Clone, Serialize)]
 struct UpdateProgress {
-    stage: &'static str,
+    stage: UpdateStage,
     downloaded: u64,
     total: Option<u64>,
 }
@@ -223,16 +281,13 @@ pub fn cancel_update(state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.update_cancelled.store(true, Ordering::Release);
     Ok(())
 }
-#[tauri::command]
-pub async fn install_update(
-    app: tauri::AppHandle,
-    expected_version: String,
-) -> Result<String, String> {
-    let state = app.state::<AppState>();
-    let _running = crate::operation::Running::begin(&state)?;
-    state.update_cancelled.store(false, Ordering::Release);
-    let updater = update_builder(&app)?;
-    let mut update = await_update(&state, updater.check())
+async fn download_package(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    expected_version: &str,
+) -> Result<crate::update_cache::CachedUpdate, String> {
+    let updater = update_builder(app)?;
+    let mut update = await_update(state, updater.check())
         .await?
         .ok_or("No newer signed update is available.")?;
     if update.version != expected_version {
@@ -243,7 +298,7 @@ pub async fn install_update(
     let downloaded = AtomicU64::new(0);
     let last = Mutex::new(Instant::now() - Duration::from_secs(1));
     let bytes = await_update(
-        &state,
+        state,
         update.download(
             |chunk, total| {
                 let done = downloaded
@@ -254,7 +309,7 @@ pub async fn install_update(
                     let _ = app.emit(
                         "update-progress",
                         UpdateProgress {
-                            stage: "Downloading",
+                            stage: UpdateStage::Downloading,
                             downloaded: done,
                             total,
                         },
@@ -266,41 +321,221 @@ pub async fn install_update(
         ),
     )
     .await?;
-    // Cancellation is allowed up to this boundary, never during installation.
+    ensure_update_not_cancelled(state)?;
+    let path = update_cache_path(app)?;
+    let cached = crate::operation::spawn_blocking(app.clone(), move || {
+        crate::update_cache::save(&path, &updater, &update, &bytes)?;
+        Ok::<_, String>(crate::update_cache::CachedUpdate { update, bytes })
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    ensure_update_not_cancelled(state)?;
+    Ok(cached)
+}
+
+fn ensure_update_not_cancelled(state: &AppState) -> Result<(), String> {
+    if state.update_cancelled.load(Ordering::Acquire)
+        || state.cancelled.load(Ordering::Acquire)
+        || state.shutting_down.load(Ordering::Acquire)
     {
+        return Err("Update cancelled before installation. You can retry.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn download_update(
+    app: tauri::AppHandle,
+    expected_version: String,
+) -> Result<UpdateInfo, String> {
+    let state = app.state::<AppState>();
+    let _running = crate::operation::Running::begin(&state)?;
+    state.update_cancelled.store(false, Ordering::Release);
+    let cached = download_package(&app, &state, &expected_version).await?;
+    Ok(update_info(&cached.update, true))
+}
+
+// The updater owns `running` and is deliberately not registered as a background
+// worker here: it must drain other workers, never wait for itself to finish.
+struct UpdatePreparation<'a>(&'a AppState);
+impl<'a> UpdatePreparation<'a> {
+    fn begin(state: &'a AppState) -> Result<Self, String> {
         let _gate = lock(&state.worker_gate);
-        if state.update_cancelled.load(Ordering::Acquire)
-            || state.cancelled.load(Ordering::Acquire)
-            || state.shutting_down.load(Ordering::Acquire)
-        {
-            return Err("Update download cancelled before installation.".into());
-        }
+        ensure_update_not_cancelled(state)?;
+        state.update_preparing.store(true, Ordering::Release);
         state.update_installing.store(true, Ordering::Release);
+        state.cancelled.store(true, Ordering::Release);
+        Ok(Self(state))
     }
-    struct Installing<'a>(&'a AtomicBool);
-    impl Drop for Installing<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
+}
+impl Drop for UpdatePreparation<'_> {
+    fn drop(&mut self) {
+        let _gate = lock(&self.0.worker_gate);
+        self.0.update_preparing.store(false, Ordering::Release);
+        self.0.update_installing.store(false, Ordering::Release);
+        // A simultaneous close request remains latched. Failed installation
+        // otherwise leaves the app usable, with its key safely unloaded.
+        if !self.0.shutting_down.load(Ordering::Acquire) {
+            self.0.cancelled.store(false, Ordering::Release);
         }
     }
-    let _installing = Installing(&state.update_installing);
-    let _ = app.emit(
-        "update-progress",
-        UpdateProgress {
-            stage: "Installing",
-            downloaded: downloaded.load(Ordering::Relaxed),
-            total: Some(bytes.len() as u64),
-        },
-    );
+}
+
+fn prepare_update_state(state: &AppState, deadline: Instant) -> Result<(), String> {
+    crate::sandbox::revoke(state);
+    let mut key_cleared = false;
+    loop {
+        if state.shutting_down.load(Ordering::Acquire) {
+            return Err("Update installation cancelled because FileEncrypt is closing.".into());
+        }
+        if !key_cleared {
+            key_cleared = try_clear_key_on_close(state);
+        }
+        if key_cleared
+            && state.active_workers.load(Ordering::Acquire) == 0
+            && !crate::key_protection::key_operation_active(state)
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("Update installation stopped because file cleanup is still waiting for storage. Your downloaded update is saved; retry after the operation finishes.".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: tauri::AppHandle,
+    expected_version: String,
+) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let _running = crate::operation::Running::begin(&state)?;
+    state.update_cancelled.store(false, Ordering::Release);
+    let cached = match downloaded_update(&app).await? {
+        Some(cached) if cached.update.version == expected_version => cached,
+        _ => download_package(&app, &state, &expected_version).await?,
+    };
+    let crate::update_cache::CachedUpdate { update, bytes } = cached;
     let version = update.version.clone();
-    crate::operation::spawn_blocking(app.clone(), move || {
-        update.install(bytes).map_err(|error| error.to_string())
+    let install_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = install_app.state::<AppState>();
+        // Keep admission closed until this worker actually finishes, including
+        // when its async caller is dropped. Cancellation ends at this boundary.
+        let _preparation = UpdatePreparation::begin(&state)?;
+        let progress = |stage| {
+            let _ = install_app.emit(
+                "update-progress",
+                UpdateProgress {
+                    stage,
+                    downloaded: bytes.len() as u64,
+                    total: Some(bytes.len() as u64),
+                },
+            );
+        };
+        progress(UpdateStage::Preparing);
+        let result = prepare_update_state(&state, Instant::now() + Duration::from_secs(10));
+        crate::sandbox::close_invalid_previews(&install_app);
+        let _ = install_app.emit("key-status-changed", status(&state));
+        result?;
+        if state.shutting_down.load(Ordering::Acquire) {
+            return Err(
+                "Update installation cancelled because FileEncrypt is closing.".to_string(),
+            );
+        }
+        progress(UpdateStage::Installing);
+        update.install(bytes).map_err(|error| error.to_string())?;
+        // Windows exits inside install(); startup discards the now-obsolete cache.
+        // A cache cleanup failure must not report an already installed update
+        // as a failed installation. Obsolete packages are rejected on startup.
+        if let Ok(path) = update_cache_path(&install_app) {
+            let _ = crate::update_cache::remove(&path);
+        }
+        Ok(())
     })
     .await
     .map_err(|error| error.to_string())??;
     Ok(format!(
         "Installed version {version}. Restart FileEncrypt to use it."
     ))
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn update_preparation_drains_other_workers_without_waiting_for_itself() {
+        let state = Arc::new(AppState::default());
+        let _running = crate::operation::Running::begin(&state).unwrap();
+        *lock(&state.key) = Some(Zeroizing::new([42; 32]));
+        state.active_workers.store(1, Ordering::Release);
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            worker_state.active_workers.fetch_sub(1, Ordering::AcqRel);
+        });
+        let preparation = UpdatePreparation::begin(&state).unwrap();
+        prepare_update_state(&state, Instant::now() + Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        assert!(state.running.load(Ordering::Acquire));
+        assert!(state.update_preparing.load(Ordering::Acquire));
+        assert!(!shutdown_ready(&state));
+        assert!(lock(&state.key).is_none());
+        drop(preparation);
+        assert!(!state.update_preparing.load(Ordering::Acquire));
+        assert!(!state.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn failed_update_preparation_releases_admission_and_preserves_shutdown_requests() {
+        for closing in [false, true] {
+            let state = AppState::default();
+            let running = crate::operation::Running::begin(&state).unwrap();
+            let preparation = UpdatePreparation::begin(&state).unwrap();
+            state.active_workers.store(1, Ordering::Release);
+            assert!(prepare_update_state(&state, Instant::now()).is_err());
+            if closing {
+                request_shutdown(&state);
+            }
+            drop(preparation);
+            drop(running);
+            state.active_workers.store(0, Ordering::Release);
+            assert!(!state.update_preparing.load(Ordering::Acquire));
+            assert!(!state.update_installing.load(Ordering::Acquire));
+            assert_eq!(state.cancelled.load(Ordering::Acquire), closing);
+            assert_eq!(crate::operation::Running::begin(&state).is_err(), closing);
+        }
+    }
+
+    #[test]
+    fn cancelling_before_update_preparation_leaves_the_key_loaded() {
+        let state = AppState::default();
+        *lock(&state.key) = Some(Zeroizing::new([42; 32]));
+        state.update_cancelled.store(true, Ordering::Release);
+        assert!(UpdatePreparation::begin(&state).is_err());
+        assert!(lock(&state.key).is_some());
+        assert!(!state.update_preparing.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn update_progress_serializes_the_frontend_stage_contract() {
+        for (stage, expected) in [
+            (UpdateStage::Downloading, "downloading"),
+            (UpdateStage::Preparing, "preparing"),
+            (UpdateStage::Installing, "installing"),
+        ] {
+            let event = serde_json::to_value(UpdateProgress {
+                stage,
+                downloaded: 50,
+                total: Some(100),
+            })
+            .unwrap();
+            assert_eq!(event["stage"], expected);
+            assert_eq!(event["downloaded"], 50);
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -1472,6 +1707,7 @@ pub(crate) fn begin_shutdown(state: &AppState) {
 
 pub(crate) fn shutdown_ready(state: &AppState) -> bool {
     !state.running.load(Ordering::Acquire)
+        && !state.update_preparing.load(Ordering::Acquire)
         && !crate::key_protection::key_operation_active(state)
         && state.active_workers.load(Ordering::Acquire) == 0
 }

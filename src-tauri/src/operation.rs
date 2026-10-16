@@ -24,7 +24,9 @@ pub(crate) struct Running<'a>(&'a AppState);
 impl<'a> Running<'a> {
     pub(crate) fn begin(state: &'a AppState) -> Result<Self, String> {
         let _change = lock(&state.key_change);
-        if state.shutting_down.load(Ordering::Acquire) {
+        if state.shutting_down.load(Ordering::Acquire)
+            || state.update_preparing.load(Ordering::Acquire)
+        {
             return Err("Shutdown is in progress. Wait for cleanup to finish.".into());
         }
         if crate::key_protection::key_operation_active(state)
@@ -45,7 +47,8 @@ impl Drop for Running<'_> {
 
 fn register_worker(state: &AppState) -> bool {
     let _gate = lock(&state.worker_gate);
-    if state.shutting_down.load(Ordering::Acquire) {
+    if state.shutting_down.load(Ordering::Acquire) || state.update_preparing.load(Ordering::Acquire)
+    {
         return false;
     }
     state.active_workers.fetch_add(1, Ordering::AcqRel);
@@ -154,6 +157,19 @@ mod tests {
         assert!(!crate::commands::shutdown_ready(&state));
         state.active_workers.fetch_sub(1, Ordering::AcqRel);
         assert!(crate::commands::shutdown_ready(&state));
+    }
+
+    #[test]
+    fn update_preparation_closes_worker_admission_without_latching_shutdown() {
+        let state = AppState::default();
+        assert!(register_worker(&state));
+        state.update_preparing.store(true, Ordering::Release);
+        assert!(!register_worker(&state));
+        assert_eq!(state.active_workers.load(Ordering::Acquire), 1);
+        assert!(Running::begin(&state).is_err());
+        state.update_preparing.store(false, Ordering::Release);
+        assert!(register_worker(&state));
+        assert!(!state.shutting_down.load(Ordering::Acquire));
     }
 
     #[test]

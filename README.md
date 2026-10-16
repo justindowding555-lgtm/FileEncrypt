@@ -137,7 +137,9 @@ Five bounded `cargo-fuzz` targets cover ZIP directories, encrypted formats, prot
 
 ## Signed GitHub updates
 
-The app checks `https://github.com/justindowding555-lgtm/FileEncrypt/releases/latest/download/latest.json` only when **Check for updates** is pressed. An update can be installed only after Tauri verifies its signature. Development and ordinary local builds show updates as unconfigured because they have no trusted public key.
+The app uses `https://github.com/justindowding555-lgtm/FileEncrypt/releases/latest/download/latest.json` for requested update checks and downloads. An update can be installed only after Tauri verifies its signature. Development and ordinary local builds show updates as unconfigured because they have no trusted public key.
+
+Choose **Download and install** to update immediately, or **Download for later** to save the signed package. A saved update is offered again after restarting FileEncrypt and can be installed offline. Saved packages are checked against the build's trusted signing key and signed release version whenever they are restored; damaged or obsolete downloads are discarded. Installation saves pending changes to the Files selection, waits for background file work, and unloads the key and private previews before launching the installer. If saving, cleanup, or installer launch fails, installation stops and the downloaded package remains available to retry.
 
 Before the first public update, generate an updater signing key **outside this repository** with `npm run tauri signer generate -- -w <private-key-path>`. Choose a non-empty password when prompted. Back up the private key and its password securely; never commit or upload the private key. The public key is written to `<private-key-path>.pub`. Build a signed Windows installer with:
 

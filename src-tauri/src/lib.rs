@@ -26,6 +26,7 @@ mod source;
 mod stream_hash;
 #[cfg(test)]
 mod test_support;
+mod update_cache;
 mod verification;
 
 /// Parse an in-memory archive with the same checks used for files selected in the app.
@@ -119,6 +120,8 @@ pub fn run() {
             commands::check_pending_deletions,
             commands::rotate_key,
             commands::check_for_updates,
+            commands::get_downloaded_update,
+            commands::download_update,
             commands::install_update,
             commands::cancel_update,
             commands::prepare_shutdown,
@@ -141,6 +144,11 @@ pub fn run() {
                     return true;
                 }
                 let state = invoke.message.webview_ref().state::<commands::AppState>();
+                if state.update_preparing.load(std::sync::atomic::Ordering::Acquire)
+                    && !matches!(invoke.message.command(), "get_status" | "cancel_update" | "cancel_job" | "prepare_shutdown") {
+                    invoke.resolver.reject("Update installation is waiting for file cleanup. Please wait.");
+                    return true;
+                }
                 if state.shutting_down.load(std::sync::atomic::Ordering::Acquire)
                     && !matches!(invoke.message.command(), "prepare_shutdown" | "get_status" | "cancel_job" | "cancel_update" | "remember_selected_files") {
                     invoke.resolver.reject("Shutdown is waiting for file cleanup. Close the window again when cleanup finishes.");
@@ -199,6 +207,8 @@ mod authorization_tests {
             "emergency_unlock",
             "prepare_first_run",
             "install_update",
+            "download_update",
+            "get_downloaded_update",
         ] {
             assert!(command_allowed("main", command));
             assert!(!command_allowed("sandbox-preview-1-1-1", command));

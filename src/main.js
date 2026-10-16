@@ -30,6 +30,7 @@ const state = {
   updatesConfigured: false,
   updateAvailable: false,
   updateVersion: null,
+  updateDownloaded: false,
   updateStage: null,
   shuttingDown: false,
   archiveClasses: new Map(),
@@ -1021,6 +1022,10 @@ function renderControls() {
   $("cancel-job").disabled = !state.jobRunning;
   $("check-update").disabled = busy || !state.updatesConfigured;
   $("install-update").disabled = busy || !state.updateAvailable;
+  $("install-update").hidden = !state.updateAvailable;
+  $("install-update").textContent = state.updateDownloaded ? "Install downloaded update" : "Download and install";
+  $("download-update").hidden = !state.updateAvailable || state.updateDownloaded;
+  $("download-update").disabled = busy || !state.updateAvailable;
   $("cancel-update").hidden = state.updateStage !== "checking" && state.updateStage !== "downloading";
   $("file-count").textContent = noFiles ? "" : `(${state.files.length})`;
   $("action-hint").textContent = busy
@@ -1400,6 +1405,16 @@ async function runKeyOption(work, updatePathOnSuccess) {
   const result = await run(work, updatePathOnSuccess);
   if (result) closeKeyOptions();
   return result;
+}
+
+function showAvailableUpdate(update) {
+  state.updateAvailable = Boolean(update);
+  state.updateVersion = update?.version || null;
+  state.updateDownloaded = Boolean(update?.downloaded);
+  $("update-status").textContent = update
+    ? `Version ${update.version} ${state.updateDownloaded ? "is downloaded and ready to install, even offline." : "is available."}${update.notes ? ` ${update.notes}` : ""}`
+    : "You are up to date.";
+  renderControls();
 }
 
 function openKeyOptions() {
@@ -2446,7 +2461,9 @@ async function init() {
     await window.__TAURI__?.event?.listen("update-progress", ({ payload }) => {
       state.updateStage = payload.stage;
       const percentage = payload.total ? ` ${Math.min(100, Math.round(100 * payload.downloaded / payload.total))}%` : "";
-      $("update-status").textContent = payload.stage === "installing" ? "Installing update…" : `Downloading update…${percentage}`;
+      $("update-status").textContent = payload.stage === "installing" ? "Installing update…"
+        : payload.stage === "preparing" ? "Preparing to install: waiting for file cleanup…"
+        : `Downloading update…${percentage}`;
       renderControls();
     });
     await window.__TAURI__?.webview?.getCurrentWebview()?.onDragDropEvent((event) => {
@@ -2793,14 +2810,17 @@ async function init() {
     state.updateStage = null;
     renderControls();
     if (!checked) return;
-    const { update } = checked;
-    state.updateAvailable = Boolean(update);
-    state.updateVersion = update?.version || null;
-    $("install-update").hidden = !update;
-    $("update-status").textContent = update
-      ? `Version ${update.version} is available.${update.notes ? ` ${update.notes}` : ""}`
-      : "You are up to date.";
+    showAvailableUpdate(checked.update);
+  });
+
+  $("download-update").addEventListener("click", async () => {
+    if (!state.updateVersion || state.busy) return;
+    state.updateStage = "downloading";
     renderControls();
+    try {
+      const update = await run(() => invoke("download_update", { expectedVersion: state.updateVersion }), false);
+      if (update) showAvailableUpdate(update);
+    } finally { state.updateStage = null; renderControls(); }
   });
 
   $("install-update").addEventListener("click", async () => {
@@ -2808,8 +2828,23 @@ async function init() {
     state.updateStage = "downloading";
     renderControls();
     try {
-      const message = await run(() => invoke("install_update", { expectedVersion: state.updateVersion }), false);
-      if (message) $("update-status").textContent = message;
+      const message = await run(async () => {
+        const saved = await flushSelectedFiles();
+        if (!saved.ok) throw new Error("Update installation stopped. Save the file selection successfully before installing.");
+        return invoke("install_update", { expectedVersion: state.updateVersion });
+      }, false);
+      if (message) {
+        state.updateAvailable = false;
+        state.updateDownloaded = false;
+        $("update-status").textContent = message;
+      } else {
+        // Preparation or launching the installer may fail after a successful
+        // download. Keep that package available for an offline retry.
+        try {
+          const cached = await invoke("get_downloaded_update");
+          state.updateDownloaded = Boolean(cached && cached.version === state.updateVersion);
+        } catch { state.updateDownloaded = false; }
+      }
     } finally { state.updateStage = null; renderControls(); }
   });
   $("cancel-update").addEventListener("click", async () => {
@@ -2821,6 +2856,10 @@ async function init() {
   try {
     const initialStatus = await invoke("get_status");
     applyStatus(initialStatus, true);
+    if (state.updatesConfigured) {
+      const cached = await invoke("get_downloaded_update");
+      if (cached) showAvailableUpdate(cached);
+    }
   } catch (error) {
     showAlert(normalizeError(error));
     renderControls();
