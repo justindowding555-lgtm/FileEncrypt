@@ -1002,16 +1002,16 @@ test("a late paused warm-up response cannot miss a job that has already finished
   assert.equal(warms, 2);
 });
 
-test("an unavailable startup folder falls back to Home and budget-limited work is not retried repeatedly", async () => {
+test("an unavailable startup folder falls back to Home and an unexpectedly stopped worker reports incomplete checks", async () => {
   const paths = [];
   let warms = 0;
   const ui = fixture(async (command, args) => {
     if (command === "browse_file_picker") {
       paths.push(args.path);
       if (args.path) throw "Drive unavailable";
-      return pickerDirectory("C:/home", [pickerEntry("C:/home/folder", { folder: true })]);
+      return pickerDirectory("C:/home", Array.from({ length: 16 }, (_, n) => pickerEntry(`C:/home/folder-${n}`, { folder: true })));
     }
-    if (command === "warm_file_picker_folders") { warms++; return { processed: 0, paused: false }; }
+    if (command === "warm_file_picker_folders") { warms++; return { processed: 1, paused: false }; }
   });
   ui.evaluate("state.keyPath='D:/missing/key'; filePicker.startWarmup()");
   await settle();
@@ -1020,9 +1020,9 @@ test("an unavailable startup folder falls back to Home and budget-limited work i
   await settle();
   assert.equal(warms, 1);
   assert.equal(ui.refs.get("indexing-progress").hidden, false);
-  assert.equal(ui.refs.get("indexing-progress-count").textContent, "Indexing deferred (0 / 1)", "Stopped work must not look like a running index");
+  assert.equal(ui.refs.get("indexing-progress-count").textContent, "Indexing finished (15 incomplete)", "Stopped work must not look like a running index");
   assert.equal(ui.refs.get("indexing-progress-bar").hidden, true);
-  assert.match(ui.refs.get("indexing-progress-bar").attributes.get("aria-valuetext"), /remaining checks run with Encrypted only/);
+  assert.match(ui.refs.get("indexing-progress-bar").attributes.get("aria-valuetext"), /1 of 16 items checked; 15 folders could not be fully checked/);
 });
 
 test("background indexing keeps incomplete results across pauses and does not report false completion", async () => {
@@ -2938,7 +2938,7 @@ test("sandbox preview allows only the exact style and trusted script hashes", ()
   assert.equal(ui.evaluate("SANDBOX_VIEWER_SCRIPT_HASH"), scriptHash);
   assert.ok(config.app.security.csp.includes(`script-src 'self' '${scriptHash}'`));
   assert.ok(!config.app.security.csp.includes("unsafe-inline"));
-  assert.ok(!config.app.security.csp.includes("unsafe-eval"));
+  assert.doesNotMatch(config.app.security.csp, /'unsafe-eval'/);
 });
 
 test("media stays inside the isolated document and active image formats are refused", () => {
@@ -3615,18 +3615,137 @@ test("a missing decoder response times out without revealing the frame", async (
   }, "sandbox-preview", false, false);
   const loading = ui.evaluate("loadPrivatePreview()");
   await settle();
+  assert.equal(ui.refs.get("preview-content").attributes.get("aria-hidden"), "true");
+  assert.equal(ui.refs.get("preview-content").attributes.has("inert"), true);
   const timer = [...ui.timers.values()].find((timer) => timer.delay === 15000);
   assert.ok(timer);
   timer.callback();
   await loading;
   assert.equal(ui.refs.get("preview-content").children.length, 0);
+  assert.equal(ui.refs.get("preview-content").attributes.has("inert"), false);
   assert.match(ui.refs.get("preview-message-detail").textContent, /decoded in time/);
+});
+
+test("decoded previews stay inaccessible until the final key-access check completes", async () => {
+  let finishCheck, freshChecks = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "sandbox_preview_info") return { sessionId: "1", item: { id: 0, name: "report.txt", kind: "text" } };
+    if (command === "read_sandbox_preview") return textPreview("private text");
+    if (command === "check_sandbox_preview" && args?.fresh && ++freshChecks === 2) return new Promise((resolve) => { finishCheck = resolve; });
+  }, "sandbox-preview");
+  const opening = ui.evaluate("loadPrivatePreview()");
+  await settle();
+  const content = ui.refs.get("preview-content");
+  assert.equal(typeof finishCheck, "function");
+  assert.equal(content.attributes.has("inert"), true);
+  assert.equal(content.attributes.get("aria-hidden"), "true");
+  assert.equal(ui.refs.get("preview-message").hidden, false);
+  finishCheck();
+  await opening;
+  assert.equal(content.attributes.has("inert"), false);
+  assert.equal(content.attributes.has("aria-hidden"), false);
+  assert.equal(ui.refs.get("preview-message").hidden, true);
+});
+
+test("a stalled PDF read times out, cancels the read and clears late plaintext", async () => {
+  let finishRead;
+  const calls = [];
+  const ui = fixture(async (command) => {
+    calls.push(command);
+    if (command === "sandbox_preview_info") return { sessionId: "1", item: { id: 0, name: "report.pdf", kind: "pdf" } };
+    if (command === "read_sandbox_preview") return new Promise((resolve) => { finishRead = resolve; });
+  }, "sandbox-preview");
+  const opening = ui.evaluate("loadPrivatePreview()");
+  await settle();
+  assert.equal(ui.refs.get("preview-message-title").textContent, "Reading your PDF");
+  ui.fireDelay(30000);
+  await opening;
+  assert.match(ui.refs.get("preview-message-detail").textContent, /PDF data could not be read in time/);
+  assert.ok(calls.filter((command) => command === "cancel_sandbox_preview_read").length >= 2);
+  const content = { kind: "pdf", mime: "application/pdf", data: "JVBERi0xLjc=" };
+  finishRead(content);
+  await settle();
+  assert.equal(content.data, "");
+  assert.equal(ui.refs.get("preview-content").children.length, 0);
+});
+
+test("PDF progress identifies a rendering stall while rejecting unrelated frames", async () => {
+  const ui = fixture(async (command) => {
+    if (command === "sandbox_preview_info") return { sessionId: "1", item: { id: 0, name: "report.pdf", kind: "pdf" } };
+    if (command === "read_sandbox_preview") return { kind: "pdf", mime: "application/pdf", data: "JVBERi0xLjc=" };
+  }, "sandbox-preview", false, false);
+  ui.context.AbortController = AbortController;
+  ui.context.fetch = async () => ({ ok: true, async json() { return { script: "", hash: ui.evaluate("SANDBOX_PDF_SCRIPT_HASH") }; } });
+  const opening = ui.evaluate("loadPrivatePreview()");
+  await settle();
+  ui.context.activeFrame = ui.refs.get("preview-content").children[0];
+  ui.evaluate('handlePrivatePreviewMessage({source:{},origin:"null",data:{channel:"fileencrypt-preview",type:"progress",kind:"pdf",phase:"document"}})');
+  assert.equal(ui.evaluate("previewWindow.pdfPhase"), null);
+  ui.evaluate('handlePrivatePreviewMessage({source:activeFrame.contentWindow,origin:"null",data:{channel:"fileencrypt-preview",type:"progress",kind:"pdf",phase:"render"}})');
+  assert.equal(ui.refs.get("preview-message-title").textContent, "Rendering the first page");
+  ui.fireDelay(45000);
+  await opening;
+  assert.match(ui.refs.get("preview-message-detail").textContent, /first PDF page could not be rendered in time/);
+});
+
+test("PDF viewer asset requests are aborted on timeout and can be retried", async () => {
+  const ui = fixture();
+  ui.context.AbortController = AbortController;
+  let requestSignal;
+  ui.context.fetch = async (_, { signal }) => new Promise((_, reject) => {
+    requestSignal = signal;
+    signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+  });
+  const loading = ui.evaluate("loadSandboxPdfAssets()");
+  ui.fireDelay(10000);
+  await assert.rejects(loading, /PDF viewer could not be loaded in time/);
+  assert.equal(requestSignal.aborted, true);
+  assert.equal(ui.evaluate("sandboxPdfAssetsPromise"), null);
+  ui.context.fetch = async () => ({ ok: true, async json() { return { script: "", hash: ui.evaluate("SANDBOX_PDF_SCRIPT_HASH") }; } });
+  assert.equal((await ui.evaluate("loadSandboxPdfAssets()")).hash, ui.evaluate("SANDBOX_PDF_SCRIPT_HASH"));
+});
+
+test("PDF header controls sync only with the active frame and send commands into it", async () => {
+  const ui = fixture(async (command) => {
+    if (command === "sandbox_preview_info") return { sessionId: "1", item: { id: 0, name: "report.pdf", kind: "pdf" } };
+    if (command === "read_sandbox_preview") return { kind: "pdf", mime: "application/pdf", data: "JVBERi0xLjc=" };
+  }, "sandbox-preview");
+  ui.context.AbortController = AbortController;
+  ui.context.fetch = async () => ({ ok: true, async json() { return { script: "", hash: ui.evaluate("SANDBOX_PDF_SCRIPT_HASH") }; } });
+  await ui.evaluate("initPrivatePreview()");
+  const frame = ui.refs.get("preview-content").children[0];
+  ui.context.activeFrame = frame;
+  assert.equal(ui.refs.get("preview-pdf-toolbar").hidden, false);
+  assert.equal(ui.refs.get("preview-image-toolbar").hidden, true);
+  assert.equal(ui.refs.get("preview-pdf-next").disabled, true);
+  ui.evaluate('handlePrivatePreviewMessage({source:{},origin:"null",data:{channel:"fileencrypt-preview",type:"pdf-state",kind:"pdf",page:1,pages:3,scale:1,mode:"page"}})');
+  assert.equal(ui.evaluate("previewWindow.pdfState"), null);
+  ui.evaluate('handlePrivatePreviewMessage({source:activeFrame.contentWindow,origin:"null",data:{channel:"fileencrypt-preview",type:"pdf-state",kind:"pdf",page:1,pages:Infinity,scale:1,mode:"page"}})');
+  assert.equal(ui.evaluate("previewWindow.pdfState"), null);
+  ui.evaluate('handlePrivatePreviewMessage({source:activeFrame.contentWindow,origin:"null",data:{channel:"fileencrypt-preview",type:"pdf-state",kind:"pdf",page:1,pages:3,scale:1,mode:"page"}})');
+  assert.equal(ui.refs.get("preview-pdf-total").textContent, "/ 3");
+  assert.equal(ui.refs.get("preview-pdf-previous").disabled, true);
+  assert.equal(ui.refs.get("preview-pdf-next").disabled, false);
+  ui.refs.get("preview-pdf-next").handlers.get("click")();
+  assert.equal(frame.contentWindow.messages.at(-1).action, "page");
+  assert.equal(frame.contentWindow.messages.at(-1).direction, 1);
+  ui.refs.get("preview-pdf-zoom").handlers.get("change")({ target: { value: "width" } });
+  assert.equal(frame.contentWindow.messages.at(-1).value, "width");
+  ui.refs.get("preview-pdf-rotate").handlers.get("click")();
+  assert.equal(frame.contentWindow.messages.at(-1).action, "rotate");
+  ui.evaluate('handlePrivatePreviewMessage({source:activeFrame.contentWindow,origin:"null",data:{channel:"fileencrypt-preview",type:"pdf-state",kind:"pdf",page:3,pages:3,scale:4,mode:"custom"}})');
+  assert.equal(ui.refs.get("preview-pdf-next").disabled, true);
+  assert.equal(ui.refs.get("preview-pdf-zoom-in").disabled, true);
+  assert.equal(ui.refs.get("preview-pdf-zoom-custom").textContent, "400%");
+  await ui.evaluate("closePrivatePreview()");
+  assert.equal(ui.refs.get("preview-pdf-toolbar").hidden, true);
+  assert.equal(ui.evaluate("previewWindow.pdfState"), null);
 });
 
 test("unsupported previews show format guidance without offering an ineffective retry", async () => {
   const ui = fixture(async (command) => {
-    if (command === "sandbox_preview_info") return { sessionId: "1", item: { id: 0, name: "report.pdf", kind: "unsupported" } };
-    if (command === "read_sandbox_preview") throw "This file type has no in-app preview. The sandbox supports UTF-8 text, images, audio, and video; PDF and Office files are not supported.";
+    if (command === "sandbox_preview_info") return { sessionId: "1", item: { id: 0, name: "report.docx", kind: "unsupported" } };
+    if (command === "read_sandbox_preview") throw "This file type has no in-app preview. The sandbox supports UTF-8 text, images, audio, video, and PDF; Office files are not supported.";
   }, "sandbox-preview");
   await ui.evaluate("initPrivatePreview()");
   assert.equal(ui.refs.get("preview-message").attributes.get("data-state"), "unsupported");

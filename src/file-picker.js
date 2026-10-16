@@ -174,8 +174,8 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     headerProgress.signature = signature;
     const progress = document.getElementById("indexing-progress-bar");
     const complete = warmup.done && warmup.folders !== null && finished === total && !warmup.incomplete;
-    const deferred = warmup.done && finished < total;
-    const incomplete = warmup.done && warmup.incomplete > 0;
+    const incompleteFolders = warmup.incomplete + (warmup.done ? total - finished : 0);
+    const incomplete = warmup.done && incompleteFolders > 0;
     if (complete && headerProgress.timer === null && !headerProgress.dismissed) {
       headerProgress.timer = setTimeout(() => {
         headerProgress.dismissed = true;
@@ -184,9 +184,8 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       }, 2500);
     }
     element.classList.toggle("is-complete", complete);
-    progress.hidden = complete || deferred || incomplete;
-    const description = complete ? "Indexing complete" : total ? `${finished} of ${total} items checked${paused ? "; paused during file processing"
-      : deferred ? "; remaining checks run with Encrypted only" : ""}${warmup.incomplete ? `; ${warmup.incomplete} ${warmup.incomplete === 1 ? "folder" : "folders"} could not be fully checked. Browse them to retry.` : ""}`
+    progress.hidden = complete || incomplete;
+    const description = complete ? "Indexing complete" : total ? `${finished} of ${total} items checked${paused ? "; paused during file processing" : ""}${incompleteFolders ? `; ${incompleteFolders} ${incompleteFolders === 1 ? "folder" : "folders"} could not be fully checked. Browse them to retry.` : ""}`
       : warmup.done ? "No startup folders to index" : warmup.started ? "Preparing indexing" : "Waiting to index";
     progress.setAttribute("aria-valuemax", String(total || 1));
     progress.setAttribute("aria-valuenow", String(finished));
@@ -194,9 +193,8 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     element.title = complete ? description : `Indexing: ${description}`;
     document.getElementById("indexing-progress-fill").style.width = `${total ? 100 * finished / total : 0}%`;
     const count = document.getElementById("indexing-progress-count");
-    count.textContent = complete ? "Indexing complete" : incomplete ? `Indexing finished (${warmup.incomplete} incomplete)`
-      : deferred ? `Indexing deferred (${finished} / ${total})` : `${finished} / ${total}`;
-    count.setAttribute("aria-hidden", String(!complete && !deferred && !incomplete));
+    count.textContent = complete ? "Indexing complete" : incomplete ? `Indexing finished (${incompleteFolders} incomplete)` : `${finished} / ${total}`;
+    count.setAttribute("aria-hidden", String(!complete && !incomplete));
   }
 
   function applyWarmupProgress(payload) {
@@ -243,8 +241,8 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       warmup.incomplete += Math.max(0, Math.min(processed, Number(result.incomplete) || 0));
       warmup.progress = warmup.processed;
       paused = result.paused;
-      // Keep startup work within its budget. Interrupted passes can resume;
-      // deferred trees are checked when the encrypted-only filter needs them.
+      // The worker continues after the short startup budget. Only a foreground
+      // interruption leaves folders to resume; failures stay visibly incomplete.
       warmup.done = !paused || warmup.processed >= warmup.folders.length;
     } catch {
       warmup.done = true; // Unavailable startup folders must not block launch.

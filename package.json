@@ -25,5 +25,8 @@
     "globals": "17.13.0",
     "lucide-static": "^1.53.0",
     "parse5": "8.0.1"
+  },
+  "dependencies": {
+    "pdfjs-dist": "6.4.299"
   }
 }

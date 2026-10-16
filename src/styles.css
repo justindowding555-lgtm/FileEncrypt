@@ -1060,12 +1060,25 @@ footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: s
 #preview-content { display: flex; flex: 1; min-width: 0; min-height: 0; }
 #preview-content iframe { display: block; width: 100%; height: 100%; border: 0; background: var(--panel); }
 .private-preview-content:has(#preview-content.is-preparing:not([hidden])) .private-preview-message { position: absolute; inset: 0; z-index: 1; }
-#preview-content.is-preparing { visibility: hidden; pointer-events: none; }
+/* Keep the frame paintable: PDF.js waits on requestAnimationFrame to finish
+   its first page, which browsers suspend in visibility:hidden iframes. */
+#preview-content.is-preparing { opacity: 0; pointer-events: none; }
 .preview-image-navigation, .preview-image-zoom { display: flex; align-items: center; gap: 6px; flex: none; }
+.preview-pdf-toolbar, .preview-pdf-pages, .preview-pdf-zoom { display: flex; align-items: center; gap: 6px; flex: none; }
+.preview-pdf-toolbar { gap: 12px; flex-wrap: wrap; }
+.preview-header:has(#preview-pdf-toolbar:not([hidden])) { flex-wrap: wrap; gap: 10px 12px; }
+.preview-header .preview-pdf-toolbar button { width: 2.3rem; min-height: 2.3rem; padding: 0; font-size: 1.3rem; font-weight: 400; }
+#preview-pdf-page { box-sizing: border-box; width: 3.4rem; height: 2.3rem; padding: 0 4px; border: 1px solid var(--control-line); border-radius: 8px; background: var(--inset); color: var(--text); font: inherit; font-size: .8rem; text-align: center; appearance: textfield; }
+#preview-pdf-page::-webkit-inner-spin-button, #preview-pdf-page::-webkit-outer-spin-button { appearance: none; margin: 0; }
+#preview-pdf-total { min-width: 2rem; color: var(--muted); font-size: .75rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 700px) {
+  .preview-header:has(#preview-pdf-toolbar:not([hidden])) .preview-pdf-toolbar { order: 2; flex-basis: 100%; justify-content: center; }
+  .preview-header:has(#preview-pdf-toolbar:not([hidden])) #preview-close { order: 1; }
+}
 .preview-image-zoom button { width: 2.3rem; min-height: 2.3rem; padding: 0; font-size: 1.3rem; font-weight: 400; }
 #preview-image-position { min-width: 44px; text-align: center; color: var(--muted); font-size: 0.75rem; }
 .preview-image-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 0.82rem; }
-.preview-image-zoom select { width: 8.9rem; height: 2.3rem; padding: 0 8px; border: 1px solid var(--control-line); border-radius: 8px; background: var(--inset); color: var(--text); font: inherit; font-size: 0.8rem; }
+.preview-image-zoom select, .preview-pdf-zoom select { width: 8.9rem; height: 2.3rem; padding: 0 8px; border: 1px solid var(--control-line); border-radius: 8px; background: var(--inset); color: var(--text); font: inherit; font-size: 0.8rem; }
 .private-preview-message {
   --preview-blue: #426fc2;
   display: grid; flex: 1; min-width: 0; min-height: 0; place-items: safe center; padding: 32px 20px; overflow: auto;
@@ -1133,10 +1146,11 @@ input[type="text"], input[type="password"], textarea, .explorer-search, .explore
 .preview-supported-formats { --format-text: #2563eb; --format-image: #16864b; --format-audio: #dc3545; --format-video: #b58b00; max-width: 288px; margin: 24px auto 0; }
 :root[data-theme="dark"] .preview-supported-formats { --format-text: #60a5fa; --format-image: #4ade80; --format-audio: #f87171; --format-video: #facc15; }
 .preview-supported-formats > p { margin: 0; color: var(--muted); font-size: .78rem; line-height: 1.6; }
-.preview-supported-formats ul { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 16px 0 0; padding: 0; list-style: none; }
+.preview-supported-formats ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(54px, 1fr)); gap: 12px; margin: 16px 0 0; padding: 0; list-style: none; }
 .preview-supported-formats li { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 4px 0; color: var(--text); font-size: .75rem; }
 .preview-supported-formats li svg { width: 20px; height: 20px; color: var(--muted); }
 .preview-supported-formats .preview-format-text svg { color: var(--format-text); }
+.preview-supported-formats .preview-format-pdf svg { color: var(--format-text); }
 .preview-supported-formats .preview-format-image svg { color: var(--format-image); }
 .preview-supported-formats .preview-format-audio svg { color: var(--format-audio); }
 .preview-supported-formats .preview-format-video svg { color: var(--format-video); }

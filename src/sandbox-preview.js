@@ -1,4 +1,4 @@
-const previewWindow = { generation: 0, sessionId: null, timer: null, closed: false, loading: false, frame: null, decoded: null, info: null, kind: null, scale: null, controlSize: 1,
+const previewWindow = { generation: 0, sessionId: null, timer: null, closed: false, loading: false, frame: null, decoded: null, info: null, kind: null, scale: null, controlSize: 1, pdfPhase: null, pdfState: null,
   inline: false, initialized: false, onClose: null, onNavigate: null, closing: null };
 const previewElement = (id) => document.getElementById(id);
 const previewInvoke = (command, args) => window.__TAURI__.core.invoke(command, args);
@@ -35,14 +35,19 @@ function clearPrivatePreview(keepNavigation = false) {
   if (previewWindow.frame) previewWindow.frame.srcdoc = "";
   previewWindow.frame = null;
   previewWindow.scale = null;
+  previewWindow.pdfPhase = null;
+  previewWindow.pdfState = null;
+  updatePrivatePdfControls();
   previewElement("preview-content").replaceChildren();
   previewElement("preview-content").hidden = true;
   previewElement("preview-content").classList.remove("is-preparing");
   previewElement("preview-content").removeAttribute("aria-hidden");
+  previewElement("preview-content").removeAttribute("inert");
   if (!keepNavigation) {
     previewWindow.info = null;
     previewWindow.kind = null;
     previewElement("preview-image-toolbar").hidden = true;
+    previewElement("preview-pdf-toolbar").hidden = true;
     previewElement("preview-image-name").textContent = "";
     previewElement("preview-image-position").textContent = "";
     previewElement("preview-previous-image").disabled = true;
@@ -95,6 +100,8 @@ function updatePrivatePreviewToolbar(info, kind = info.item.kind) {
   previewWindow.kind = kind;
   const navigation = info.navigation || {};
   previewElement("preview-image-toolbar").hidden = kind !== "image";
+  previewElement("preview-pdf-toolbar").hidden = kind !== "pdf";
+  updatePrivatePdfControls();
   previewElement("preview-navigation").hidden = !previewWindow.inline && kind !== "image";
   previewElement("preview-previous-image").disabled = previewWindow.loading || !navigation.previous;
   previewElement("preview-next-image").disabled = previewWindow.loading || !navigation.next;
@@ -108,6 +115,38 @@ function updatePrivatePreviewToolbar(info, kind = info.item.kind) {
 function sendPrivatePreviewZoom(detail) {
   if (previewWindow.closed || previewWindow.loading || previewWindow.kind !== "image") return;
   previewWindow.frame?.contentWindow?.postMessage({ channel: "fileencrypt-preview", type: "zoom", ...detail }, "*");
+}
+
+function updatePrivatePdfControls() {
+  const state = previewWindow.pdfState;
+  const enabled = !previewWindow.closed && !previewWindow.loading && previewWindow.kind === "pdf" && state?.pages > 0;
+  previewElement("preview-pdf-page").value = String(state?.page || 1);
+  previewElement("preview-pdf-page").max = String(state?.pages || 1);
+  previewElement("preview-pdf-total").textContent = `/ ${state?.pages || "—"}`;
+  previewElement("preview-pdf-previous").disabled = !enabled || state.page <= 1;
+  previewElement("preview-pdf-next").disabled = !enabled || state.page >= state.pages;
+  for (const id of ["preview-pdf-page", "preview-pdf-zoom", "preview-pdf-rotate"]) previewElement(id).disabled = !enabled;
+  previewElement("preview-pdf-zoom-out").disabled = !enabled || state.scale <= 0.25;
+  previewElement("preview-pdf-zoom-in").disabled = !enabled || state.scale >= 4;
+  if (state) {
+    previewElement("preview-pdf-zoom-custom").hidden = state.mode !== "custom";
+    previewElement("preview-pdf-zoom-custom").textContent = `${Math.round(state.scale * 100)}%`;
+    previewElement("preview-pdf-zoom").value = state.mode;
+  } else previewElement("preview-pdf-zoom").value = "page";
+}
+
+function receivePrivatePdfState(data) {
+  if (!Number.isSafeInteger(data.pages) || data.pages < 0 || data.pages > 1000000
+      || !Number.isSafeInteger(data.page) || data.page < 1 || data.page > Math.max(1, data.pages)
+      || !Number.isFinite(data.scale) || data.scale <= 0 || data.scale > 4
+      || !["page", "width", "custom"].includes(data.mode)) return;
+  previewWindow.pdfState = { page: data.page, pages: data.pages, scale: data.scale, mode: data.mode };
+  updatePrivatePdfControls();
+}
+
+function sendPrivatePdfControl(action, detail = {}) {
+  if (previewWindow.closed || previewWindow.loading || previewWindow.kind !== "pdf" || !previewWindow.pdfState?.pages) return;
+  previewWindow.frame?.contentWindow?.postMessage({ channel: "fileencrypt-preview", type: "pdf-control", action, ...detail }, "*");
 }
 
 function resizePrivatePreview(value) {
@@ -139,8 +178,33 @@ function updatePrivatePreviewZoom(scale, fit) {
 
 function waitForPrivatePreviewDecode(generation) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("This file could not be decoded in time. Try again or open another file.")), 15000);
+    const timer = setTimeout(() => {
+      const pdfMessages = {
+        document: "The PDF could not be opened in time. Close and reopen the preview, or try another document.",
+        render: "The first PDF page could not be rendered in time. Close and reopen the preview, or try another document.",
+      };
+      reject(new Error(previewWindow.kind === "pdf"
+        ? pdfMessages[previewWindow.pdfPhase] || "The PDF viewer did not start in time. Close and reopen the preview."
+        : "This file could not be decoded in time. Try again or open another file."));
+    }, previewWindow.kind === "pdf" ? 45000 : 15000);
     previewWindow.decoded = { generation, resolve, reject, timer };
+  });
+}
+
+function readPrivatePreviewContent(kind) {
+  const reading = Promise.resolve(previewInvoke("read_sandbox_preview"));
+  if (kind !== "pdf") return reading;
+  return new Promise((resolve, reject) => {
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      reject(new Error("The PDF data could not be read in time. Close and reopen the preview."));
+    }, 30000);
+    reading.then((content) => {
+      clearTimeout(timer);
+      if (expired) { if (content) content.data = ""; }
+      else resolve(content);
+    }, (error) => { clearTimeout(timer); if (!expired) reject(error); });
   });
 }
 
@@ -151,7 +215,7 @@ async function showPrivatePreviewError(message) {
   const unsupported = message.startsWith("This file type has no in-app preview.");
   setPrivatePreviewMessage(unsupported ? "unsupported" : "error",
     unsupported ? "No preview for this file" : "Preview unavailable",
-    unsupported ? "This format can’t be previewed in FileEncrypt; PDF and Office files aren’t supported." : message);
+    unsupported ? "This format can’t be previewed in FileEncrypt; Office files aren’t supported." : message);
   schedulePrivatePreviewCheck();
   await previewInvoke("cancel_sandbox_preview_read").catch(() => {});
   if (previewWindow.closed || generation !== previewWindow.generation) return;
@@ -165,8 +229,20 @@ function handlePrivatePreviewMessage(event) {
   if (previewWindow.closed || !event.source || event.source !== previewWindow.frame?.contentWindow || event.origin !== "null" || event.data?.channel !== "fileencrypt-preview") return;
   const data = event.data;
   if (data.type === "ready" && data.kind === previewWindow.kind) previewWindow.decoded?.resolve();
+  else if (data.type === "pdf-state" && data.kind === "pdf" && previewWindow.kind === "pdf") receivePrivatePdfState(data);
+  else if (data.type === "progress" && data.kind === "pdf" && previewWindow.kind === "pdf" && previewWindow.loading) {
+    const titles = { document: "Opening PDF document", render: "Rendering the first page" };
+    if (!Object.hasOwn(titles, data.phase)) return;
+    previewWindow.pdfPhase = data.phase;
+    setPrivatePreviewMessage("loading", titles[data.phase]);
+  }
   else if (data.type === "error" && data.kind === previewWindow.kind) {
+    if (data.kind === "pdf") console.error("PDF preview failed", {
+      phase: typeof data.phase === "string" ? data.phase.slice(0, 40) : "unknown",
+      reason: typeof data.reason === "string" ? data.reason.slice(0, 500) : "No diagnostic was provided.",
+    });
     const message = data.kind === "image" ? "This image is damaged or cannot be displayed. Try another image."
+      : data.kind === "pdf" ? "This PDF could not be opened. Try again or choose another document."
       : "This media file is damaged or its codec is not supported by the system viewer.";
     if (previewWindow.decoded) previewWindow.decoded.reject(new Error(message));
     else void showPrivatePreviewError(message);
@@ -200,17 +276,23 @@ async function loadPrivatePreview(direction = 0, initialInfo = null) {
     document.title = `${info.item.name.split(/[\\/]/).pop()} - FileEncrypt`;
     updatePrivatePreviewToolbar(info);
     previewWindow.onNavigate?.(info);
-    content = await previewInvoke("read_sandbox_preview");
+    if (info.item.kind === "pdf") setPrivatePreviewMessage("loading", "Reading your PDF");
+    content = await readPrivatePreviewContent(info.item.kind);
     if (previewWindow.closed || generation !== previewWindow.generation) return;
     await previewDeadline(previewInvoke("check_sandbox_preview", { fresh: true }));
     if (previewWindow.closed || generation !== previewWindow.generation) return;
     updatePrivatePreviewToolbar(info, content.kind);
-    const frame = createSandboxFrame(content, info.item.name, previewWindow.inline);
+    if (content.kind === "pdf") setPrivatePreviewMessage("loading", "Loading PDF viewer");
+    const pdfAssets = content.kind === "pdf" ? await loadSandboxPdfAssets() : null;
+    if (previewWindow.closed || generation !== previewWindow.generation) return;
+    const frame = createSandboxFrame(content, info.item.name, previewWindow.inline, pdfAssets);
+    if (content.kind === "pdf") setPrivatePreviewMessage("loading", "Starting PDF viewer");
     previewWindow.frame = frame;
     const decoded = waitForPrivatePreviewDecode(generation);
     // Let the frame load at its actual viewport size underneath the spinner.
     previewElement("preview-content").replaceChildren(frame);
     previewElement("preview-content").setAttribute("aria-hidden", "true");
+    previewElement("preview-content").setAttribute("inert", "");
     previewElement("preview-content").classList.add("is-preparing");
     previewElement("preview-content").hidden = false;
     await decoded;
@@ -222,6 +304,7 @@ async function loadPrivatePreview(direction = 0, initialInfo = null) {
     await previewDeadline(previewInvoke("check_sandbox_preview", { fresh: true }));
     if (previewWindow.closed || generation !== previewWindow.generation) return;
     previewElement("preview-content").removeAttribute("aria-hidden");
+    previewElement("preview-content").removeAttribute("inert");
     previewElement("preview-content").classList.remove("is-preparing");
     previewElement("preview-message").hidden = true;
   } catch (error) {
@@ -276,6 +359,21 @@ async function initPrivatePreview({ inline = false, onClose = null, onNavigate =
   previewElement("preview-zoom-out").addEventListener("click", () => sendPrivatePreviewZoom({ direction: -1 }));
   previewElement("preview-previous-image").addEventListener("click", () => navigatePrivatePreview(-1));
   previewElement("preview-next-image").addEventListener("click", () => navigatePrivatePreview(1));
+  previewElement("preview-pdf-previous").addEventListener("click", () => sendPrivatePdfControl("page", { direction: -1 }));
+  previewElement("preview-pdf-next").addEventListener("click", () => sendPrivatePdfControl("page", { direction: 1 }));
+  previewElement("preview-pdf-page").addEventListener("change", (event) => {
+    const value = Number(event.target.value);
+    if (event.target.value.trim() && Number.isFinite(value)) sendPrivatePdfControl("page", { value: Math.trunc(value) });
+    else updatePrivatePdfControls();
+  });
+  previewElement("preview-pdf-zoom-out").addEventListener("click", () => sendPrivatePdfControl("zoom", { direction: -1 }));
+  previewElement("preview-pdf-zoom-in").addEventListener("click", () => sendPrivatePdfControl("zoom", { direction: 1 }));
+  previewElement("preview-pdf-zoom").addEventListener("change", (event) => {
+    const value = event.target.value;
+    if (value === "page" || value === "width") sendPrivatePdfControl("zoom", { value });
+    else if (Number.isFinite(Number(value))) sendPrivatePdfControl("zoom", { value: Number(value) });
+  });
+  previewElement("preview-pdf-rotate").addEventListener("click", () => sendPrivatePdfControl("rotate"));
   window.addEventListener("message", handlePrivatePreviewMessage);
   window.addEventListener("fileencrypt-theme-changed", syncPrivatePreviewTheme);
   document.addEventListener("contextmenu", (event) => {
@@ -286,7 +384,8 @@ async function initPrivatePreview({ inline = false, onClose = null, onNavigate =
   window.addEventListener("wheel", (event) => {
     if (previewWindow.closed || !event.ctrlKey) return;
     event.preventDefault();
-    if (previewWindow.kind !== "image") resizePrivatePreview(Math.max(1, Math.min(2, previewWindow.controlSize + (event.deltaY > 0 ? -0.25 : 0.25))));
+    if (previewWindow.kind === "pdf") sendPrivatePdfControl("zoom", { direction: event.deltaY > 0 ? -1 : 1 });
+    else if (previewWindow.kind !== "image") resizePrivatePreview(Math.max(1, Math.min(2, previewWindow.controlSize + (event.deltaY > 0 ? -0.25 : 0.25))));
   }, { passive: false });
   previewElement("retry-private-preview").addEventListener("click", () => loadPrivatePreview());
   if (!inline) window.addEventListener("pagehide", () => { clearPrivatePreview(); void previewInvoke("cancel_sandbox_preview_read").catch(() => {}); });
@@ -303,12 +402,21 @@ async function initPrivatePreview({ inline = false, onClose = null, onNavigate =
     }
     else if (!event.altKey && (event.ctrlKey || event.metaKey) && ["+", "=", "-", "0"].includes(event.key)) {
       event.preventDefault();
-      if (previewWindow.kind !== "image") resizePrivatePreview(event.key === "0" ? 1 : Math.max(1, Math.min(2, previewWindow.controlSize + (event.key === "-" ? -0.25 : 0.25))));
+      if (previewWindow.kind === "pdf") sendPrivatePdfControl("zoom", event.key === "0" ? { value: "page" } : { direction: event.key === "-" ? -1 : 1 });
+      else if (previewWindow.kind !== "image") resizePrivatePreview(event.key === "0" ? 1 : Math.max(1, Math.min(2, previewWindow.controlSize + (event.key === "-" ? -0.25 : 0.25))));
       else if (event.key === "0") sendPrivatePreviewZoom({ value: "fit" });
       else sendPrivatePreviewZoom({ direction: event.key === "-" ? -1 : 1 });
     }
     else if (!event.altKey && !event.ctrlKey && !event.metaKey && !["SELECT", "INPUT", "TEXTAREA"].includes(event.target?.tagName)) {
-      if (event.key === "ArrowLeft" || event.key === "ArrowRight") navigatePrivatePreview(event.key === "ArrowRight" ? 1 : -1);
+      if (previewWindow.kind === "pdf") {
+        if (["ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End", "+", "=", "-", "0", "r", "R"].includes(event.key)) {
+          event.preventDefault();
+          if (["ArrowLeft", "ArrowRight", "PageUp", "PageDown"].includes(event.key)) sendPrivatePdfControl("page", { direction: ["ArrowRight", "PageDown"].includes(event.key) ? 1 : -1 });
+          else if (event.key === "Home" || event.key === "End") sendPrivatePdfControl("page", { value: event.key === "Home" ? 1 : previewWindow.pdfState?.pages });
+          else if (event.key.toLowerCase() === "r") sendPrivatePdfControl("rotate");
+          else sendPrivatePdfControl("zoom", event.key === "0" ? { value: "page" } : { direction: event.key === "-" ? -1 : 1 });
+        }
+      } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") navigatePrivatePreview(event.key === "ArrowRight" ? 1 : -1);
     }
   }, true);
   if (inline) return;

@@ -291,7 +291,7 @@
         <div id="sandbox-context-menu" class="explorer-context-menu" role="menu" aria-label="File options" hidden></div>
         <footer class="explorer-statusbar">
           <span id="sandbox-status-dot" class="explorer-status-dot" aria-hidden="true"></span><p id="sandbox-status" class="sandbox-status" role="status" aria-live="polite"></p>
-          <details class="explorer-help"><summary><svg aria-hidden="true"><use href="explorer-icons.svg#info" /></svg><span>Preview support</span></summary><div>UTF-8 text up to 2 MiB. Images, audio, and video up to 32 MiB. PDF and Office previews are unavailable. HTML and SVG display as text. Screenshots and system memory are outside this viewer’s protection.</div></details>
+          <details class="explorer-help"><summary><svg aria-hidden="true"><use href="explorer-icons.svg#info" /></svg><span>Preview support</span></summary><div>UTF-8 text up to 2 MiB. Images, audio, video, and PDF up to 32 MiB. Office previews are unavailable. HTML and SVG display as text. Screenshots and system memory are outside this viewer’s protection.</div></details>
         </footer>
       </dialog>
       <dialog id="sandbox-inline-preview" class="key-dialog private-preview inline-private-preview" aria-label="Private file preview">
@@ -306,6 +306,20 @@
             <button id="preview-zoom-out" type="button" aria-label="Zoom out" title="Zoom out (-)">&#x2212;</button>
             <select id="preview-image-zoom" aria-label="Image zoom" title="Pinch to zoom; scroll to pan"></select>
             <button id="preview-zoom-in" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
+          </div>
+          <div id="preview-pdf-toolbar" class="preview-pdf-toolbar" role="group" aria-label="PDF controls" hidden>
+            <div class="preview-pdf-pages" role="group" aria-label="PDF page navigation">
+              <button id="preview-pdf-previous" type="button" aria-label="Previous PDF page" title="Previous PDF page (Left arrow)" disabled>&#x2039;</button>
+              <input id="preview-pdf-page" type="number" min="1" max="1" step="1" value="1" aria-label="PDF page number" disabled>
+              <span id="preview-pdf-total" aria-label="Total PDF pages">/ &#8212;</span>
+              <button id="preview-pdf-next" type="button" aria-label="Next PDF page" title="Next PDF page (Right arrow)" disabled>&#x203a;</button>
+            </div>
+            <div class="preview-pdf-zoom" role="group" aria-label="PDF zoom and rotation">
+              <button id="preview-pdf-zoom-out" type="button" aria-label="Zoom out PDF" title="Zoom out (-)" disabled>&#x2212;</button>
+              <select id="preview-pdf-zoom" aria-label="PDF zoom" disabled><option value="page">Fit page</option><option value="width">Fit width</option><option value="0.25">25%</option><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option><option value="3">300%</option><option value="4">400%</option><option id="preview-pdf-zoom-custom" value="custom" hidden>100%</option></select>
+              <button id="preview-pdf-zoom-in" type="button" aria-label="Zoom in PDF" title="Zoom in (+)" disabled>+</button>
+              <button id="preview-pdf-rotate" type="button" aria-label="Rotate PDF clockwise" title="Rotate clockwise (R)" disabled><svg aria-hidden="true"><use href="explorer-icons.svg#refresh" /></svg></button>
+            </div>
           </div>
           <button id="preview-close" type="button" class="dialog-close" aria-label="Close preview" title="Close preview (Escape)"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button>
         </div>
@@ -327,6 +341,7 @@
                   <li class="preview-format-image"><svg aria-hidden="true"><use href="explorer-icons.svg#image" /></svg>Images</li>
                   <li class="preview-format-audio"><svg aria-hidden="true"><use href="explorer-icons.svg#audio" /></svg>Audio</li>
                   <li class="preview-format-video"><svg aria-hidden="true"><use href="explorer-icons.svg#video" /></svg>Video</li>
+                  <li class="preview-format-pdf"><svg aria-hidden="true"><use href="explorer-icons.svg#text" /></svg>PDF</li>
                 </ul>
               </div>
               <button type="button" id="retry-private-preview" hidden>Try again</button>

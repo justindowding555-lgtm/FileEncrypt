@@ -50,7 +50,7 @@ These measurements exclude IPC, native watcher setup, webview layout and paint, 
 
 Listings cache only when the native directory watch is available and no filesystem change occurred during enumeration. The cache retains at most 24 directories and 20,000 entries, expires after 30 seconds, and invalidates on filesystem changes even while the picker is closed. Refresh always rereads the directory. Original names stay in memory and clear on key changes, key loss, disconnection, or emergency lock.
 
-Visible names take priority in each batch. Ordinary browsing inspects only visible ZIPs; search, type sorting, and Encrypted only inspect other archives when needed. Recursive folder checks run for Encrypted only. Startup warm-up stops at its existing 250 ms / 2,000-entry budget, and remaining trees are deferred to the filter. Archive-header work also counts toward the full folder scan limit.
+Visible names take priority in each batch. Ordinary browsing inspects only visible ZIPs; search, type sorting, and Encrypted only inspect other archives when needed. Recursive folder checks run for Encrypted only. Startup warm-up begins with a shared 250 ms / 2,000-entry budget, then continues through the remaining trees with a separate 100,000-entry/header limit per folder. Foreground checks and file jobs pause this work. Archive-header work also counts toward the full folder scan limit.
 
 Validation for these changes: 236 JavaScript tests and 224 Rust library tests passed, including cache/key invalidation, delayed responses, native directory recreation notifications, and existing junction/selection guards. ESLint, HTML checks, Rust formatting, and strict Clippy passed. No smoke tests, production builds, installers, or release packages were run.
 

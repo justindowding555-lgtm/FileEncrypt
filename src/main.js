@@ -1714,6 +1714,7 @@ const SANDBOX_TYPES = {
   image: { label: "Images", singular: "Image", icon: "image" },
   audio: { label: "Audio", singular: "Audio file", icon: "audio" },
   video: { label: "Video", singular: "Video file", icon: "video" },
+  pdf: { label: "PDF documents", singular: "PDF document", icon: "text" },
   unsupported: { label: "Other files", singular: "File", icon: "file" },
 };
 

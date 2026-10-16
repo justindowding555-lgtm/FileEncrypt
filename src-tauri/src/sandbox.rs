@@ -176,6 +176,7 @@ fn format(name: &str) -> (&'static str, &'static str) {
         "mp4" | "m4v" => ("video", "video/mp4"),
         "webm" => ("video", "video/webm"),
         "ogv" => ("video", "video/ogg"),
+        "pdf" => ("pdf", "application/pdf"),
         _ => ("unsupported", "application/octet-stream"),
     }
 }
@@ -470,7 +471,7 @@ fn read_controlled(
     let item = session.items.get(item_id).ok_or("Unknown sandbox file.")?;
     let (kind, mime) = format(&item.name);
     if kind == "unsupported" {
-        return Err("This file type has no in-app preview. The sandbox supports UTF-8 text, images, audio, and video; PDF and Office files are not supported.".into());
+        return Err("This file type has no in-app preview. The sandbox supports UTF-8 text, images, audio, video, and PDF; Office files are not supported.".into());
     }
     let limit = if kind == "text" {
         MAX_TEXT_BYTES
@@ -561,12 +562,14 @@ fn read_controlled(
     if let Some((label, target)) = preview {
         target.check()?;
         // Conservative accounting for base64/IPC copies and two RGBA surfaces.
+        // PDF canvases are each capped at 12 million backing pixels.
         // Browser/process memory itself is controlled by the webview.
         let cost = writer
             .bytes
             .len()
             .saturating_mul(8)
-            .saturating_add((image_pixels as usize).saturating_mul(8));
+            .saturating_add((image_pixels as usize).saturating_mul(8))
+            .saturating_add(if kind == "pdf" { 96 * 1024 * 1024 } else { 0 });
         reserve_preview_memory(state, label, target, cost)?;
     }
     // Only return bytes after the final authentication tag, source checks, and
@@ -1731,6 +1734,23 @@ mod tests {
             .unwrap()
             .contains("limit"));
         assert_eq!(files(&dir), before);
+    }
+
+    #[test]
+    fn pdf_preview_returns_authenticated_bytes_without_exporting_plaintext() {
+        let (dir, state, _, key) = fixture();
+        let bytes = b"%PDF-1.7\nprivate document\n%%EOF";
+        let path = encrypted(&dir, "report.PDF", bytes, &key);
+        let before = files(&dir);
+        let catalog = open(&state, vec![path]).unwrap();
+        assert_eq!(catalog.items[0].kind, "pdf");
+        let content = read(&state, &catalog.session_id, 0).unwrap();
+        assert_eq!(content.kind, "pdf");
+        assert_eq!(content.mime, "application/pdf");
+        assert_eq!(STANDARD.decode(&content.data).unwrap(), bytes);
+        assert_eq!(files(&dir), before);
+        revoke(&state);
+        assert!(read(&state, &catalog.session_id, 0).is_err());
     }
 
     #[test]

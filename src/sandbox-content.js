@@ -147,6 +147,22 @@ const SANDBOX_STYLE = "html{color-scheme:light dark;font-size:87.5%;font-optical
   @media (prefers-contrast:more){body[data-kind="video"]{--video-ink:light-dark(#12161c,#fff);--video-muted:light-dark(#363e49,#dce0e8);--video-line:light-dark(#68717e,#a6aebb)}.player{border-color:light-dark(#68717e,#a6aebb)}.player-heading,.player-state,.player-times{color:light-dark(#363e49,#dce0e8)}.player button,.video-player button{outline-offset:3px}.video-screen-meta span,.video-waiting{background:#17191d;backdrop-filter:none}.video-player .video-overlay-play{background:#22252a;border-color:#fff;backdrop-filter:none}}
   @media (pointer:coarse){.player .player-skip,.player .player-mute,.player .player-rate,.video-player button{min-width:44px;min-height:44px}.range,.range input{height:44px}}
   body[data-translucent="true"]{background:transparent}
+  body[data-kind="pdf"]{--video-bg:light-dark(#f4f6fb,#141415);--video-panel:light-dark(#fff,#1d1d1f);--video-ink:light-dark(#253047,#f1f1f3);--video-muted:light-dark(#686e78,#a0a5af);--video-line:light-dark(#dce2ee,#363638);--video-accent:light-dark(#4662d2,#94baff);height:100dvh;margin:0;overflow:hidden;background:var(--video-bg);color:var(--video-ink);font:1rem/1.5 system-ui,sans-serif}
+  .pdf-viewer{display:flex;flex-direction:column;width:100%;height:100dvh;min-width:0;min-height:0;overflow:hidden}
+  .pdf-stage{position:relative;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;outline-offset:-3px}
+  .pdf-surface{display:flex;box-sizing:border-box;min-width:100%;min-height:100%;width:max-content;height:max-content;padding:24px}
+  .pdf-paper{flex:none;margin:auto;line-height:0;box-shadow:0 3px 18px #0003;background:#fff}
+  .pdf-paper canvas{display:block;max-width:none;max-height:none}
+  .pdf-password-form{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;background:var(--video-bg);text-align:center}
+  .pdf-password-form h2{margin:0;font-size:19px;letter-spacing:-.03em;font-weight:600}
+  .pdf-password-form p{margin:0;max-width:280px;color:var(--video-muted);font-size:12px}
+  .pdf-password-form label{color:var(--video-muted);font-size:11px}
+  .pdf-password-form input{box-sizing:border-box;width:min(280px,100%);height:38px;padding:8px 12px;border:1px solid var(--video-line);border-radius:7px;background:var(--video-panel);color:var(--video-ink);font:13px system-ui,sans-serif}
+  .pdf-password-form input:focus-visible,.pdf-unlock:focus-visible{outline:2px solid var(--video-accent);outline-offset:3px}
+  .pdf-unlock{appearance:none;height:36px;padding:0 18px;border:0;border-radius:9px;background:light-dark(#4662d2,#226bd4);color:#fff;font:600 12px system-ui,sans-serif;cursor:pointer}
+  .pdf-unlock:hover:not(:disabled){background:light-dark(#3854c6,#1c5fc4)}
+  .pdf-unlock:disabled{opacity:.4;cursor:default}
+  @media(prefers-contrast:more){body[data-kind="pdf"]{--video-ink:light-dark(#12161c,#fff);--video-muted:light-dark(#363e49,#dce0e8);--video-line:light-dark(#68717e,#a6aebb)}}
   @media (prefers-reduced-transparency:reduce),(prefers-contrast:more){body[data-translucent="true"]{background:light-dark(#f4f6fb,#141415)}}
 `;
 
@@ -234,7 +250,37 @@ function sandboxVideoBody(url, name, mime) {
   </main>`;
 }
 
-function sandboxDocument(content, name = "", translucent = false) {
+let sandboxPdfAssetsPromise;
+function loadSandboxPdfAssets() {
+  if (sandboxPdfAssetsPromise) return sandboxPdfAssetsPromise;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  sandboxPdfAssetsPromise = fetch("sandbox-pdf-assets.generated.json", { signal: controller.signal, cache: "no-store" })
+    .then((response) => { if (!response.ok) throw new Error("PDF viewer could not be loaded. Try again."); return response.json(); })
+    .then((assets) => {
+      if (assets.hash !== SANDBOX_PDF_SCRIPT_HASH || typeof assets.script !== "string") throw new Error("PDF viewer assets are out of date. Restart FileEncrypt.");
+      return assets;
+    }).catch((error) => {
+      sandboxPdfAssetsPromise = null;
+      if (error.name === "AbortError") throw new Error("The PDF viewer could not be loaded in time. Close and reopen the preview.");
+      throw error;
+    }).finally(() => clearTimeout(timer));
+  return sandboxPdfAssetsPromise;
+}
+
+function sandboxPdfBody(encoded, name) {
+  const label = sandboxMediaName(name, "PDF document");
+  return `<main class="pdf-viewer" aria-label="PDF viewer: ${label}" aria-describedby="pdf-help">
+    <div id="pdf-stage" class="pdf-stage" tabindex="0" aria-label="PDF page" aria-busy="true"><div class="pdf-surface"><div id="pdf-paper" class="pdf-paper"></div></div>
+      <form id="pdf-password-form" class="pdf-password-form" hidden><h2>This PDF is protected</h2><p id="pdf-password-error" role="status"></p><label for="pdf-password">Document password</label><input id="pdf-password" type="password" autocomplete="off" aria-describedby="pdf-password-error" required><button id="pdf-unlock" class="pdf-unlock" type="submit">Unlock PDF</button></form>
+    </div>
+    <p class="video-sr" id="pdf-state" role="status" aria-live="polite">Opening PDF...</p>
+    <p class="video-sr" id="pdf-help">Use the preview header to change pages, zoom, fit the page or width, and rotate. Left and right arrows or Page Up and Page Down change pages. Home and End go to the first and last page. Plus and minus zoom. Zero fits the page. R rotates. Escape closes the preview.</p><p id="pdf-text" class="video-sr"></p>
+    <div id="pdf-data" hidden>${encoded}</div>
+  </main>`;
+}
+
+function sandboxDocument(content, name = "", translucent = false, pdfAssets = null) {
   const encoded = content.data;
   content.data = "";
   let body;
@@ -250,6 +296,7 @@ function sandboxDocument(content, name = "", translucent = false) {
       image: ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/x-icon"],
       audio: ["audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4", "audio/flac"],
       video: ["video/mp4", "video/webm", "video/ogg"],
+      pdf: ["application/pdf"],
     };
     if (!allowed[content.kind]?.includes(content.mime)) throw new Error("Unsupported preview format.");
     if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) throw new Error("Invalid preview data.");
@@ -258,20 +305,26 @@ function sandboxDocument(content, name = "", translucent = false) {
     const url = `data:${content.mime};base64,${encoded}`;
     body = content.kind === "image" ? sandboxImageBody(url)
       : content.kind === "audio" ? sandboxAudioBody(url, name)
+      : content.kind === "pdf" ? sandboxPdfBody(encoded, name)
       : sandboxVideoBody(url, name, content.mime);
   }
   const theme = document.documentElement?.dataset?.theme;
   const themeAttribute = theme === "light" || theme === "dark" ? ` data-theme="${theme}"` : "";
   const translucentAttribute = translucent === true ? ' data-translucent="true"' : "";
-  return `<!doctype html><html${themeAttribute}><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; media-src data:; script-src '${SANDBOX_VIEWER_SCRIPT_HASH}'; style-src '${SANDBOX_STYLE_HASH}'; base-uri 'none'; form-action 'none'"><style>${SANDBOX_STYLE}</style></head><body data-kind="${content.kind}"${translucentAttribute}>${body}<script>${SANDBOX_VIEWER_SCRIPT}</script></body></html>`;
+  const pdf = content.kind === "pdf";
+  if (pdf && (!pdfAssets || pdfAssets.hash !== SANDBOX_PDF_SCRIPT_HASH)) throw new Error("PDF viewer is not ready.");
+  const script = pdf ? pdfAssets.script : SANDBOX_VIEWER_SCRIPT;
+  const scriptHash = pdf ? SANDBOX_PDF_SCRIPT_HASH : SANDBOX_VIEWER_SCRIPT_HASH;
+  const pdfPolicy = pdf ? " worker-src 'none'; font-src blob:;" : "";
+  return `<!doctype html><html${themeAttribute}><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:${pdf ? " blob:" : ""}; media-src data:; script-src '${scriptHash}'${pdf ? " 'wasm-unsafe-eval'" : ""}; style-src '${SANDBOX_STYLE_HASH}';${pdfPolicy} base-uri 'none'; form-action 'none'"><style>${SANDBOX_STYLE}</style></head><body data-kind="${content.kind}"${translucentAttribute}>${body}<script${pdf ? ' type="module"' : ""}>${script}</script></body></html>`;
 }
 
-function createSandboxFrame(content, name, translucent = false) {
+function createSandboxFrame(content, name, translucent = false, pdfAssets = null) {
   const frame = document.createElement("iframe");
   frame.setAttribute("sandbox", "allow-scripts");
   frame.setAttribute("referrerpolicy", "no-referrer");
   frame.setAttribute("allow", "camera 'none'; microphone 'none'; geolocation 'none'; clipboard-write 'none'");
   frame.title = `Read-only preview: ${name}`;
-  frame.srcdoc = sandboxDocument(content, name, translucent);
+  frame.srcdoc = sandboxDocument(content, name, translucent, pdfAssets);
   return frame;
 }
