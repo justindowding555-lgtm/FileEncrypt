@@ -9,6 +9,10 @@
     <link rel="stylesheet" href="styles.css" />
     <script src="explorer-icons.js"></script>
     <script src="file-picker.js"></script>
+    <script src="sandbox-viewer.js"></script>
+    <script src="sandbox-hashes.generated.js"></script>
+    <script src="sandbox-content.js"></script>
+    <script src="sandbox-preview.js" defer></script>
     <script type="module" src="/main.js" defer></script>
   </head>
   <body>
@@ -289,6 +293,46 @@
           <span id="sandbox-status-dot" class="explorer-status-dot" aria-hidden="true"></span><p id="sandbox-status" class="sandbox-status" role="status" aria-live="polite"></p>
           <details class="explorer-help"><summary><svg aria-hidden="true"><use href="explorer-icons.svg#info" /></svg><span>Preview support</span></summary><div>UTF-8 text up to 2 MiB. Images, audio, and video up to 32 MiB. PDF and Office previews are unavailable. HTML and SVG display as text. Screenshots and system memory are outside this viewer’s protection.</div></details>
         </footer>
+      </dialog>
+      <dialog id="sandbox-inline-preview" class="key-dialog private-preview inline-private-preview" aria-label="Private file preview">
+        <div class="preview-header">
+          <span id="preview-image-name" class="preview-image-name"></span>
+          <div id="preview-navigation" class="preview-image-navigation" role="group" aria-label="File navigation">
+            <button id="preview-previous-image" type="button" aria-label="Previous file" title="Previous file">&#x2039;</button>
+            <span id="preview-image-position"></span>
+            <button id="preview-next-image" type="button" aria-label="Next file" title="Next file">&#x203a;</button>
+          </div>
+          <div id="preview-image-toolbar" class="preview-image-zoom" role="group" aria-label="Image zoom" hidden>
+            <button id="preview-zoom-out" type="button" aria-label="Zoom out" title="Zoom out (-)">&#x2212;</button>
+            <select id="preview-image-zoom" aria-label="Image zoom" title="Pinch to zoom; scroll to pan"></select>
+            <button id="preview-zoom-in" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
+          </div>
+          <button id="preview-close" type="button" class="dialog-close" aria-label="Close preview" title="Close preview (Escape)"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button>
+        </div>
+        <div class="private-preview-content">
+          <div id="preview-content" hidden></div>
+          <div id="preview-message" class="private-preview-message" data-state="loading">
+            <section class="private-preview-card" aria-labelledby="preview-message-title">
+              <div class="private-preview-emblem" aria-hidden="true">
+                <span class="private-preview-orbit"></span>
+                <span id="preview-message-icon"><img class="private-preview-app-icon" src="icon.svg" width="76" height="76" alt="" /><span id="preview-state-icon"></span></span>
+              </div>
+              <div class="private-preview-copy" role="status" aria-live="polite" aria-atomic="true">
+                <h2 id="preview-message-title">Preparing your file</h2><p id="preview-message-detail"></p>
+              </div>
+              <div id="preview-supported-formats" class="preview-supported-formats" hidden>
+                <p>Available previews</p>
+                <ul aria-label="Supported preview formats">
+                  <li class="preview-format-text"><svg aria-hidden="true"><use href="explorer-icons.svg#text" /></svg>Text</li>
+                  <li class="preview-format-image"><svg aria-hidden="true"><use href="explorer-icons.svg#image" /></svg>Images</li>
+                  <li class="preview-format-audio"><svg aria-hidden="true"><use href="explorer-icons.svg#audio" /></svg>Audio</li>
+                  <li class="preview-format-video"><svg aria-hidden="true"><use href="explorer-icons.svg#video" /></svg>Video</li>
+                </ul>
+              </div>
+              <button type="button" id="retry-private-preview" hidden>Try again</button>
+            </section>
+          </div>
+        </div>
       </dialog>
       <dialog id="sandbox-properties" class="key-dialog explorer-properties" aria-labelledby="sandbox-properties-heading">
         <div class="dialog-head"><div><span class="step">FILE INFORMATION</span><h2 id="sandbox-properties-heading">Properties</h2></div><button type="button" id="close-sandbox-properties" class="dialog-close" aria-label="Close file information"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button></div>

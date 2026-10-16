@@ -11,7 +11,7 @@ const icons = {
   verified: "circle-check", checking: "loader-circle", pending: "circle-dashed", failed: "circle-x",
   disconnected: "circle-minus", unplug: "unplug",
   needsKey: "key-round", unencrypted: "lock-open", indexing: "database-arrow-down",
-  menu: "ellipsis-vertical",
+  menu: "ellipsis-vertical", fileAlert: "file-exclamation-point",
 };
 const bodies = await Promise.all(Object.entries(icons).map(async ([id, name]) => {
   const svg = await readFile(new URL(`../node_modules/lucide-static/icons/${name}.svg`, import.meta.url), "utf8");

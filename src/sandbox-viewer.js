@@ -8,6 +8,11 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
   const stage = document.getElementById("preview-stage");
   let ready = false, failed = false, fit = true, scale = 1, gestureScale = null, controlSize = 1;
   const send = (type, detail = {}) => parent.postMessage({ channel, type, ...detail }, "*");
+  function clearImageSelection() {
+    if (kind !== "image") return;
+    const selection = window.getSelection?.();
+    if (selection?.rangeCount) selection.removeAllRanges();
+  }
   const fail = () => { if (!failed) { failed = true; send("error", { kind }); } };
   const fitScale = () => Math.min(1, Math.max(1, stage.clientWidth - 48) / media.naturalWidth, Math.max(1, stage.clientHeight - 48) / media.naturalHeight);
   function zoom(value, point) {
@@ -370,6 +375,11 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     paint();
   }
   document.addEventListener("keydown", (event) => {
+    if (kind === "image" && !event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      clearImageSelection();
+      return;
+    }
     if (kind !== "image" && !event.altKey && (event.ctrlKey || event.metaKey) && ["+", "=", "-", "0"].includes(event.key)) {
       event.preventDefault();
       send("size", { value: event.key === "0" ? 1 : Math.max(1, Math.min(2, controlSize + (event.key === "-" ? -0.25 : 0.25))) });
@@ -412,6 +422,11 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
   if (media) {
     media.addEventListener("error", fail);
     if (kind === "image") {
+      clearImageSelection();
+      document.addEventListener("selectionchange", clearImageSelection);
+      document.addEventListener("pointerdown", clearImageSelection, true);
+      document.addEventListener("selectstart", (event) => { event.preventDefault(); clearImageSelection(); }, true);
+      media.addEventListener("dragstart", (event) => event.preventDefault());
       // Context-menu events stay inside this opaque frame, including menus
       // opened with the keyboard. Suppress the browser's image actions here.
       document.addEventListener("contextmenu", (event) => event.preventDefault(), true);

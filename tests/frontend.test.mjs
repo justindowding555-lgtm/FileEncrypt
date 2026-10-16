@@ -20,7 +20,7 @@ function fixture(invoke, script = "main", automaticVerification = false, automat
       classList: { toggle() {}, add() {}, remove() {} },
       append(...items) { for (const item of items) {
         this.children.push(...(item.fragment ? item.children : [item]));
-        if (automaticDecode && item.contentWindow && script === "sandbox-preview") queueMicrotask(() => {
+        if (automaticDecode && item.contentWindow) queueMicrotask(() => {
           context.testFrame = item;
           vm.runInContext('handlePrivatePreviewMessage({source:testFrame.contentWindow,origin:"null",data:{channel:"fileencrypt-preview",type:"ready",kind:previewWindow.kind}})', context);
         });
@@ -65,7 +65,7 @@ function fixture(invoke, script = "main", automaticVerification = false, automat
     setTimeout(callback, delay) { const id = ++nextTimer; if (delay === 16) { queueMicrotask(callback); return id; } timers.set(id, { callback, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
   });
-  for (const file of ["explorer-icons.js", "sandbox-viewer.js", "sandbox-hashes.generated.js", "sandbox-content.js", "file-picker.js", `${script}.js`]) {
+  for (const file of ["explorer-icons.js", "sandbox-viewer.js", "sandbox-hashes.generated.js", "sandbox-content.js", "file-picker.js", "sandbox-preview.js", ...(script === "main" ? ["main.js"] : [])]) {
     vm.runInContext(fs.readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"), context);
   }
   return { context, refs, timers, frames, events, documentHandlers, windowHandlers, resize: () => resizeObservers.forEach((observer) => observer.callback()), count: () => created, evaluate: (code) => vm.runInContext(code, context),
@@ -2174,7 +2174,7 @@ test("reloading the same key discards reviewed work and requires a fresh plan be
   assert.deepEqual(calls, ["preview_job", "preview_job", "run_job", "get_status"]);
 });
 
-async function recoveryFixture() {
+async function recoveryFixture(newWindow = true) {
   const calls = [];
   let keyStatus = { ...savedKeyStatus, keyRevision: 1 };
   let available = true;
@@ -2185,15 +2185,17 @@ async function recoveryFixture() {
     if (command === "check_sandbox" && !available) throw new Error("Sandbox locked. Key file unavailable.");
     if (command === "open_sandbox") {
       if (!available) throw new Error("Sandbox locked. Key file unavailable.");
-      return { sessionId: String(++opened), items: [{ id: 0, name: "first.txt" }, { id: 1, name: "second.txt" }], warnings: [] };
+      return { sessionId: String(++opened), items: [{ id: 0, name: "first.txt", kind: "text" }, { id: 1, name: "second.txt", kind: "text" }], warnings: [] };
     }
     if (command === "read_sandbox_file") return textPreview(`preview ${opened}/${args.itemId}`);
+    if (command === "open_inline_sandbox_preview") return { sessionId: String(opened), item: { id: args.itemId, name: args.itemId ? "second.txt" : "first.txt", kind: "text" }, navigation: { previous: args.itemId > 0, next: args.itemId < 1, index: args.itemId + 1, total: 2 } };
+    if (command === "read_sandbox_preview") return textPreview(`preview ${opened}`);
   });
   await ui.evaluate('init()');
   ui.evaluate('addSelectedFiles(["C:/private.fenc", "C:/bundle.zip"])');
   await ui.evaluate('flushSelectedFiles()');
   await ui.evaluate('openSandbox()');
-  await ui.evaluate('viewSandboxFile(sandbox.items[1])');
+  await ui.evaluate(`viewSandboxFile(sandbox.items[1], ${newWindow})`);
   return {
     ui, calls, setAvailable(value) { available = value; },
     change(status, emit = true) {
@@ -2872,7 +2874,7 @@ test("a preview access failure with a healthy session does not auto-reopen windo
     await settle();
   }
   assert.equal(calls.filter(({ command }) => command === "open_sandbox_preview").length, 1);
-  await ui.evaluate("viewSandboxFile(sandbox.items[1])");
+  await ui.evaluate("viewSandboxFile(sandbox.items[1], true)");
   assert.equal(calls.filter(({ command }) => command === "open_sandbox_preview").length, 2, "An explicit retry still opens the selected file");
   ui.evaluate("resetSandbox()");
 });
@@ -3492,6 +3494,42 @@ test("pinch zoom changes image scale, clamps extreme gestures, and preserves nor
   assert.equal(viewerFixture("audio").stageHandlers.has("gesturestart"), false);
 });
 
+test("image selection is cleared on entry and clicking, and Ctrl or Cmd A cannot select the image", () => {
+  let cleared = 0;
+  const selection = { rangeCount: 1, removeAllRanges() { this.rangeCount = 0; cleared++; } };
+  const viewer = viewerFixture("image", { window: { getSelection() { return selection; } } });
+  assert.equal(cleared, 1);
+  selection.rangeCount = 1;
+  viewer.handlers.get("pointerdown")();
+  assert.equal(selection.rangeCount, 0);
+  for (const modifier of ["ctrlKey", "metaKey"]) {
+    selection.rangeCount = 1;
+    let prevented = false;
+    viewer.handlers.get("keydown")({ key: "a", [modifier]: true, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(selection.rangeCount, 0);
+  }
+  selection.rangeCount = 1;
+  viewer.handlers.get("selectionchange")();
+  assert.equal(selection.rangeCount, 0);
+  const before = cleared;
+  viewer.handlers.get("selectionchange")();
+  assert.equal(cleared, before, "An empty selection must not trigger a clearing loop");
+  let blocked = 0;
+  viewer.handlers.get("selectstart")({ preventDefault() { blocked++; } });
+  viewer.mediaHandlers.get("dragstart")({ preventDefault() { blocked++; } });
+  assert.equal(blocked, 2);
+});
+
+test("image selection prevention leaves text preview selection available", () => {
+  let prevented = false, cleared = false;
+  const viewer = viewerFixture("text", { window: { getSelection() { return { rangeCount: 1, removeAllRanges() { cleared = true; } }; } } });
+  viewer.handlers.get("keydown")({ key: "a", ctrlKey: true, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(cleared, false);
+  assert.equal(viewer.handlers.has("selectstart"), false);
+});
+
 test("Ctrl zoom shortcuts change the image instead of the webview page", () => {
   const viewer = viewerFixture();
   let prevented = 0;
@@ -3583,6 +3621,19 @@ test("a missing decoder response times out without revealing the frame", async (
   await loading;
   assert.equal(ui.refs.get("preview-content").children.length, 0);
   assert.match(ui.refs.get("preview-message-detail").textContent, /decoded in time/);
+});
+
+test("unsupported previews show format guidance without offering an ineffective retry", async () => {
+  const ui = fixture(async (command) => {
+    if (command === "sandbox_preview_info") return { sessionId: "1", item: { id: 0, name: "report.pdf", kind: "unsupported" } };
+    if (command === "read_sandbox_preview") throw "This file type has no in-app preview. The sandbox supports UTF-8 text, images, audio, and video; PDF and Office files are not supported.";
+  }, "sandbox-preview");
+  await ui.evaluate("initPrivatePreview()");
+  assert.equal(ui.refs.get("preview-message").attributes.get("data-state"), "unsupported");
+  assert.equal(ui.refs.get("preview-message-title").textContent, "No preview for this file");
+  assert.equal(ui.refs.get("preview-supported-formats").hidden, false);
+  assert.equal(ui.refs.get("retry-private-preview").hidden, true);
+  assert.equal(ui.refs.get("preview-content").children.length, 0);
 });
 
 test("retrying a failed preview reloads its file instead of treating the click as navigation", async () => {
@@ -3829,7 +3880,7 @@ test("closing the explorer cannot revive a late preview-window response", async 
   let finish;
   const ui = fixture((command) => command === "open_sandbox_preview" ? new Promise((resolve) => { finish = resolve; }) : Promise.resolve());
   ui.evaluate('sandbox.sessionId="explorer"; sandbox.items=[{id:0,name:"A/notes.txt",kind:"text"},{id:1,name:"B/notes.txt",kind:"text"}]; indexSandboxFiles(); navigateSandbox("A")');
-  const viewing = ui.evaluate("viewSandboxFile(sandbox.entries[0])");
+  const viewing = ui.evaluate("viewSandboxFile(sandbox.entries[0], true)");
   ui.evaluate('resetSandbox()');
   assert.equal(ui.evaluate("sandbox.currentItemId"), null);
   finish();
@@ -3840,9 +3891,13 @@ test("closing the explorer cannot revive a late preview-window response", async 
   ui.evaluate("resetSandbox()");
 });
 
-test("single click selects without reading plaintext and double click opens a native window", async () => {
+test("single click selects without reading plaintext and double click opens the preview popup", async () => {
   const calls = [];
-  const ui = fixture(async (command, args) => { calls.push({ command, args }); });
+  const ui = fixture(async (command, args) => {
+    calls.push({ command, args });
+    if (command === "open_inline_sandbox_preview") return { sessionId: "explorer", item: { id: 7, name: "notes.txt", kind: "text" }, navigation: { index: 1, total: 1 } };
+    if (command === "read_sandbox_preview") return textPreview("private contents");
+  });
   ui.evaluate('sandbox.sessionId="explorer"; sandbox.items=[{id:7,name:"notes.txt",kind:"text"}]; indexSandboxFiles(); renderSandboxExplorer()');
   const file = ui.refs.get("sandbox-list").children[0].children[0];
   file.handlers.get("click")();
@@ -3850,10 +3905,146 @@ test("single click selects without reading plaintext and double click opens a na
   assert.equal(ui.evaluate("sandbox.selectedKey"), "file:7");
   assert.equal(calls.length, 0);
   await file.handlers.get("dblclick")();
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].command, "open_sandbox_preview");
+  assert.equal(calls[0].command, "open_inline_sandbox_preview");
   assert.equal(calls[0].args.itemId, 7);
-  assert.equal(ui.refs.has("sandbox-preview"), false);
+  assert.equal(JSON.stringify(calls[0].args.navigationIds), "[7]");
+  assert.ok(!calls.some(({ command }) => command === "open_sandbox_preview"));
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, true);
+  assert.equal(ui.evaluate('$("sandbox-layout").hidden'), undefined);
+  const frame = ui.refs.get("preview-content").children[0];
+  assert.equal(frame.attributes.get("sandbox"), "allow-scripts");
+  assert.match(frame.srcdoc, /private contents/);
+  assert.equal(ui.refs.get("preview-image-name").textContent, "notes.txt");
+  ui.evaluate("resetSandbox()");
+});
+
+test("the preview X restores explorer state and discards the frame without closing FileEncrypt", async () => {
+  const { ui, calls } = await recoveryFixture(false);
+  await ui.refs.get("preview-close").handlers.get("click")();
+  ui.evaluate('sandbox.sort="name-desc"; sandbox.query="second"; $("sandbox-search").value="second"; renderSandboxExplorer()');
+  const rows = ui.refs.get("sandbox-list").children;
+  const selected = rows[0].children[0];
+  selected.focus();
+  ui.refs.get("sandbox-file-scroll").scrollTop = 175;
+  ui.refs.get("sandbox-file-scroll").scrollLeft = 9;
+  await ui.evaluate("viewSandboxFile(sandbox.entries[1])");
+  const frame = ui.refs.get("preview-content").children[0];
+  assert.equal(ui.refs.get("sandbox-dialog").open, true);
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, true);
+  assert.equal(ui.refs.get("sandbox-list").children, rows);
+  assert.equal(ui.refs.get("preview-navigation").hidden, false);
+  assert.equal(ui.refs.get("preview-next-image").disabled, true);
+  ui.refs.get("sandbox-file-scroll").scrollTop = 0;
+  await ui.refs.get("preview-close").handlers.get("click")();
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, false);
+  assert.equal(ui.refs.get("sandbox-dialog").open, true);
+  assert.equal(ui.evaluate("sandbox.sessionId"), "1");
+  assert.equal(ui.evaluate("sandbox.query"), "second");
+  assert.equal(ui.evaluate("sandbox.sort"), "name-desc");
+  assert.equal(ui.evaluate("sandbox.selectedKey"), "file:1");
+  assert.equal(ui.refs.get("sandbox-file-scroll").scrollTop, 175);
+  assert.equal(ui.refs.get("sandbox-file-scroll").scrollLeft, 9);
+  assert.equal(ui.context.document.activeElement, selected);
+  assert.equal(frame.srcdoc, "");
+  assert.equal(ui.refs.get("preview-content").children.length, 0);
+  assert.ok(calls.some(({ command }) => command === "close_sandbox_preview"));
+  assert.ok(!calls.some(({ command }) => command === "open_sandbox_preview"));
+  ui.evaluate("resetSandbox()");
+});
+
+test("Escape dismisses only the preview and a late plaintext read cannot revive it", async () => {
+  let finish;
+  const ui = fixture(async (command, args) => {
+    if (command === "open_inline_sandbox_preview") return { sessionId: args.sessionId, item: { id: 0, name: "notes.txt", kind: "text" } };
+    if (command === "read_sandbox_preview") return new Promise((resolve) => { finish = resolve; });
+  });
+  ui.evaluate('sandbox.sessionId="1"; sandbox.items=[{id:0,name:"notes.txt",kind:"text"}]; indexSandboxFiles(); renderSandboxExplorer(); $("sandbox-dialog").showModal()');
+  const viewing = ui.evaluate("viewSandboxFile(sandbox.entries[0])");
+  await settle();
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, true);
+  let prevented = false;
+  ui.refs.get("sandbox-inline-preview").handlers.get("cancel")({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, false);
+  assert.equal(ui.refs.get("sandbox-dialog").open, true);
+  finish(textPreview("late private contents"));
+  await viewing;
+  assert.equal(ui.refs.get("preview-content").children.length, 0);
+  assert.equal(ui.evaluate("previewWindow.closed"), true);
+  assert.equal(ui.evaluate("sandbox.openedItemId"), null);
+  ui.evaluate("resetSandbox()");
+});
+
+test("inline navigation follows the sorted filtered view for text and media files", async () => {
+  let current = 1;
+  const items = [{ id: 0, name: "outside.txt", kind: "text" }, { id: 1, name: "Docs/z.txt", kind: "text" }, { id: 2, name: "Docs/a.mp4", kind: "video" }];
+  const order = [1, 2];
+  const info = () => ({ sessionId: "1", item: items[current], navigation: { previous: current === 2, next: current === 1, index: order.indexOf(current) + 1, total: 2 } });
+  const calls = [];
+  const ui = fixture(async (command, args) => {
+    calls.push({ command, args });
+    if (command === "open_inline_sandbox_preview") return info();
+    if (command === "navigate_sandbox_preview") { current = order[order.indexOf(current) + args.direction]; return info(); }
+    if (command === "read_sandbox_preview") return current === 1 ? textPreview("private text") : { kind: "video", mime: "video/mp4", data: "cHJpdmF0ZQ==" };
+  });
+  ui.context.items = items;
+  ui.evaluate('sandbox.sessionId="1"; sandbox.items=items; indexSandboxFiles(); sandbox.sort="name-desc"; navigateSandbox("Docs")');
+  await ui.evaluate("viewSandboxFile(sandbox.entries[1])");
+  assert.equal(JSON.stringify(calls.find(({ command }) => command === "open_inline_sandbox_preview").args.navigationIds), "[1,2]");
+  const first = ui.refs.get("preview-content").children[0];
+  await ui.refs.get("preview-next-image").handlers.get("click")();
+  assert.equal(first.srcdoc, "");
+  assert.equal(ui.evaluate("previewWindow.kind"), "video");
+  assert.equal(ui.refs.get("preview-image-name").textContent, "a.mp4");
+  assert.equal(ui.refs.get("preview-image-position").textContent, "2 / 2");
+  assert.equal(ui.refs.get("preview-next-image").disabled, true);
+  assert.equal(ui.evaluate("sandbox.openedItemId"), 2);
+  assert.ok(!calls.some(({ command }) => command === "open_sandbox_preview"));
+  ui.evaluate("resetSandbox()");
+});
+
+test("key loss clears the preview popup and recovery opens a fresh popup", async () => {
+  const { ui, calls, change } = await recoveryFixture(false);
+  const oldFrame = ui.refs.get("preview-content").children[0];
+  change({ ...disconnectedKeyStatus, keyRevision: 2 });
+  assert.equal(oldFrame.srcdoc, "");
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, false);
+  assert.equal(ui.evaluate("sandbox.sessionId"), null);
+  assert.doesNotMatch(ui.evaluate("JSON.stringify(sandbox.recovery)"), /second\.txt|preview 1/);
+  change({ ...savedKeyStatus, keyRevision: 3 });
+  await settle();
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, true);
+  assert.equal(ui.evaluate("sandbox.sessionId"), "2");
+  assert.equal(ui.evaluate("sandbox.openedItemId"), 1);
+  assert.equal(calls.filter(({ command }) => command === "open_inline_sandbox_preview").length, 2);
+  assert.ok(!calls.some(({ command }) => command === "open_sandbox_preview"));
+  ui.evaluate("resetSandbox()");
+});
+
+test("a queued inline close event cannot dismiss a newly opened preview", async () => {
+  const { ui } = await recoveryFixture(false);
+  await ui.refs.get("preview-close").handlers.get("click")();
+  await ui.evaluate("viewSandboxFile(sandbox.entries[0])");
+  ui.events.get("sandbox-preview-closed")({ payload: { sessionId: "1", itemId: 1, inline: true } });
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, true);
+  assert.equal(ui.evaluate("sandbox.openedItemId"), 0);
+  assert.equal(ui.refs.get("preview-content").children.length, 1);
+  ui.evaluate("resetSandbox()");
+});
+
+test("Open in new window remains an explicit file-menu action", async () => {
+  const calls = [];
+  const ui = fixture(async (command, args) => { calls.push({ command, args }); });
+  ui.evaluate('sandbox.sessionId="1"; sandbox.items=[{id:0,name:"notes.txt",kind:"text"}]; indexSandboxFiles(); renderSandboxExplorer()');
+  const file = ui.refs.get("sandbox-list").children[0].children[0];
+  file.handlers.get("contextmenu")({ preventDefault() {}, clientX: 30, clientY: 30 });
+  ui.refs.get("sandbox-context-menu").children[1].handlers.get("click")();
+  await settle();
+  assert.equal(calls[0].command, "open_sandbox_preview");
+  assert.equal(calls[0].args.itemId, 0);
+  assert.ok(!calls.some(({ command }) => command === "open_inline_sandbox_preview"));
+  assert.equal(ui.evaluate("sandbox.openedInNewWindow"), true);
+  ui.evaluate("resetSandbox()");
 });
 
 test("folder cards require double click while navigation shortcuts remain single click", () => {
@@ -3889,16 +4080,16 @@ test("right click selects a file and offers working open, containing-folder, and
   assert.equal(file.attributes.get("aria-pressed"), "true");
   const menu = ui.refs.get("sandbox-context-menu");
   assert.equal(menu.hidden, false);
-  assert.deepEqual(menu.children.map((b) => b.children[1].textContent), ["Open preview", "Show containing folder", "Properties"]);
+  assert.deepEqual(menu.children.map((b) => b.children[1].textContent), ["Open preview", "Open in new window", "Show containing folder", "Properties"]);
   assert.equal(menu.style.left, "872px");
   assert.equal(menu.style.top, "652px");
-  menu.children[2].handlers.get("click")();
+  menu.children[3].handlers.get("click")();
   assert.equal(menu.hidden, true);
   assert.equal(ui.refs.get("sandbox-properties").open, true);
   assert.equal(ui.refs.get("sandbox-property-name").textContent, "notes.txt");
   ui.refs.get("sandbox-properties").close();
   file.handlers.get("contextmenu")({ preventDefault() {}, clientX: 50, clientY: 50 });
-  menu.children[1].handlers.get("click")();
+  menu.children[2].handlers.get("click")();
   assert.equal(ui.evaluate("sandbox.folder"), "Documents");
   assert.equal(ui.evaluate("sandbox.selectedKey"), "file:0");
 });

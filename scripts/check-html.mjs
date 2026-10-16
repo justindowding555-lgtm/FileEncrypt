@@ -83,7 +83,7 @@ export function checkPage(filename, sourceFiles, aliases = []) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   console.log(JSON.stringify([
-    checkPage("index.html", [["main.js", "$"], ["file-picker.js", "$", "picker-"]]),
-    checkPage("sandbox-preview.html", [["sandbox-preview.js", "previewElement"]]),
+    checkPage("index.html", [["main.js", "$"], ["file-picker.js", "$", "picker-"], ["sandbox-preview.js", "previewElement"]]),
+    checkPage("sandbox-preview.html", [["sandbox-preview.js", "previewElement"]], ["sandbox-inline-preview"]),
   ], null, 2));
 }

@@ -1704,6 +1704,7 @@ const sandbox = {
   selectedKey: null, openedItemId: null, contextEntry: null, hiddenClosures: 0,
   searchTimer: null, sortedEntries: null, visibleEntries: null, rootLinks: [],
   closingPresentation: null,
+  previewReturn: null, previewRequest: 0, openedInNewWindow: false,
 };
 const sandboxNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const sandboxRootCollator = new Intl.Collator(undefined, { numeric: true });
@@ -1806,7 +1807,7 @@ function navigateSandbox(folder = "", category = "", record = true) {
     sandbox.currentItemId = null;
     sandbox.selectedKey = null;
     hideSandboxContextMenu();
-    if (sandbox.sessionId) $("sandbox-status").textContent = "Double-click a file to open a private preview window.";
+    if (sandbox.sessionId) $("sandbox-status").textContent = "Double-click a file to preview it.";
   }
   sandbox.folder = folder;
   sandbox.category = category;
@@ -2039,6 +2040,7 @@ function showSandboxContextMenu(entry, x, y, anchor) {
     menu.append(button);
   };
   addAction(entry.kind === "folder" ? "Open folder" : "Open preview", entry.kind === "folder" ? "folder" : "eye", () => openSandboxEntry(entry));
+  if (entry.kind !== "folder") addAction("Open in new window", "eye", () => viewSandboxFile(entry, true));
   if (entry.kind !== "folder") addAction("Show containing folder", "folder", () => {
     revealSandboxEntry(entry);
   });
@@ -2062,25 +2064,79 @@ function showSandboxProperties(entry) {
   $("close-sandbox-properties").focus();
 }
 
-async function viewSandboxFile(item) {
+function hideInlineSandboxPreview(restore = true) {
+  const previous = sandbox.previewReturn;
+  sandbox.previewReturn = null;
+  sandbox.previewRequest++;
+  sandbox.loading = false;
+  if ($("sandbox-inline-preview").open) $("sandbox-inline-preview").close();
+  if (restore && previous && sandbox.sessionId) {
+    sandbox.selectedKey = previous.selectedKey;
+    sandbox.currentItemId = previous.itemId;
+    updateSandboxSelection();
+    $("sandbox-file-scroll").scrollTop = previous.scrollTop;
+    $("sandbox-file-scroll").scrollLeft = previous.scrollLeft;
+    previous.focus?.focus({ preventScroll: true });
+    $("sandbox-status").textContent = "Double-click a file to preview it.";
+  }
+}
+
+function inlineSandboxPreviewCallbacks() {
+  return {
+    onClose(locked) {
+      if (locked) lockSandbox("Sandbox locked because preview access could not be confirmed.");
+      else {
+        sandbox.openedItemId = null;
+        hideInlineSandboxPreview();
+      }
+    },
+    onNavigate(info) {
+      if (info.sessionId === sandbox.sessionId) sandbox.openedItemId = info.item.id;
+    },
+  };
+}
+
+async function viewSandboxFile(item, newWindow = false) {
   const sessionId = sandbox.sessionId;
   if (!sessionId || sandbox.loading) return;
   const generation = sandbox.generation;
+  const request = ++sandbox.previewRequest;
   selectSandboxEntry(item);
   sandbox.loading = true;
-  $("sandbox-status").textContent = "Opening private preview window…";
+  $("sandbox-status").textContent = newWindow ? "Opening private preview window…" : "Preparing private preview…";
   try {
-    await invoke("open_sandbox_preview", { sessionId, itemId: item.id });
-    if (generation !== sandbox.generation) return;
+    if (newWindow) await invoke("open_sandbox_preview", { sessionId, itemId: item.id });
+    else {
+      await previewWindow.closing;
+      if (generation !== sandbox.generation || request !== sandbox.previewRequest) return;
+      const info = await invoke("open_inline_sandbox_preview", {
+        sessionId, itemId: item.id,
+        navigationIds: sandboxVisibleEntries().filter((entry) => entry.kind !== "folder").map((entry) => entry.id),
+      });
+      if (generation !== sandbox.generation || request !== sandbox.previewRequest) return;
+      sandbox.previewReturn = {
+        selectedKey: sandbox.selectedKey, itemId: sandbox.currentItemId,
+        scrollTop: $("sandbox-file-scroll").scrollTop, scrollLeft: $("sandbox-file-scroll").scrollLeft,
+        focus: sandbox.buttons.find((button) => button.sandboxEntryKey === sandbox.selectedKey),
+      };
+      hideSandboxContextMenu();
+      $("sandbox-inline-preview").showModal();
+      sandbox.openedItemId = item.id;
+      sandbox.openedInNewWindow = false;
+      $("preview-close").focus({ preventScroll: true });
+      await openInlinePrivatePreview(info, inlineSandboxPreviewCallbacks());
+    }
+    if (generation !== sandbox.generation || request !== sandbox.previewRequest) return;
     sandbox.openedItemId = item.id;
-    $("sandbox-status").textContent = "Preview opened in a separate read-only window.";
+    sandbox.openedInNewWindow = newWindow;
+    $("sandbox-status").textContent = newWindow ? "Preview opened in a separate read-only window." : "Read-only preview · Escape closes the preview.";
   } catch (error) {
-    if (generation !== sandbox.generation) return;
+    if (generation !== sandbox.generation || request !== sandbox.previewRequest) return;
     const message = normalizeError(error);
     if (message.startsWith("Sandbox locked")) lockSandbox(message);
     else $("sandbox-status").textContent = message;
   } finally {
-    if (generation === sandbox.generation) sandbox.loading = false;
+    if (generation === sandbox.generation && request === sandbox.previewRequest) sandbox.loading = false;
   }
 }
 
@@ -2096,6 +2152,8 @@ function resetSandbox({ preservePresentation = false } = {}) {
   const sessionId = sandbox.sessionId;
   sandbox.closingPresentation = null;
   sandbox.generation++;
+  discardInlinePrivatePreview();
+  hideInlineSandboxPreview(false);
   sandbox.selection++;
   sandbox.sessionId = null;
   sandbox.fingerprint = null;
@@ -2106,6 +2164,7 @@ function resetSandbox({ preservePresentation = false } = {}) {
   sandbox.currentItemId = null;
   sandbox.selectedKey = null;
   sandbox.openedItemId = null;
+  sandbox.openedInNewWindow = false;
   sandbox.entries = [];
   sandbox.folders.clear();
   sandbox.categoryCounts = {};
@@ -2163,7 +2222,7 @@ function lockSandbox(message = "Sandbox locked because key-file access was lost 
   // Plaintext, decrypted names, and the revoked session are always discarded.
   const recovery = canResume ? sandbox.recovery || (sandbox.paths.length && sandbox.fingerprint ? {
     paths: [...sandbox.paths], fingerprint: sandbox.fingerprint,
-    itemId: sandbox.openedItemId, ready: false, waitingForUnlock: false,
+    itemId: sandbox.openedItemId, newWindow: sandbox.openedInNewWindow, ready: false, waitingForUnlock: false,
   } : null) : null;
   resetSandbox();
   sandbox.recovery = recovery;
@@ -2282,13 +2341,13 @@ async function openSandbox(options = {}) {
     $("sandbox-warnings").textContent = catalog.warnings.join("\n");
     indexSandboxFiles();
     renderSandboxExplorer();
-    $("sandbox-status").textContent = "Double-click a file to open a private preview window.";
+    $("sandbox-status").textContent = "Double-click a file to preview it.";
     scheduleSandboxCheck();
     const previous = sandbox.items.find((item) => item.id === options.itemId);
     if (previous) {
       const entry = sandbox.entries.find((item) => item.id === previous.id);
       revealSandboxEntry(entry);
-      await viewSandboxFile(entry);
+      await viewSandboxFile(entry, Boolean(options.newWindow));
     }
   } catch (error) {
     if (generation === sandbox.generation) {
@@ -2305,6 +2364,7 @@ async function openSandbox(options = {}) {
 
 async function init() {
   filePicker.init();
+  await initPrivatePreview({ inline: true, ...inlineSandboxPreviewCallbacks() });
   const currentWindow = window.__TAURI__?.window?.getCurrentWindow?.();
   if (currentWindow?.onCloseRequested) {
     let closing = false;
@@ -2356,6 +2416,9 @@ async function init() {
     });
     await window.__TAURI__?.event?.listen("sandbox-preview-closed", ({ payload }) => {
       if (payload.sessionId !== sandbox.sessionId) return;
+      // Inline dismissal is handled synchronously by its controller. A queued
+      // close event from an older preview must not dismiss a newly opened one.
+      if (payload.inline || sandbox.previewReturn) return;
       if (payload.locked && payload.sessionActive === true) {
         if (payload.itemId === sandbox.openedItemId) sandbox.openedItemId = null;
         $("sandbox-status").textContent = "Preview access could not be confirmed. Open the file again to retry.";
@@ -2363,7 +2426,7 @@ async function init() {
       else if (payload.itemId === sandbox.openedItemId) sandbox.openedItemId = null;
     });
     await window.__TAURI__?.event?.listen("sandbox-preview-navigated", ({ payload }) => {
-      if (payload.sessionId === sandbox.sessionId) sandbox.openedItemId = payload.itemId;
+      if (!payload.inline && payload.sessionId === sandbox.sessionId && sandbox.openedInNewWindow) sandbox.openedItemId = payload.itemId;
     });
     await window.__TAURI__?.event?.listen("job-progress", ({ payload }) => {
       const { processedBytes, totalBytes, currentFile, fileIndex, fileCount, stage } = payload;
@@ -2671,6 +2734,7 @@ async function init() {
   });
   $("sandbox-file-scroll").addEventListener("scroll", hideSandboxContextMenu);
   $("sandbox-dialog").addEventListener("keydown", (event) => {
+    if (sandbox.previewReturn) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
       event.preventDefault();
       $("sandbox-search").focus();
@@ -2696,7 +2760,8 @@ async function init() {
   $("close-sandbox").addEventListener("click", closeSandbox);
   $("sandbox-dialog").addEventListener("cancel", (event) => {
     event.preventDefault();
-    closeSandbox();
+    if (sandbox.previewReturn) closePrivatePreview();
+    else closeSandbox();
   });
   $("sandbox-dialog").addEventListener("close", () => {
     if (sandbox.hiddenClosures) {

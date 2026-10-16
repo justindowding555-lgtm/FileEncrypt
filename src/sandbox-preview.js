@@ -1,4 +1,5 @@
-const previewWindow = { generation: 0, sessionId: null, timer: null, closed: false, loading: false, frame: null, decoded: null, info: null, kind: null, scale: null, controlSize: 1 };
+const previewWindow = { generation: 0, sessionId: null, timer: null, closed: false, loading: false, frame: null, decoded: null, info: null, kind: null, scale: null, controlSize: 1,
+  inline: false, initialized: false, onClose: null, onNavigate: null, closing: null };
 const previewElement = (id) => document.getElementById(id);
 const previewInvoke = (command, args) => window.__TAURI__.core.invoke(command, args);
 
@@ -6,11 +7,12 @@ function setPrivatePreviewMessage(state, title, detail = "") {
   const message = previewElement("preview-message");
   message.hidden = false;
   message.setAttribute("data-state", state);
-  previewElement("preview-state-icon").innerHTML = state === "loading" ? "" : EXPLORER_ICONS[state === "locked" ? "lock" : "info"];
+  previewElement("preview-state-icon").innerHTML = state === "loading" ? "" : EXPLORER_ICONS[state === "locked" ? "lock" : "fileAlert"];
   previewElement("preview-message-title").textContent = title;
   previewElement("preview-message-detail").textContent = detail;
   previewElement("retry-private-preview").hidden = state !== "error";
   previewElement("retry-private-preview").disabled = previewWindow.loading;
+  previewElement("preview-supported-formats").hidden = state !== "unsupported";
 }
 
 function previewDeadline(promise) {
@@ -21,6 +23,7 @@ function previewDeadline(promise) {
 }
 
 function clearPrivatePreview(keepNavigation = false) {
+  window.getSelection?.()?.removeAllRanges();
   previewWindow.generation++;
   clearTimeout(previewWindow.timer);
   previewWindow.timer = null;
@@ -29,18 +32,23 @@ function clearPrivatePreview(keepNavigation = false) {
     previewWindow.decoded.reject(new Error("Preview cancelled."));
     previewWindow.decoded = null;
   }
+  if (previewWindow.frame) previewWindow.frame.srcdoc = "";
   previewWindow.frame = null;
   previewWindow.scale = null;
   previewElement("preview-content").replaceChildren();
   previewElement("preview-content").hidden = true;
+  previewElement("preview-content").classList.remove("is-preparing");
+  previewElement("preview-content").removeAttribute("aria-hidden");
   if (!keepNavigation) {
     previewWindow.info = null;
     previewWindow.kind = null;
     previewElement("preview-image-toolbar").hidden = true;
     previewElement("preview-image-name").textContent = "";
     previewElement("preview-image-position").textContent = "";
+    previewElement("preview-previous-image").disabled = true;
+    previewElement("preview-next-image").disabled = true;
   }
-  document.title = "Private preview - FileEncrypt";
+  document.title = previewWindow.inline ? "FileEncrypt" : "Private preview - FileEncrypt";
 }
 
 function closePrivatePreview(locked = false) {
@@ -48,8 +56,27 @@ function closePrivatePreview(locked = false) {
   previewWindow.closed = true;
   previewWindow.loading = false;
   clearPrivatePreview();
-  setPrivatePreviewMessage("locked", "Preview locked", "The saved key or sandbox is no longer available.");
-  return previewInvoke("close_sandbox_preview", { locked }).catch(() => {});
+  previewWindow.sessionId = null;
+  if (previewWindow.inline) previewWindow.onClose?.(locked);
+  if (!previewWindow.inline) setPrivatePreviewMessage("locked", "Preview locked", "The saved key or sandbox is no longer available.");
+  const closing = Promise.resolve(previewInvoke("close_sandbox_preview", { locked })).catch(() => {});
+  previewWindow.closing = closing;
+  return closing;
+}
+
+function discardInlinePrivatePreview() {
+  if (!previewWindow.inline) return;
+  previewWindow.closed = true;
+  previewWindow.loading = false;
+  previewWindow.sessionId = null;
+  clearPrivatePreview();
+}
+
+async function openInlinePrivatePreview(info, callbacks) {
+  await initPrivatePreview({ inline: true, ...callbacks });
+  previewWindow.closed = false;
+  previewWindow.sessionId = info.sessionId;
+  return loadPrivatePreview(0, info);
 }
 
 function schedulePrivatePreviewCheck() {
@@ -68,6 +95,7 @@ function updatePrivatePreviewToolbar(info, kind = info.item.kind) {
   previewWindow.kind = kind;
   const navigation = info.navigation || {};
   previewElement("preview-image-toolbar").hidden = kind !== "image";
+  previewElement("preview-navigation").hidden = !previewWindow.inline && kind !== "image";
   previewElement("preview-previous-image").disabled = previewWindow.loading || !navigation.previous;
   previewElement("preview-next-image").disabled = previewWindow.loading || !navigation.next;
   previewElement("preview-image-position").textContent = navigation.total ? `${navigation.index} / ${navigation.total}` : "";
@@ -85,8 +113,7 @@ function sendPrivatePreviewZoom(detail) {
 function resizePrivatePreview(value) {
   if (!Number.isFinite(value) || value < 1 || value > 2 || previewWindow.closed) return;
   previewWindow.controlSize = value;
-  previewElement("preview-control-size").value = String(value);
-  document.documentElement.style.fontSize = `${14 * value}px`;
+  (previewWindow.inline ? previewElement("sandbox-inline-preview") : document.documentElement).style.fontSize = `${14 * value}px`;
   if (previewWindow.kind !== "image") previewWindow.frame?.contentWindow?.postMessage({ channel: "fileencrypt-preview", type: "size", value }, "*");
 }
 
@@ -121,7 +148,10 @@ async function showPrivatePreviewError(message) {
   clearPrivatePreview(true);
   const generation = previewWindow.generation;
   previewWindow.loading = true;
-  setPrivatePreviewMessage("error", "Preview unavailable", message);
+  const unsupported = message.startsWith("This file type has no in-app preview.");
+  setPrivatePreviewMessage(unsupported ? "unsupported" : "error",
+    unsupported ? "No preview for this file" : "Preview unavailable",
+    unsupported ? "This format can’t be previewed in FileEncrypt; PDF and Office files aren’t supported." : message);
   schedulePrivatePreviewCheck();
   await previewInvoke("cancel_sandbox_preview_read").catch(() => {});
   if (previewWindow.closed || generation !== previewWindow.generation) return;
@@ -148,12 +178,12 @@ function handlePrivatePreviewMessage(event) {
 
 function navigatePrivatePreview(direction) {
   if (direction !== -1 && direction !== 1) return;
-  if (previewWindow.closed || previewWindow.loading || previewWindow.kind !== "image") return;
+  if (previewWindow.closed || previewWindow.loading || (!previewWindow.inline && previewWindow.kind !== "image")) return;
   if (!(direction === -1 ? previewWindow.info?.navigation?.previous : previewWindow.info?.navigation?.next)) return;
   return loadPrivatePreview(direction);
 }
 
-async function loadPrivatePreview(direction = 0) {
+async function loadPrivatePreview(direction = 0, initialInfo = null) {
   if (previewWindow.closed || previewWindow.loading) return;
   previewWindow.loading = true;
   clearPrivatePreview(Boolean(direction));
@@ -163,18 +193,19 @@ async function loadPrivatePreview(direction = 0) {
   try {
     await previewInvoke("cancel_sandbox_preview_read");
     if (previewWindow.closed || generation !== previewWindow.generation) return;
-    const info = await previewDeadline(previewInvoke(direction ? "navigate_sandbox_preview" : "sandbox_preview_info", direction ? { direction } : undefined));
+    const info = initialInfo || await previewDeadline(previewInvoke(direction ? "navigate_sandbox_preview" : "sandbox_preview_info", direction ? { direction } : undefined));
     if (previewWindow.closed || generation !== previewWindow.generation) return;
     previewWindow.sessionId = info.sessionId;
     schedulePrivatePreviewCheck();
     document.title = `${info.item.name.split(/[\\/]/).pop()} - FileEncrypt`;
     updatePrivatePreviewToolbar(info);
+    previewWindow.onNavigate?.(info);
     content = await previewInvoke("read_sandbox_preview");
     if (previewWindow.closed || generation !== previewWindow.generation) return;
     await previewDeadline(previewInvoke("check_sandbox_preview", { fresh: true }));
     if (previewWindow.closed || generation !== previewWindow.generation) return;
     updatePrivatePreviewToolbar(info, content.kind);
-    const frame = createSandboxFrame(content, info.item.name);
+    const frame = createSandboxFrame(content, info.item.name, previewWindow.inline);
     previewWindow.frame = frame;
     const decoded = waitForPrivatePreviewDecode(generation);
     // Let the frame load at its actual viewport size underneath the spinner.
@@ -209,7 +240,27 @@ async function loadPrivatePreview(direction = 0) {
   }
 }
 
-async function initPrivatePreview() {
+async function initPrivatePreview({ inline = false, onClose = null, onNavigate = null } = {}) {
+  previewWindow.inline = inline;
+  previewWindow.onClose = onClose;
+  previewWindow.onNavigate = onNavigate;
+  if (previewWindow.initialized) return;
+  previewWindow.initialized = true;
+  previewElement("preview-close").addEventListener("click", () => closePrivatePreview());
+  if (inline) {
+    previewWindow.closed = true;
+    previewElement("sandbox-inline-preview").addEventListener("cancel", (event) => {
+      event.preventDefault();
+      closePrivatePreview();
+    });
+    previewElement("sandbox-inline-preview").addEventListener("close", () => {
+      if (!previewElement("sandbox-inline-preview").open && !previewWindow.closed) closePrivatePreview();
+    });
+    for (const [id, label] of [["preview-previous-image", "Previous file"], ["preview-next-image", "Next file"]]) {
+      previewElement(id).setAttribute("aria-label", label);
+      previewElement(id).title = label;
+    }
+  }
   const options = ["fit", ...SANDBOX_IMAGE_ZOOMS.map((zoom) => String(zoom / 100))].map((value) => {
     const option = document.createElement("option");
     option.value = value;
@@ -227,21 +278,29 @@ async function initPrivatePreview() {
   previewElement("preview-next-image").addEventListener("click", () => navigatePrivatePreview(1));
   window.addEventListener("message", handlePrivatePreviewMessage);
   window.addEventListener("fileencrypt-theme-changed", syncPrivatePreviewTheme);
-  previewElement("preview-control-size").addEventListener("change", (event) => resizePrivatePreview(Number(event.target.value)));
   document.addEventListener("contextmenu", (event) => {
-    if (previewWindow.kind === "image") event.preventDefault();
+    if (!previewWindow.closed && previewWindow.kind === "image") event.preventDefault();
   }, true);
   // Wheel events inside the opaque frame are handled by its viewer. Cancel
   // browser zoom over the toolbar or loading/error screen as well.
   window.addEventListener("wheel", (event) => {
-    if (!event.ctrlKey) return;
+    if (previewWindow.closed || !event.ctrlKey) return;
     event.preventDefault();
     if (previewWindow.kind !== "image") resizePrivatePreview(Math.max(1, Math.min(2, previewWindow.controlSize + (event.deltaY > 0 ? -0.25 : 0.25))));
   }, { passive: false });
   previewElement("retry-private-preview").addEventListener("click", () => loadPrivatePreview());
-  window.addEventListener("pagehide", () => { clearPrivatePreview(); void previewInvoke("cancel_sandbox_preview_read").catch(() => {}); });
+  if (!inline) window.addEventListener("pagehide", () => { clearPrivatePreview(); void previewInvoke("cancel_sandbox_preview_read").catch(() => {}); });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closePrivatePreview();
+    if (previewWindow.closed) return;
+    if (previewWindow.kind === "image" && !event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      window.getSelection?.()?.removeAllRanges();
+    }
+    else if (event.key === "Escape" || previewWindow.inline && event.altKey && event.key === "ArrowLeft") {
+      event.preventDefault();
+      event.stopPropagation();
+      closePrivatePreview();
+    }
     else if (!event.altKey && (event.ctrlKey || event.metaKey) && ["+", "=", "-", "0"].includes(event.key)) {
       event.preventDefault();
       if (previewWindow.kind !== "image") resizePrivatePreview(event.key === "0" ? 1 : Math.max(1, Math.min(2, previewWindow.controlSize + (event.key === "-" ? -0.25 : 0.25))));
@@ -252,6 +311,7 @@ async function initPrivatePreview() {
       if (event.key === "ArrowLeft" || event.key === "ArrowRight") navigatePrivatePreview(event.key === "ArrowRight" ? 1 : -1);
     }
   }, true);
+  if (inline) return;
   await window.__TAURI__.event.listen("sandbox-locked", ({ payload }) => {
     if (!previewWindow.sessionId || payload === previewWindow.sessionId) closePrivatePreview(true);
   });
@@ -260,6 +320,3 @@ async function initPrivatePreview() {
   });
   await loadPrivatePreview();
 }
-
-if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initPrivatePreview);
-else initPrivatePreview();

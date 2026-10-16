@@ -42,6 +42,9 @@ pub(crate) struct Registry {
 struct PreviewTarget {
     session_id: String,
     item_id: usize,
+    inline: bool,
+    #[serde(skip)]
+    navigation_ids: Option<Arc<Vec<usize>>>,
     #[serde(skip)]
     cancelled: Arc<AtomicBool>,
     #[serde(skip)]
@@ -53,6 +56,8 @@ impl PreviewTarget {
         Self {
             session_id,
             item_id,
+            inline: false,
+            navigation_ids: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             memory_bytes: 0,
         }
@@ -74,6 +79,7 @@ struct ClosedPreview {
     item_id: usize,
     locked: bool,
     session_active: bool,
+    inline: bool,
 }
 
 #[derive(Serialize)]
@@ -788,6 +794,7 @@ fn take_closed_preview(state: &AppState, label: &str, locked: bool) -> Option<Cl
         item_id: target.item_id,
         locked: locked || !session_active,
         session_active,
+        inline: target.inline,
     })
 }
 
@@ -820,11 +827,73 @@ pub(crate) fn close_invalid_previews(app: &tauri::AppHandle) {
         labels
     };
     for label in labels {
+        if label == "main" {
+            continue;
+        }
         if let Some(window) = app.get_webview_window(&label) {
             let _ = window.set_title("Private preview - FileEncrypt");
             let _ = window.close();
         }
     }
+}
+
+fn register_inline_preview(
+    state: &AppState,
+    session_id: &str,
+    item_id: usize,
+    navigation_ids: Vec<usize>,
+) -> Result<PreviewInfo, String> {
+    let session = current(state, session_id)?;
+    if navigation_ids.len() > MAX_ITEMS {
+        return Err("Too many files in preview navigation.".into());
+    }
+    let mut seen = HashSet::new();
+    for id in &navigation_ids {
+        if *id >= session.items.len() || !seen.insert(*id) {
+            return Err("Invalid preview navigation.".into());
+        }
+    }
+    let info = preview_info(&session, item_id, Some(&navigation_ids))?;
+    let mut target = PreviewTarget::new(session_id.to_string(), item_id);
+    target.inline = true;
+    target.navigation_ids = Some(Arc::new(navigation_ids));
+    let mut registry = lock(&state.sandbox);
+    // Validation may race revocation. Never register access to an old session.
+    if session.revoked.load(Ordering::Acquire)
+        || registry
+            .current
+            .as_ref()
+            .is_none_or(|active| !Arc::ptr_eq(active, &session))
+    {
+        return Err(LOCKED.into());
+    }
+    if let Some(old) = registry.previews.insert("main".into(), target) {
+        old.cancelled.store(true, Ordering::Release);
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn open_inline_sandbox_preview(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    session_id: String,
+    item_id: usize,
+    navigation_ids: Vec<usize>,
+) -> Result<PreviewInfo, String> {
+    if window.label() != "main" {
+        return Err("Open previews from the sandbox explorer.".into());
+    }
+    crate::operation::spawn_blocking(app.clone(), move || {
+        register_inline_preview(
+            &app.state::<AppState>(),
+            &session_id,
+            item_id,
+            navigation_ids,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -845,7 +914,9 @@ pub async fn open_sandbox_preview(
         let existing_label = lock(&state.sandbox)
             .previews
             .iter()
-            .find(|(_, target)| target.session_id == session.id && target.item_id == item_id)
+            .find(|(_, target)| {
+                !target.inline && target.session_id == session.id && target.item_id == item_id
+            })
             .map(|(label, _)| label.clone());
         if let Some(existing) = existing_label.and_then(|label| app.get_webview_window(&label)) {
             let _ = existing.unminimize();
@@ -909,7 +980,11 @@ pub async fn sandbox_preview_info(
         let state = app.state::<AppState>();
         let target = preview_target(&state, &label)?;
         let session = current(&state, &target.session_id)?;
-        preview_info(&session, target.item_id)
+        preview_info(
+            &session,
+            target.item_id,
+            Some(navigation_items(&session, &target)),
+        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -943,13 +1018,27 @@ fn image_items(session: &Session) -> &[usize] {
     &session.image_ids
 }
 
+fn navigation_items<'a>(session: &'a Session, target: &'a PreviewTarget) -> &'a [usize] {
+    target
+        .navigation_ids
+        .as_deref()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| image_items(session))
+}
+
 fn register_preview(
     state: &AppState,
     session_id: String,
     item_id: usize,
 ) -> Result<String, String> {
     let mut registry = lock(&state.sandbox);
-    if registry.previews.len() >= MAX_PREVIEW_WINDOWS {
+    if registry
+        .previews
+        .values()
+        .filter(|target| !target.inline)
+        .count()
+        >= MAX_PREVIEW_WINDOWS
+    {
         return Err(
             "Up to 8 preview windows can be open. Close a preview before opening another.".into(),
         );
@@ -972,9 +1061,13 @@ fn register_preview(
     Ok(label)
 }
 
-fn preview_info(session: &Session, item_id: usize) -> Result<PreviewInfo, String> {
+fn preview_info(
+    session: &Session,
+    item_id: usize,
+    navigation_ids: Option<&[usize]>,
+) -> Result<PreviewInfo, String> {
     let item = session.items.get(item_id).ok_or("Unknown sandbox file.")?;
-    let images = image_items(session);
+    let images = navigation_ids.unwrap_or_else(|| image_items(session));
     let navigation = images
         .iter()
         .position(|id| *id == item_id)
@@ -1004,7 +1097,9 @@ fn reset_preview_target(
     let mut registry = lock(&state.sandbox);
     let old = registry.previews.get(label).ok_or(CANCELLED)?;
     old.cancelled.store(true, Ordering::Release);
-    let target = PreviewTarget::new(old.session_id.clone(), item_id.unwrap_or(old.item_id));
+    let mut target = PreviewTarget::new(old.session_id.clone(), item_id.unwrap_or(old.item_id));
+    target.inline = old.inline;
+    target.navigation_ids = old.navigation_ids.clone();
     registry.previews.insert(label.to_string(), target.clone());
     Ok(target)
 }
@@ -1024,27 +1119,27 @@ pub async fn navigate_sandbox_preview(
     direction: i32,
 ) -> Result<PreviewInfo, String> {
     if !matches!(direction, -1 | 1) {
-        return Err("Choose the previous or next image.".into());
+        return Err("Choose the previous or next file.".into());
     }
     let label = window.label().to_string();
     crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         let target = preview_target(&state, &label)?;
         let session = current(&state, &target.session_id)?;
-        let images = image_items(&session);
+        let images = navigation_items(&session, &target);
         let index = images
             .iter()
             .position(|id| *id == target.item_id)
-            .ok_or("Image navigation is only available for images.")?;
+            .ok_or("Navigation is unavailable for this file.")?;
         let next = index
             .checked_add_signed(direction as isize)
             .and_then(|index| images.get(index))
             .copied()
-            .ok_or("There are no more images in that direction.")?;
-        reset_preview_target(&state, &label, Some(next))?;
-        let info = preview_info(&session, next)?;
+            .ok_or("There are no more files in that direction.")?;
+        let next_target = reset_preview_target(&state, &label, Some(next))?;
+        let info = preview_info(&session, next, Some(images))?;
         current(&state, &target.session_id)?;
-        if let Some(window) = app.get_webview_window(&label) {
+        if let Some(window) = app.get_webview_window(&label).filter(|_| !target.inline) {
             let name = info
                 .item
                 .name
@@ -1053,11 +1148,7 @@ pub async fn navigate_sandbox_preview(
                 .unwrap_or(&info.item.name);
             let _ = window.set_title(&format!("{name} - FileEncrypt"));
         }
-        let _ = app.emit_to(
-            "main",
-            "sandbox-preview-navigated",
-            PreviewTarget::new(target.session_id, next),
-        );
+        let _ = app.emit_to("main", "sandbox-preview-navigated", next_target);
         Ok(info)
     })
     .await
@@ -1072,6 +1163,9 @@ pub fn close_sandbox_preview(
 ) -> Result<(), String> {
     preview_target(&app.state::<AppState>(), window.label())?;
     notify_preview_closed(&app, window.label(), locked.unwrap_or(false));
+    if window.label() == "main" {
+        return Ok(());
+    }
     let _ = window.set_title("Private preview - FileEncrypt");
     window.close().map_err(|error| error.to_string())
 }
@@ -1301,10 +1395,10 @@ mod tests {
         let catalog = open(&state, vec![first, text, second]).unwrap();
         let session = current(&state, &catalog.session_id).unwrap();
         assert_eq!(image_items(&session), vec![0, 2]);
-        let navigation = preview_info(&session, 0).unwrap().navigation;
+        let navigation = preview_info(&session, 0, None).unwrap().navigation;
         assert!(!navigation.previous && navigation.next);
         assert_eq!((navigation.index, navigation.total), (1, 2));
-        assert_eq!(preview_info(&session, 1).unwrap().navigation.total, 0);
+        assert_eq!(preview_info(&session, 1, None).unwrap().navigation.total, 0);
         let label = register_preview(&state, catalog.session_id.clone(), 0).unwrap();
         let target = preview_target(&state, &label).unwrap();
         read_controlled(&state, &catalog.session_id, 0, Some((&label, &target))).unwrap();
@@ -1327,6 +1421,75 @@ mod tests {
         assert!(preview_target(&state, "sandbox-preview-1-5").is_err());
         forget_preview(&state, "sandbox-preview-1-4");
         assert!(preview_target(&state, "sandbox-preview-1-4").is_err());
+    }
+
+    #[test]
+    fn inline_preview_retains_view_order_and_cancels_replaced_reads() {
+        let (dir, state, _, key) = fixture();
+        let first = encrypted(&dir, "first.txt", b"first private contents", &key);
+        let second = encrypted(&dir, "second.txt", b"second private contents", &key);
+        let third = encrypted(&dir, "third.txt", b"third private contents", &key);
+        let catalog = open(&state, vec![first, second, third]).unwrap();
+        let info = register_inline_preview(&state, &catalog.session_id, 0, vec![2, 0, 1]).unwrap();
+        assert_eq!((info.navigation.index, info.navigation.total), (2, 3));
+        assert!(info.navigation.previous && info.navigation.next);
+        let old = preview_target(&state, "main").unwrap();
+        assert!(old.inline);
+        let session = current(&state, &catalog.session_id).unwrap();
+        assert_eq!(navigation_items(&session, &old), &[2, 0, 1]);
+        read_controlled(&state, &catalog.session_id, 0, Some(("main", &old))).unwrap();
+        assert!(preview_target(&state, "main").unwrap().memory_bytes > 0);
+        let next = reset_preview_target(&state, "main", Some(1)).unwrap();
+        assert!(old.check().is_err());
+        assert_eq!(next.memory_bytes, 0);
+        assert_eq!(navigation_items(&session, &next), &[2, 0, 1]);
+        register_inline_preview(&state, &catalog.session_id, 2, vec![2]).unwrap();
+        assert!(next.check().is_err());
+        let closed = take_closed_preview(&state, "main", false).unwrap();
+        assert!(closed.inline && closed.session_active && !closed.locked);
+        assert_eq!(closed.item_id, 2);
+        assert!(preview_target(&state, "main").is_err());
+    }
+
+    #[test]
+    fn inline_registration_rejects_invalid_scope_and_revoked_sessions() {
+        let (dir, state, _, key) = fixture();
+        let file = encrypted(&dir, "notes.txt", b"private notes", &key);
+        let catalog = open(&state, vec![file]).unwrap();
+        register_inline_preview(&state, &catalog.session_id, 0, vec![0]).unwrap();
+        let original = preview_target(&state, "main").unwrap();
+        for ids in [vec![0, 0], vec![1], vec![0; MAX_ITEMS + 1]] {
+            assert!(register_inline_preview(&state, &catalog.session_id, 0, ids).is_err());
+            assert!(original.check().is_ok());
+        }
+        assert!(register_inline_preview(&state, &catalog.session_id, 1, vec![0]).is_err());
+        revoke(&state);
+        assert!(original.check().is_err());
+        assert!(register_inline_preview(&state, &catalog.session_id, 0, vec![0]).is_err());
+    }
+
+    #[test]
+    fn inline_preview_shares_memory_but_does_not_consume_a_native_window_slot() {
+        let (dir, state, _, key) = fixture();
+        let file = encrypted(&dir, "notes.txt", b"private notes", &key);
+        let catalog = open(&state, vec![file]).unwrap();
+        register_inline_preview(&state, &catalog.session_id, 0, vec![0]).unwrap();
+        for _ in 0..MAX_PREVIEW_WINDOWS {
+            register_preview(&state, catalog.session_id.clone(), 0).unwrap();
+        }
+        assert!(register_preview(&state, catalog.session_id.clone(), 0).is_err());
+        let inline = preview_target(&state, "main").unwrap();
+        reserve_preview_memory(&state, "main", &inline, MAX_PREVIEW_MEMORY).unwrap();
+        let label = lock(&state.sandbox)
+            .previews
+            .keys()
+            .find(|label| *label != "main")
+            .unwrap()
+            .clone();
+        let native = preview_target(&state, &label).unwrap();
+        assert!(reserve_preview_memory(&state, &label, &native, 1).is_err());
+        take_closed_preview(&state, "main", false).unwrap();
+        reserve_preview_memory(&state, &label, &native, 1).unwrap();
     }
 
     fn fixture() -> (TestDir, AppState, PathBuf, [u8; 32]) {

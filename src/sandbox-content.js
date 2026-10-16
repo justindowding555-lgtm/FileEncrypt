@@ -2,10 +2,10 @@
 const SANDBOX_IMAGE_ZOOMS = [25, 50, 75, 100, 125, 150, 200, 300, 400];
 const SANDBOX_STYLE = "html{color-scheme:light dark;font-size:87.5%;font-optical-sizing:auto}body{margin:1.15rem;font:1rem/1.55 system-ui,sans-serif}[hidden]{display:none !important}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:1rem/1.6 ui-monospace,monospace}img,video{display:block;max-width:100%;max-height:85vh;margin:auto}" + `
   html[data-theme="light"]{color-scheme:light}html[data-theme="dark"]{color-scheme:dark}
-  body[data-kind="image"]{height:100vh;margin:0;overflow:hidden;background:light-dark(#f4f6fb,#141415)}
+  body[data-kind="image"]{height:100vh;margin:0;overflow:hidden;background:light-dark(#f4f6fb,#141415);-webkit-user-select:none;user-select:none}
   #preview-stage{height:100%;overflow:auto;outline-offset:-3px}
   .image-surface{display:flex;box-sizing:border-box;min-width:100%;min-height:100%;width:max-content;height:max-content;padding:24px}
-  .image-surface img{flex:none;max-width:none;max-height:none;margin:auto;visibility:hidden}
+  .image-surface img{flex:none;max-width:none;max-height:none;margin:auto;visibility:hidden;-webkit-user-drag:none}
   body[data-kind="audio"]{min-height:100vh;margin:0;display:grid;place-items:center;box-sizing:border-box;padding:24px;background:radial-gradient(ellipse at 50% 30%,light-dark(#5879e212,#00000000),transparent 65%),light-dark(#f4f6fb,#141415);color:light-dark(#253047,#f1f1f3);font:1rem/1.5 system-ui,sans-serif}
   .player{position:relative;box-sizing:border-box;width:min(500px,100%);min-width:0;padding:32px;border:1px solid light-dark(#dce2ee,#363638);border-radius:24px;background:linear-gradient(145deg,light-dark(#fff,#1d1d1f),light-dark(#fafbff,#1d1d1f));box-shadow:inset 0 1px 0 light-dark(#fff,#ffffff0d),0 24px 64px light-dark(#25345514,#060b1860)}
   .player:focus-visible{outline:2px solid light-dark(#5d7cba,#94b5f5);outline-offset:4px}
@@ -146,6 +146,8 @@ const SANDBOX_STYLE = "html{color-scheme:light dark;font-size:87.5%;font-optical
   @media (prefers-reduced-transparency:reduce){.video-screen-meta span,.video-waiting{background:#17191d;backdrop-filter:none}.video-player .video-overlay-play{background:#22252a;backdrop-filter:none}}
   @media (prefers-contrast:more){body[data-kind="video"]{--video-ink:light-dark(#12161c,#fff);--video-muted:light-dark(#363e49,#dce0e8);--video-line:light-dark(#68717e,#a6aebb)}.player{border-color:light-dark(#68717e,#a6aebb)}.player-heading,.player-state,.player-times{color:light-dark(#363e49,#dce0e8)}.player button,.video-player button{outline-offset:3px}.video-screen-meta span,.video-waiting{background:#17191d;backdrop-filter:none}.video-player .video-overlay-play{background:#22252a;border-color:#fff;backdrop-filter:none}}
   @media (pointer:coarse){.player .player-skip,.player .player-mute,.player .player-rate,.video-player button{min-width:44px;min-height:44px}.range,.range input{height:44px}}
+  body[data-translucent="true"]{background:transparent}
+  @media (prefers-reduced-transparency:reduce),(prefers-contrast:more){body[data-translucent="true"]{background:light-dark(#f4f6fb,#141415)}}
 `;
 
 function escapeSandboxText(text) {
@@ -232,7 +234,7 @@ function sandboxVideoBody(url, name, mime) {
   </main>`;
 }
 
-function sandboxDocument(content, name = "") {
+function sandboxDocument(content, name = "", translucent = false) {
   const encoded = content.data;
   content.data = "";
   let body;
@@ -260,15 +262,16 @@ function sandboxDocument(content, name = "") {
   }
   const theme = document.documentElement?.dataset?.theme;
   const themeAttribute = theme === "light" || theme === "dark" ? ` data-theme="${theme}"` : "";
-  return `<!doctype html><html${themeAttribute}><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; media-src data:; script-src '${SANDBOX_VIEWER_SCRIPT_HASH}'; style-src '${SANDBOX_STYLE_HASH}'; base-uri 'none'; form-action 'none'"><style>${SANDBOX_STYLE}</style></head><body data-kind="${content.kind}">${body}<script>${SANDBOX_VIEWER_SCRIPT}</script></body></html>`;
+  const translucentAttribute = translucent === true ? ' data-translucent="true"' : "";
+  return `<!doctype html><html${themeAttribute}><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; media-src data:; script-src '${SANDBOX_VIEWER_SCRIPT_HASH}'; style-src '${SANDBOX_STYLE_HASH}'; base-uri 'none'; form-action 'none'"><style>${SANDBOX_STYLE}</style></head><body data-kind="${content.kind}"${translucentAttribute}>${body}<script>${SANDBOX_VIEWER_SCRIPT}</script></body></html>`;
 }
 
-function createSandboxFrame(content, name) {
+function createSandboxFrame(content, name, translucent = false) {
   const frame = document.createElement("iframe");
   frame.setAttribute("sandbox", "allow-scripts");
   frame.setAttribute("referrerpolicy", "no-referrer");
   frame.setAttribute("allow", "camera 'none'; microphone 'none'; geolocation 'none'; clipboard-write 'none'");
   frame.title = `Read-only preview: ${name}`;
-  frame.srcdoc = sandboxDocument(content, name);
+  frame.srcdoc = sandboxDocument(content, name, translucent);
   return frame;
 }

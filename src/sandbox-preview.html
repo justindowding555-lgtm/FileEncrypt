@@ -11,27 +11,23 @@
     <script src="sandbox-viewer.js"></script>
     <script src="sandbox-hashes.generated.js"></script>
     <script src="sandbox-content.js"></script>
-    <script type="module" src="sandbox-preview.js"></script>
+    <script src="sandbox-preview.js" defer></script>
+    <script src="sandbox-preview-window.js" defer></script>
   </head>
   <body class="private-preview">
-    <div class="preview-size-toolbar">
-      <label for="preview-control-size">Text and control size</label>
-      <select id="preview-control-size">
-        <option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="1.75">175%</option><option value="2">200%</option>
-      </select>
-    </div>
-    <div id="preview-image-toolbar" class="preview-image-toolbar" hidden>
-      <div class="preview-image-navigation" role="group" aria-label="Image navigation">
+    <div class="preview-header">
+      <span id="preview-image-name" class="preview-image-name"></span>
+      <div id="preview-navigation" class="preview-image-navigation" role="group" aria-label="File navigation">
         <button id="preview-previous-image" type="button" aria-label="Previous image" title="Previous image (Left arrow)">&#x2039;</button>
         <span id="preview-image-position"></span>
         <button id="preview-next-image" type="button" aria-label="Next image" title="Next image (Right arrow)">&#x203a;</button>
       </div>
-      <span id="preview-image-name" class="preview-image-name"></span>
-      <div class="preview-image-zoom" role="group" aria-label="Image zoom">
+      <div id="preview-image-toolbar" class="preview-image-zoom" role="group" aria-label="Image zoom" hidden>
         <button id="preview-zoom-out" type="button" aria-label="Zoom out" title="Zoom out (-)">&#x2212;</button>
         <select id="preview-image-zoom" aria-label="Image zoom" title="Pinch to zoom; scroll to pan"></select>
         <button id="preview-zoom-in" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
       </div>
+      <button id="preview-close" type="button" class="dialog-close" aria-label="Close preview" title="Close preview (Escape)"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button>
     </div>
     <main class="private-preview-content">
       <div id="preview-content" hidden></div>
@@ -48,7 +44,16 @@
             <h2 id="preview-message-title">Preparing your file</h2>
             <p id="preview-message-detail"></p>
           </div>
-          <button type="button" id="retry-private-preview" hidden>Try preview again</button>
+          <div id="preview-supported-formats" class="preview-supported-formats" hidden>
+            <p>Available previews</p>
+            <ul aria-label="Supported preview formats">
+              <li class="preview-format-text"><svg aria-hidden="true"><use href="explorer-icons.svg#text" /></svg>Text</li>
+              <li class="preview-format-image"><svg aria-hidden="true"><use href="explorer-icons.svg#image" /></svg>Images</li>
+              <li class="preview-format-audio"><svg aria-hidden="true"><use href="explorer-icons.svg#audio" /></svg>Audio</li>
+              <li class="preview-format-video"><svg aria-hidden="true"><use href="explorer-icons.svg#video" /></svg>Video</li>
+            </ul>
+          </div>
+          <button type="button" id="retry-private-preview" hidden>Try again</button>
         </section>
       </div>
     </main>

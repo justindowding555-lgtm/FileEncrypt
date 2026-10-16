@@ -128,6 +128,7 @@ pub fn run() {
             sandbox::check_sandbox_preview,
             sandbox::close_sandbox,
             sandbox::open_sandbox_preview,
+            sandbox::open_inline_sandbox_preview,
             sandbox::sandbox_preview_info,
             sandbox::read_sandbox_preview,
             sandbox::cancel_sandbox_preview_read,
