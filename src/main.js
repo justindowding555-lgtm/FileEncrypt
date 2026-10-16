@@ -980,7 +980,6 @@ function renderControls() {
       ? "Reconnect your key drive; the sandbox is available once the key is loaded."
       : "Load a saved key file to use the sandbox. Session-only keys cannot keep it active.";
   $("add-files").disabled = selectionBlocked();
-  $("add-folder").disabled = selectionBlocked();
   $("file-empty").setAttribute("aria-disabled", String(selectionBlocked()));
   $("file-empty").tabIndex = selectionBlocked() ? -1 : 0;
   $("clear-files").disabled = selectionBlocked() || noFiles;
@@ -1052,6 +1051,7 @@ function renderOutputHint() {
 }
 
 function renderFiles() {
+  filePicker.applySelection();
   ensureFileMenuListeners();
   if (archiveContentsRequest && !state.fileSet.has(pathIdentity(archiveContentsRequest.path))) closeArchiveContents();
   if (archiveClosingPresentation && !state.fileSet.has(pathIdentity(archiveClosingPresentation.path))) clearArchiveContentsPresentation();
@@ -2106,6 +2106,14 @@ async function viewSandboxFile(item, newWindow = false) {
   sandbox.loading = true;
   $("sandbox-status").textContent = newWindow ? "Opening private preview window…" : "Preparing private preview…";
   try {
+    if (previewWindow.retained && (previewWindow.info?.sessionId !== sessionId || previewWindow.info.item.id !== item.id)) {
+      discardInlinePrivatePreview();
+      if (newWindow) {
+        previewWindow.closing = invoke("close_sandbox_preview", { locked: false }).catch(() => {});
+        await previewWindow.closing;
+        if (generation !== sandbox.generation || request !== sandbox.previewRequest) return;
+      }
+    }
     if (newWindow) await invoke("open_sandbox_preview", { sessionId, itemId: item.id });
     else {
       await previewWindow.closing;
@@ -2643,7 +2651,7 @@ async function init() {
     run(() => invoke("set_output_dir", { path: "" }), true);
   });
 
-  $("add-files").addEventListener("click", () => selectFiles(() => filePicker.open("files")));
+  $("add-files").addEventListener("click", () => selectFiles(() => filePicker.open()));
 
   $("file-empty").addEventListener("click", () => $("add-files").click());
   $("file-empty").addEventListener("keydown", (event) => {
@@ -2652,8 +2660,6 @@ async function init() {
       $("add-files").click();
     }
   });
-
-  $("add-folder").addEventListener("click", () => selectFiles(() => filePicker.open("folder")));
 
   $("clear-files").addEventListener("click", () => {
     if (selectionBlocked()) return;

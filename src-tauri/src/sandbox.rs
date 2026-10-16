@@ -870,6 +870,15 @@ fn register_inline_preview(
     {
         return Err(LOCKED.into());
     }
+    // Reopening the retained inline frame refreshes navigation and access
+    // without releasing its share of the preview memory budget.
+    if let Some(old) = registry
+        .previews
+        .get("main")
+        .filter(|old| old.inline && old.session_id == session_id && old.item_id == item_id)
+    {
+        target.memory_bytes = old.memory_bytes;
+    }
     if let Some(old) = registry.previews.insert("main".into(), target) {
         old.cancelled.store(true, Ordering::Release);
     }
@@ -1452,6 +1461,25 @@ mod tests {
         assert!(closed.inline && closed.session_active && !closed.locked);
         assert_eq!(closed.item_id, 2);
         assert!(preview_target(&state, "main").is_err());
+    }
+
+    #[test]
+    fn reopening_inline_preview_keeps_its_memory_reservation_and_refreshes_navigation() {
+        let (dir, state, _, key) = fixture();
+        let first = encrypted(&dir, "first.txt", b"first private contents", &key);
+        let second = encrypted(&dir, "second.txt", b"second private contents", &key);
+        let catalog = open(&state, vec![first, second]).unwrap();
+        register_inline_preview(&state, &catalog.session_id, 0, vec![0, 1]).unwrap();
+        let old = preview_target(&state, "main").unwrap();
+        read_controlled(&state, &catalog.session_id, 0, Some(("main", &old))).unwrap();
+        let cost = preview_target(&state, "main").unwrap().memory_bytes;
+        assert!(cost > 0);
+        let info = register_inline_preview(&state, &catalog.session_id, 0, vec![1, 0]).unwrap();
+        assert_eq!((info.navigation.index, info.navigation.total), (2, 2));
+        assert_eq!(preview_target(&state, "main").unwrap().memory_bytes, cost);
+        assert!(old.check().is_err());
+        register_inline_preview(&state, &catalog.session_id, 1, vec![1, 0]).unwrap();
+        assert_eq!(preview_target(&state, "main").unwrap().memory_bytes, 0);
     }
 
     #[test]

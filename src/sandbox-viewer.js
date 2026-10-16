@@ -6,7 +6,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
   const kind = document.body.dataset.kind;
   const media = document.getElementById("preview-media");
   const stage = document.getElementById("preview-stage");
-  let ready = false, failed = false, fit = true, scale = 1, gestureScale = null, controlSize = 1;
+  let ready = false, failed = false, suspended = false, fit = true, scale = 1, gestureScale = null, controlSize = 1;
   const send = (type, detail = {}) => parent.postMessage({ channel, type, ...detail }, "*");
   function clearImageSelection() {
     if (kind !== "image") return;
@@ -45,6 +45,11 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
   window.addEventListener("message", (event) => {
     if (event.source !== parent || event.data?.channel !== channel) return;
     const data = event.data;
+    if (data.type === "visibility" && typeof data.visible === "boolean") {
+      suspended = !data.visible;
+      if (suspended && (kind === "audio" || kind === "video")) media.pause();
+      else if (!suspended && kind === "image" && fit && ready) zoom("fit");
+    }
     if (data.type === "theme" && (data.theme === "light" || data.theme === "dark")) document.documentElement.dataset.theme = data.theme;
     if (data.type === "size" && kind !== "image" && Number.isFinite(data.value) && data.value >= 1 && data.value <= 2) {
       controlSize = data.value;
@@ -375,6 +380,12 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     paint();
   }
   document.addEventListener("keydown", (event) => {
+    if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && ["ArrowLeft", "ArrowRight"].includes(event.key)
+        && !["INPUT", "SELECT", "TEXTAREA"].includes(event.target?.tagName) && !event.target?.isContentEditable) {
+      event.preventDefault();
+      send("navigate", { direction: event.key === "ArrowRight" ? 1 : -1 });
+      return;
+    }
     if (kind === "image" && !event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
       event.preventDefault();
       clearImageSelection();
@@ -448,7 +459,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
         if (gestureScale !== null && Number.isFinite(event.scale)) zoom(gestureScale * event.scale, { x: event.clientX, y: event.clientY });
       }, { passive: false });
       stage.addEventListener("gestureend", (event) => { event.preventDefault(); gestureScale = null; }, { passive: false });
-      new ResizeObserver(() => { if (fit && ready) zoom("fit"); }).observe(stage);
+      new ResizeObserver(() => { if (!suspended && fit && ready && stage.clientWidth && stage.clientHeight) zoom("fit"); }).observe(stage);
     } else {
       if (kind === "audio" || kind === "video") bindMediaPlayer();
       media.addEventListener("loadedmetadata", loaded);

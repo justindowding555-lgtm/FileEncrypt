@@ -143,7 +143,7 @@ function viewerFixture({ password = false, delayed = false, processor = true } =
       windowEvents.get("message")({ source, data: { channel: "fileencrypt-preview", type: "pdf-control", action, ...detail } });
     },
     state: () => sent.filter(({ type }) => type === "pdf-state").at(-1),
-    key(key, tagName = "DIV") { let prevented = false; documentEvents.get("keydown")({ key, target: { tagName }, preventDefault() { prevented = true; } }); return prevented; },
+    key(key, tagName = "DIV", modifiers = {}) { let prevented = false; documentEvents.get("keydown")({ key, target: { tagName }, ...modifiers, preventDefault() { prevented = true; } }); return prevented; },
   };
 }
 
@@ -172,6 +172,24 @@ test("PDF navigation clamps pages, fits rotated pages and bounds high-DPI backin
   assert.equal(ui.workerAttempts(), 0);
 });
 
+test("PDF arrows turn pages while Ctrl arrows request file switching and preserve field navigation", async () => {
+  const ui = viewerFixture();
+  await ui.opening; await settle();
+  ui.key("ArrowRight"); await settle();
+  assert.equal(ui.state().page, 2);
+  for (const [key, direction] of [["ArrowLeft", -1], ["ArrowRight", 1]]) {
+    assert.equal(ui.key(key, "DIV", { ctrlKey: true }), true);
+    assert.equal(ui.sent.at(-1).type, "navigate");
+    assert.equal(ui.sent.at(-1).direction, direction);
+    assert.equal(ui.state().page, 2);
+  }
+  const count = ui.sent.length;
+  assert.equal(ui.key("ArrowLeft", "INPUT", { ctrlKey: true }), false);
+  assert.equal(ui.key("ArrowRight", "DIV", { ctrlKey: true, shiftKey: true }), false);
+  assert.equal(ui.sent.length, count);
+  ui.windowEvents.get("pagehide")();
+});
+
 test("rapid page changes cancel stale renders and closing erases the canvas and processor", async () => {
   const ui = viewerFixture({ delayed: true });
   await ui.opening; await settle();
@@ -187,6 +205,28 @@ test("rapid page changes cancel stale renders and closing erases the canvas and 
   assert.equal(canvas.width, 0);
   assert.equal(ui.element("pdf-paper").children.length, 0);
   assert.equal(ui.element("pdf-text").textContent, "");
+});
+
+test("suspending a retained PDF preserves its document and restores its page and custom zoom", async () => {
+  const ui = viewerFixture();
+  await ui.opening; await settle();
+  ui.control("page", { value: 2 });
+  ui.control("zoom", { value: 1.5 });
+  await settle();
+  const count = ui.renders.length;
+  const visibility = (visible) => ui.windowEvents.get("message")({ source: ui.parent, data: { channel: "fileencrypt-preview", type: "visibility", visible } });
+  visibility(false);
+  ui.control("zoom", { value: 1.5 });
+  await settle();
+  assert.equal(ui.renders.length, count);
+  assert.equal(ui.cleanup().destroyed, false);
+  visibility(true);
+  await settle();
+  assert.equal(ui.renders.at(-1).number, 2);
+  assert.equal(ui.state().scale, 1.5);
+  assert.equal(ui.state().mode, "custom");
+  assert.equal(ui.cleanup().destroyed, false);
+  ui.windowEvents.get("pagehide")();
 });
 
 test("PDF header commands accept only the parent and valid page or zoom values", async () => {

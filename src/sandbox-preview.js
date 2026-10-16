@@ -1,5 +1,5 @@
 const previewWindow = { generation: 0, sessionId: null, timer: null, closed: false, loading: false, frame: null, decoded: null, info: null, kind: null, scale: null, controlSize: 1, pdfPhase: null, pdfState: null,
-  inline: false, initialized: false, onClose: null, onNavigate: null, closing: null };
+  inline: false, initialized: false, retained: false, onClose: null, onNavigate: null, closing: null };
 const previewElement = (id) => document.getElementById(id);
 const previewInvoke = (command, args) => window.__TAURI__.core.invoke(command, args);
 
@@ -23,6 +23,7 @@ function previewDeadline(promise) {
 }
 
 function clearPrivatePreview(keepNavigation = false) {
+  previewWindow.retained = false;
   window.getSelection?.()?.removeAllRanges();
   previewWindow.generation++;
   clearTimeout(previewWindow.timer);
@@ -57,9 +58,20 @@ function clearPrivatePreview(keepNavigation = false) {
 }
 
 function closePrivatePreview(locked = false) {
-  if (previewWindow.closed) return;
+  if (previewWindow.closed && !(locked && previewWindow.retained)) return;
+  const retain = !locked && previewWindow.inline && !previewWindow.loading && !previewWindow.decoded
+    && previewWindow.frame && previewElement("preview-message").hidden
+    && (previewWindow.kind !== "pdf" || previewWindow.pdfState?.pages > 0);
   previewWindow.closed = true;
   previewWindow.loading = false;
+  if (retain) {
+    previewWindow.retained = true;
+    previewWindow.frame.contentWindow.postMessage({ channel: "fileencrypt-preview", type: "visibility", visible: false }, "*");
+    document.title = "FileEncrypt";
+    previewWindow.onClose?.(false);
+    schedulePrivatePreviewCheck();
+    return;
+  }
   clearPrivatePreview();
   previewWindow.sessionId = null;
   if (previewWindow.inline) previewWindow.onClose?.(locked);
@@ -78,20 +90,37 @@ function discardInlinePrivatePreview() {
 }
 
 async function openInlinePrivatePreview(info, callbacks) {
+  const generation = previewWindow.generation;
   await initPrivatePreview({ inline: true, ...callbacks });
+  if (generation !== previewWindow.generation) return;
+  const reuse = previewWindow.retained && previewWindow.frame && previewWindow.info?.sessionId === info.sessionId
+    && previewWindow.info.item.id === info.item.id;
   previewWindow.closed = false;
   previewWindow.sessionId = info.sessionId;
+  if (reuse) {
+    previewWindow.retained = false;
+    updatePrivatePreviewToolbar(info, previewWindow.kind);
+    document.title = `${info.item.name.split(/[\\/]/).pop()} - FileEncrypt`;
+    syncPrivatePreviewTheme();
+    previewWindow.frame.contentWindow.postMessage({ channel: "fileencrypt-preview", type: "visibility", visible: true }, "*");
+    previewWindow.onNavigate?.(info);
+    schedulePrivatePreviewCheck();
+    return;
+  }
   return loadPrivatePreview(0, info);
 }
 
 function schedulePrivatePreviewCheck() {
   clearTimeout(previewWindow.timer);
-  if (previewWindow.closed || !previewWindow.sessionId) return;
+  if ((previewWindow.closed && !previewWindow.retained) || !previewWindow.sessionId) return;
+  const generation = previewWindow.generation;
   previewWindow.timer = setTimeout(async () => {
     try {
       await previewDeadline(previewInvoke("check_sandbox_preview"));
-      schedulePrivatePreviewCheck();
-    } catch { closePrivatePreview(true); }
+      if (generation === previewWindow.generation) schedulePrivatePreviewCheck();
+    } catch {
+      if (generation === previewWindow.generation) closePrivatePreview(true);
+    }
   }, 500);
 }
 
@@ -226,8 +255,15 @@ async function showPrivatePreviewError(message) {
 }
 
 function handlePrivatePreviewMessage(event) {
-  if (previewWindow.closed || !event.source || event.source !== previewWindow.frame?.contentWindow || event.origin !== "null" || event.data?.channel !== "fileencrypt-preview") return;
+  if ((previewWindow.closed && !previewWindow.retained) || !event.source || event.source !== previewWindow.frame?.contentWindow || event.origin !== "null" || event.data?.channel !== "fileencrypt-preview") return;
   const data = event.data;
+  if (previewWindow.retained) {
+    if (data.type === "error" && data.kind === previewWindow.kind) {
+      discardInlinePrivatePreview();
+      previewWindow.closing = Promise.resolve(previewInvoke("close_sandbox_preview", { locked: false })).catch(() => {});
+    }
+    return;
+  }
   if (data.type === "ready" && data.kind === previewWindow.kind) previewWindow.decoded?.resolve();
   else if (data.type === "pdf-state" && data.kind === "pdf" && previewWindow.kind === "pdf") receivePrivatePdfState(data);
   else if (data.type === "progress" && data.kind === "pdf" && previewWindow.kind === "pdf" && previewWindow.loading) {
@@ -339,10 +375,11 @@ async function initPrivatePreview({ inline = false, onClose = null, onNavigate =
     previewElement("sandbox-inline-preview").addEventListener("close", () => {
       if (!previewElement("sandbox-inline-preview").open && !previewWindow.closed) closePrivatePreview();
     });
-    for (const [id, label] of [["preview-previous-image", "Previous file"], ["preview-next-image", "Next file"]]) {
-      previewElement(id).setAttribute("aria-label", label);
-      previewElement(id).title = label;
-    }
+  }
+  for (const [id, label, key] of [["preview-previous-image", "Previous file", "ArrowLeft"], ["preview-next-image", "Next file", "ArrowRight"]]) {
+    previewElement(id).setAttribute("aria-label", label);
+    previewElement(id).setAttribute("aria-keyshortcuts", `Control+${key}`);
+    previewElement(id).title = `${label} (Ctrl+${key === "ArrowLeft" ? "Left" : "Right"} arrow)`;
   }
   const options = ["fit", ...SANDBOX_IMAGE_ZOOMS.map((zoom) => String(zoom / 100))].map((value) => {
     const option = document.createElement("option");
@@ -391,6 +428,12 @@ async function initPrivatePreview({ inline = false, onClose = null, onNavigate =
   if (!inline) window.addEventListener("pagehide", () => { clearPrivatePreview(); void previewInvoke("cancel_sandbox_preview_read").catch(() => {}); });
   document.addEventListener("keydown", (event) => {
     if (previewWindow.closed) return;
+    if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && ["ArrowLeft", "ArrowRight"].includes(event.key)
+        && !["INPUT", "SELECT", "TEXTAREA"].includes(event.target?.tagName) && !event.target?.isContentEditable) {
+      event.preventDefault();
+      navigatePrivatePreview(event.key === "ArrowRight" ? 1 : -1);
+      return;
+    }
     if (previewWindow.kind === "image" && !event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
       event.preventDefault();
       window.getSelection?.()?.removeAllRanges();

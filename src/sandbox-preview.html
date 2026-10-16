@@ -17,29 +17,31 @@
   <body class="private-preview">
     <div class="preview-header">
       <span id="preview-image-name" class="preview-image-name"></span>
-      <div id="preview-navigation" class="preview-image-navigation" role="group" aria-label="File navigation">
-        <button id="preview-previous-image" type="button" aria-label="Previous image" title="Previous image (Left arrow)">&#x2039;</button>
-        <span id="preview-image-position"></span>
-        <button id="preview-next-image" type="button" aria-label="Next image" title="Next image (Right arrow)">&#x203a;</button>
-      </div>
       <div id="preview-image-toolbar" class="preview-image-zoom" role="group" aria-label="Image zoom" hidden>
-        <button id="preview-zoom-out" type="button" aria-label="Zoom out" title="Zoom out (-)">&#x2212;</button>
+        <button id="preview-zoom-out" type="button" aria-label="Zoom out" title="Zoom out (-)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 12h12" /></svg></button>
         <select id="preview-image-zoom" aria-label="Image zoom" title="Pinch to zoom; scroll to pan"></select>
-        <button id="preview-zoom-in" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
+        <button id="preview-zoom-in" type="button" aria-label="Zoom in" title="Zoom in (+)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 12h12M12 6v12" /></svg></button>
       </div>
       <div id="preview-pdf-toolbar" class="preview-pdf-toolbar" role="group" aria-label="PDF controls" hidden>
         <div class="preview-pdf-pages" role="group" aria-label="PDF page navigation">
-          <button id="preview-pdf-previous" type="button" aria-label="Previous PDF page" title="Previous PDF page (Left arrow)" disabled>&#x2039;</button>
+          <button id="preview-pdf-previous" type="button" aria-label="Previous PDF page" title="Previous PDF page (Left arrow)" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m14 7-5 5 5 5" /></svg></button>
+          <label for="preview-pdf-page" class="preview-pdf-label">Page</label>
           <input id="preview-pdf-page" type="number" min="1" max="1" step="1" value="1" aria-label="PDF page number" disabled>
           <span id="preview-pdf-total" aria-label="Total PDF pages">/ &#8212;</span>
-          <button id="preview-pdf-next" type="button" aria-label="Next PDF page" title="Next PDF page (Right arrow)" disabled>&#x203a;</button>
+          <button id="preview-pdf-next" type="button" aria-label="Next PDF page" title="Next PDF page (Right arrow)" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 7 5 5-5 5" /></svg></button>
         </div>
-        <div class="preview-pdf-zoom" role="group" aria-label="PDF zoom and rotation">
-          <button id="preview-pdf-zoom-out" type="button" aria-label="Zoom out PDF" title="Zoom out (-)" disabled>&#x2212;</button>
+        <div class="preview-pdf-zoom" role="group" aria-label="PDF zoom">
+          <button id="preview-pdf-zoom-out" type="button" aria-label="Zoom out PDF" title="Zoom out (-)" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 12h12" /></svg></button>
           <select id="preview-pdf-zoom" aria-label="PDF zoom" disabled><option value="page">Fit page</option><option value="width">Fit width</option><option value="0.25">25%</option><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option><option value="3">300%</option><option value="4">400%</option><option id="preview-pdf-zoom-custom" value="custom" hidden>100%</option></select>
-          <button id="preview-pdf-zoom-in" type="button" aria-label="Zoom in PDF" title="Zoom in (+)" disabled>+</button>
-          <button id="preview-pdf-rotate" type="button" aria-label="Rotate PDF clockwise" title="Rotate clockwise (R)" disabled><svg aria-hidden="true"><use href="explorer-icons.svg#refresh" /></svg></button>
+          <button id="preview-pdf-zoom-in" type="button" aria-label="Zoom in PDF" title="Zoom in (+)" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 12h12M12 6v12" /></svg></button>
         </div>
+        <button id="preview-pdf-rotate" type="button" aria-label="Rotate PDF clockwise" title="Rotate clockwise (R)" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-2.3 7.7M20 4v6h-6" /></svg></button>
+      </div>
+      <div id="preview-navigation" class="preview-image-navigation" role="group" aria-label="Switch files">
+        <span class="preview-file-label">Files</span>
+        <button id="preview-previous-image" type="button" aria-label="Previous file" title="Previous file (Left arrow)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M16 15H8m3-3-3 3 3 3" /></svg></button>
+        <span id="preview-image-position"></span>
+        <button id="preview-next-image" type="button" aria-label="Next file" title="Next file (Right arrow)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M8 15h8m-3-3 3 3-3 3" /></svg></button>
       </div>
       <button id="preview-close" type="button" class="dialog-close" aria-label="Close preview" title="Close preview (Escape)"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button>
     </div>

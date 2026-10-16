@@ -570,21 +570,22 @@ test("files and folders can be added without a key and show blue key badges unti
   const ui = fixture(async (command, args) => {
     calls.push(command);
     if (command === "get_status") return { keyLoaded: false, keyRevision: 0 };
-    if (command === "browse_file_picker") return { path: "C:/", parent: null, entries: [], locations: [] };
+    if (command === "browse_file_picker") return pickerDirectory("C:/", [pickerEntry("C:/folder", { folder: true })], null);
     if (command === "pick_input_files") return ["C:/notes.txt", "C:/private.fenc"];
-    if (command === "pick_input_folder") return { paths: ["C:/folder/bundle.zip"], roots: { "C:/folder/bundle.zip": "C:/folder" } };
+    if (command === "expand_dropped_paths") return { paths: ["C:/folder/bundle.zip"], roots: { "C:/folder/bundle.zip": "C:/folder" } };
     if (command === "verify_selected_files") return args.paths.map((input) => ({ input, state: "verified", complete: true }));
   }, "main", true);
   await ui.evaluate("init()");
   assert.equal(ui.refs.get("add-files").disabled, false);
-  assert.equal(ui.refs.get("add-folder").disabled, false);
+  assert.equal(ui.refs.has("add-folder"), false);
   const filesPicking = ui.refs.get("add-files").handlers.get("click")();
   await settle();
   await ui.refs.get("picker-system").handlers.get("click")();
   await filesPicking;
-  const folderPicking = ui.refs.get("add-folder").handlers.get("click")();
+  const folderPicking = ui.refs.get("add-files").handlers.get("click")();
   await settle();
-  await ui.refs.get("picker-system").handlers.get("click")();
+  pickerCheckbox(ui, "C:/folder").handlers.get("click")();
+  await ui.refs.get("picker-accept").handlers.get("click")();
   await folderPicking;
   assert.equal(ui.evaluate("state.files.length"), 3);
   assert.equal(calls.includes("verify_selected_files"), false);
@@ -615,7 +616,6 @@ test("disconnected selection remains editable while a cancelled operation is win
   const remove = fileRemove(ui.refs.get("file-list").children[0]);
   assert.equal(remove.disabled, false);
   assert.equal(ui.refs.get("add-files").disabled, false);
-  assert.equal(ui.refs.get("add-folder").disabled, false);
   assert.equal(ui.refs.get("choose-recovery-key").disabled, false);
   ui.refs.get("choose-recovery-key").handlers.get("click")();
   assert.equal(ui.refs.get("startup-key-dialog").open, false);
@@ -636,10 +636,271 @@ const pickerDirectory = (path, entries, parent = "C:/") => ({ path, parent, entr
 const pickerEntry = (path, options = {}) => ({ path, name: path.split("/").at(-1), folder: false,
   encrypted: /\.fenc$/i.test(path), archive: /\.zip$/i.test(path), selectable: true, ...options });
 const pickerButton = (ui, path) => ui.refs.get("picker-list").children.map((row) => row.children[0]).find((button) => button.pickerPath === path);
+const pickerCheckbox = (ui, path) => pickerButton(ui, path)?.pickerCheckbox;
+
+test("one picker adds files, ZIPs, and multiple folders together while browsing preserves the selection", async () => {
+  let accepted;
+  const folder = "C:/vault/photos", other = "C:/vault/documents", zip = "C:/vault/bundle.zip", file = "C:/vault/notes.txt";
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return args.path === folder
+      ? pickerDirectory(folder, [pickerEntry(`${folder}/image.png`)], "C:/vault")
+      : pickerDirectory("C:/vault", [pickerEntry(folder, { folder: true }), pickerEntry(other, { folder: true }), pickerEntry(zip), pickerEntry(file)]);
+    if (command === "classify_file_picker_archives") return args.paths.map((input) => ({ input, encrypted: false }));
+    if (command === "expand_dropped_paths") {
+      accepted = [...args.paths];
+      return { paths: [zip, file, `${folder}/image.png`, `${other}/draft.txt`],
+        roots: { [`${folder}/image.png`]: folder, [`${other}/draft.txt`]: other } };
+    }
+  });
+  ui.evaluate("filePicker.init()");
+  const picking = ui.evaluate("selectFiles(()=>filePicker.open())");
+  await settle();
+  assert.equal(ui.refs.get("picker-heading").textContent, "Choose files or folders");
+  pickerButton(ui, zip).handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 file selected", "A ZIP is selected as a file");
+  pickerButton(ui, file).handlers.get("click")();
+  pickerCheckbox(ui, folder).handlers.get("click")();
+  pickerCheckbox(ui, other).handlers.get("click")();
+  assert.equal(pickerCheckbox(ui, folder).checked, true);
+  assert.equal(pickerCheckbox(ui, other).checked, true);
+  assert.equal(ui.refs.get("picker-path").value, "C:/vault", "Checking folders does not open them");
+  assert.equal(ui.refs.get("picker-selection").textContent, "2 files and 2 folders selected");
+  assert.equal(ui.refs.get("picker-accept").textContent, "Add selection");
+  pickerCheckbox(ui, other).handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "2 files and 1 folder selected");
+  pickerCheckbox(ui, other).handlers.get("click")();
+  pickerButton(ui, folder).handlers.get("click")();
+  await settle();
+  assert.equal(ui.refs.get("picker-path").value, folder);
+  assert.equal(ui.refs.get("picker-selection").textContent, "2 files and 2 folders selected");
+  assert.equal(pickerCheckbox(ui, `${folder}/image.png`).checked, false, "Included contents use an unchecked disabled state");
+  assert.equal(pickerCheckbox(ui, `${folder}/image.png`).disabled, true);
+  await ui.refs.get("picker-accept").handlers.get("click")();
+  await picking;
+  assert.deepEqual(accepted, [zip, file, folder, other]);
+  assert.equal(ui.evaluate("JSON.stringify(state.files)"), JSON.stringify([zip, file, `${folder}/image.png`, `${other}/draft.txt`]));
+  assert.equal(ui.evaluate('state.folderRoots.get("C:/vault/photos/image.png")'), folder);
+  assert.equal(ui.evaluate('state.folderRoots.get("C:/vault/documents/draft.txt")'), other);
+});
+
+test("already added files and folder roots stay visible, disabled, and unchecked across views, search, refresh, and reopening", async () => {
+  const zip = "C:/vault/bundle.zip", folder = "C:/vault/photos", child = `${folder}/one.txt`, remaining = "C:/vault/notes.txt";
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [
+      pickerEntry("c:/VAULT/BUNDLE.ZIP"), pickerEntry("c:/VAULT/PHOTOS", { folder: true }),
+      pickerEntry("C:/vault/photos-other", { folder: true }), pickerEntry("C:/vault/individual", { folder: true }), pickerEntry(remaining),
+    ]);
+    if (command === "classify_file_picker_archives") return args.paths.map((input) => ({ input, encrypted: false }));
+  });
+  ui.context.selection = { paths: [zip, child, "C:/vault/individual/one.txt"], roots: { [child]: "C:\\vault\\photos\\" } };
+  ui.evaluate("addSelectedFiles(selection); filePicker.init(); filePicker.open()");
+  await settle();
+  const checkDisabled = () => {
+    for (const path of ["c:/VAULT/BUNDLE.ZIP", "c:/VAULT/PHOTOS"]) {
+      assert.equal(pickerButton(ui, path).disabled, true);
+      assert.equal(pickerCheckbox(ui, path).disabled, true);
+      assert.equal(pickerCheckbox(ui, path).checked, false);
+      assert.equal(pickerButton(ui, path).children[2].textContent, "Already added");
+      assert.match(pickerCheckbox(ui, path).attributes.get("aria-label"), /Already added/);
+    }
+    assert.equal(ui.refs.get("picker-item-count").textContent, "5 items");
+    assert.ok(pickerButton(ui, "C:/vault/photos-other"), "A folder with a similar prefix remains available");
+    assert.ok(pickerButton(ui, "C:/vault/individual"), "Adding one child file does not hide its parent folder");
+  };
+  checkDisabled();
+  ui.refs.get("picker-grid").handlers.get("click")();
+  checkDisabled();
+  ui.refs.get("picker-search").value = "bundle";
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireFrame();
+  assert.equal(ui.refs.get("picker-list").children.length, 1, "Search still shows an already added ZIP");
+  assert.equal(pickerButton(ui, "c:/VAULT/BUNDLE.ZIP").disabled, true);
+  assert.equal(pickerCheckbox(ui, "c:/VAULT/BUNDLE.ZIP").checked, false);
+  assert.equal(ui.refs.get("picker-select-visible").disabled, true);
+  ui.refs.get("picker-search").value = "";
+  ui.refs.get("picker-search").handlers.get("input")(); ui.fireFrame();
+  await ui.refs.get("picker-refresh").handlers.get("click")();
+  checkDisabled();
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  ui.evaluate("filePicker.open()"); await settle();
+  checkDisabled();
+  ui.refs.get("picker-cancel").handlers.get("click")();
+  fileRemove(ui.refs.get("file-list").children[1]).handlers.get("click")();
+  fileRemove(ui.refs.get("file-list").children[0]).handlers.get("click")();
+  ui.evaluate("filePicker.open()"); await settle();
+  assert.equal(pickerCheckbox(ui, "c:/VAULT/BUNDLE.ZIP").disabled, false, "Removed files can be selected again");
+  assert.equal(pickerCheckbox(ui, "c:/VAULT/PHOTOS").disabled, false, "A folder becomes available when its files leave the list");
+  assert.doesNotMatch(pickerButton(ui, "c:/VAULT/BUNDLE.ZIP").children[2].textContent, /Already added/);
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("bulk and keyboard selection include folders and discard deleted folder selections", async () => {
+  let removed = false;
+  const folder = "C:/vault/folder", zip = "C:/vault/one.zip";
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [
+      ...removed ? [] : [pickerEntry(folder, { folder: true })], pickerEntry(zip), pickerEntry("C:/vault/blocked", { folder: true, selectable: false }),
+    ]);
+    if (command === "classify_file_picker_archives") return args.paths.map((input) => ({ input, encrypted: false }));
+  });
+  ui.evaluate("filePicker.init(); filePicker.open()"); await settle();
+  ui.refs.get("picker-select-visible").handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 file and 1 folder selected");
+  ui.refs.get("picker-clear").handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "0 items selected");
+  assert.equal(ui.refs.get("picker-accept").disabled, true);
+  pickerCheckbox(ui, folder).handlers.get("click")();
+  pickerCheckbox(ui, folder).handlers.get("keydown")({ key: "End", shiftKey: true, preventDefault() {} });
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 file and 1 folder selected");
+  assert.equal(ui.context.document.activeElement, pickerCheckbox(ui, zip), "Keyboard ranges stay on selection controls");
+  removed = true;
+  ui.context.change = { paths: [folder] };
+  ui.evaluate("filePicker.applyChanges(change)"); await settle();
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 file selected");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("disabled added files retain original names, reject bulk selection, and update immediately when the list changes", async () => {
+  const path = "C:/vault/opaque.fenc";
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [pickerEntry(path)]);
+    if (command === "read_file_picker_names") return args.paths.map((input) => ({ input, originalName: "plan.txt", error: null }));
+  });
+  ui.evaluate('state.keyLoaded=true; addSelectedFiles(["C:/vault/opaque.fenc"]); filePicker.init(); filePicker.open()');
+  await settle();
+  assert.equal(pickerButton(ui, path).children[1].textContent, "plan.txt");
+  assert.equal(pickerButton(ui, path).children[2].textContent, "Already added");
+  assert.equal(pickerButton(ui, path).children[2].hidden, false);
+  assert.equal(pickerButton(ui, path).disabled, true);
+  assert.equal(pickerButton(ui, path).attributes.get("aria-pressed"), "false");
+  assert.equal(pickerCheckbox(ui, path).checked, false);
+  assert.equal(pickerCheckbox(ui, path).disabled, true);
+  setPickerEncryptedOnly(ui, true);
+  assert.equal(ui.refs.get("picker-list").children.length, 1);
+  assert.equal(ui.refs.get("picker-select-visible").disabled, true);
+  ui.refs.get("picker-scroll").handlers.get("keydown")({ key: "a", ctrlKey: true, preventDefault() {} });
+  pickerCheckbox(ui, path).handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "0 items selected");
+  assert.equal(ui.refs.get("picker-accept").disabled, true);
+  fileRemove(ui.refs.get("file-list").children[0]).handlers.get("click")();
+  assert.equal(pickerCheckbox(ui, path).disabled, false);
+  assert.equal(pickerCheckbox(ui, path).checked, false);
+  assert.equal(pickerButton(ui, path).children[2].hidden, true);
+  assert.equal(ui.refs.get("picker-select-visible").disabled, false);
+  pickerCheckbox(ui, path).handlers.get("click")();
+  assert.equal(pickerCheckbox(ui, path).checked, true);
+  ui.evaluate('addSelectedFiles(["C:/vault/opaque.fenc"])');
+  assert.equal(pickerCheckbox(ui, path).disabled, true);
+  assert.equal(pickerCheckbox(ui, path).checked, false);
+  assert.equal(ui.refs.get("picker-selection").textContent, "0 items selected");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("folder names open with one click without selecting or accepting files", async () => {
+  let expansions = 0;
+  const folder = "C:/vault/folder", file = `${folder}/one.txt`;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") return args.path === folder
+      ? pickerDirectory(folder, [pickerEntry(file)], "C:/vault")
+      : pickerDirectory("C:/vault", [pickerEntry(folder, { folder: true })]);
+    if (command === "expand_dropped_paths") { expansions++; return { paths: args.paths, roots: {} }; }
+  });
+  ui.evaluate("filePicker.init(); filePicker.open()"); await settle();
+  const folderButton = pickerButton(ui, folder);
+  assert.equal(folderButton.attributes.get("aria-label"), "Open folder folder");
+  assert.equal(folderButton.children[4].textContent, "Open ›");
+  folderButton.handlers.get("click")(); await settle();
+  assert.equal(ui.refs.get("picker-path").value, folder);
+  assert.equal(ui.refs.get("picker-selection").textContent, "0 items selected");
+  pickerCheckbox(ui, file).handlers.get("click")();
+  assert.equal(pickerCheckbox(ui, file).checked, true);
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 file selected");
+  assert.equal(pickerButton(ui, file).handlers.has("dblclick"), false, "Double-clicking a file cannot submit a multi-selection early");
+  assert.equal(expansions, 0);
+  assert.equal(ui.refs.get("picker-dialog").open, true);
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("folder selection consolidates descendants and consistently disables included files and folders without checking them", async () => {
+  const folder = "C:/vault/photos", deep = `${folder}/deep`, file = `${folder}/one.txt`, zip = "C:/vault/bundle.zip";
+  let accepted;
+  const ui = fixture(async (command, args) => {
+    if (command === "browse_file_picker") {
+      if (args.path === folder) return pickerDirectory(folder, [pickerEntry(deep, { folder: true }), pickerEntry(file)], "C:/vault");
+      if (args.path === deep) return pickerDirectory(deep, [pickerEntry(`${deep}/two.txt`)], folder);
+      return pickerDirectory("C:/vault", [pickerEntry(folder, { folder: true }), pickerEntry(zip)]);
+    }
+    if (command === "classify_file_picker_archives") return args.paths.map((input) => ({ input, encrypted: false }));
+    if (command === "expand_dropped_paths") { accepted = [...args.paths]; return { paths: args.paths, roots: {} }; }
+  });
+  ui.evaluate("filePicker.init(); filePicker.open()"); await settle();
+  pickerButton(ui, folder).handlers.get("click")(); await settle();
+  pickerCheckbox(ui, file).handlers.get("click")();
+  pickerCheckbox(ui, deep).handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 file and 1 folder selected");
+  ui.refs.get("picker-up").handlers.get("click")(); await settle();
+  pickerCheckbox(ui, folder).handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 folder selected", "Selecting a parent replaces its separately selected descendants");
+  pickerCheckbox(ui, zip).handlers.get("click")();
+  pickerButton(ui, folder).handlers.get("click")(); await settle();
+  assert.equal(pickerCheckbox(ui, file).checked, false);
+  assert.equal(pickerCheckbox(ui, file).disabled, true);
+  assert.equal(pickerButton(ui, file).children[2].textContent, "Included with photos");
+  assert.equal(pickerCheckbox(ui, deep).checked, false);
+  assert.equal(pickerCheckbox(ui, deep).disabled, true);
+  assert.equal(pickerButton(ui, deep).disabled, true);
+  assert.equal(pickerButton(ui, deep).children[4].hidden, true);
+  assert.equal(ui.refs.get("picker-select-visible").disabled, true);
+  pickerButton(ui, deep).handlers.get("click")(); await settle();
+  assert.equal(ui.refs.get("picker-path").value, folder, "Disabled folder rows cannot be opened");
+  ui.refs.get("picker-path").value = deep;
+  await ui.refs.get("picker-go").handlers.get("click")();
+  assert.equal(ui.refs.get("picker-path").value, deep);
+  assert.equal(pickerCheckbox(ui, `${deep}/two.txt`).checked, false);
+  assert.equal(pickerCheckbox(ui, `${deep}/two.txt`).disabled, true);
+  ui.refs.get("picker-up").handlers.get("click")(); await settle();
+  ui.refs.get("picker-up").handlers.get("click")(); await settle();
+  pickerCheckbox(ui, folder).handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 file selected");
+  pickerButton(ui, folder).handlers.get("click")(); await settle();
+  assert.equal(pickerCheckbox(ui, file).checked, false);
+  assert.equal(pickerCheckbox(ui, file).disabled, false);
+  assert.equal(pickerCheckbox(ui, deep).checked, false);
+  assert.equal(pickerCheckbox(ui, deep).disabled, false);
+  assert.equal(ui.refs.get("picker-select-visible").disabled, false);
+  await ui.refs.get("picker-accept").handlers.get("click")();
+  assert.deepEqual(accepted, [zip]);
+});
+
+test("Ctrl and Cmd+A select filtered files and folders beyond the viewport without accepting", async () => {
+  for (const modifier of ["ctrlKey", "metaKey"]) {
+    const folder = "C:/vault/match-folder", last = "C:/vault/match-39.txt";
+    const ui = fixture(async (command) => {
+      if (command === "browse_file_picker") return pickerDirectory("C:/vault", [
+        pickerEntry(folder, { folder: true }), pickerEntry("C:/vault/other.txt"),
+        ...Array.from({ length: 40 }, (_, n) => pickerEntry(`C:/vault/match-${n}.txt`)),
+      ]);
+      assert.notEqual(command, "expand_dropped_paths");
+    });
+    ui.evaluate("filePicker.init(); filePicker.open()"); await settle();
+    ui.refs.get("picker-search").value = "match";
+    ui.refs.get("picker-search").handlers.get("input")(); ui.fireFrame();
+    assert.equal(pickerCheckbox(ui, last), undefined);
+    let prevented = false;
+    ui.refs.get("picker-scroll").handlers.get("keydown")({ key: "a", [modifier]: true, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(ui.refs.get("picker-selection").textContent, "40 files and 1 folder selected");
+    assert.equal(pickerCheckbox(ui, folder).checked, true);
+    ui.refs.get("picker-clear").handlers.get("click")();
+    assert.equal(pickerCheckbox(ui, folder).checked, false);
+    assert.equal(ui.refs.get("picker-selection").textContent, "0 items selected");
+    assert.equal(ui.refs.get("picker-dialog").open, true);
+    ui.refs.get("picker-cancel").handlers.get("click")();
+  }
+});
 
 test("bulk picker selection spans the filtered listing, skips blocked entries, and respects the combined limit", async () => {
   let accepted;
-  const entries = [pickerEntry("c:/existing/0.txt"), pickerEntry("C:/vault/folder", { folder: true }),
+  const entries = [pickerEntry("c:/existing/0.txt"), pickerEntry("C:/vault/folder", { folder: true, selectable: false }),
     pickerEntry("C:/vault/blocked.txt", { selectable: false }),
     ...Array.from({ length: 100 }, (_, n) => pickerEntry(`C:/vault/file-${n}.txt`))];
   const ui = fixture(async (command, args) => {
@@ -649,11 +910,11 @@ test("bulk picker selection spans the filtered listing, skips blocked entries, a
   ui.evaluate('state.files=Array.from({length:9998},(_,i)=>`C:/existing/${i}.txt`); filePicker.init(); filePicker.open("files")');
   await settle();
   ui.refs.get("picker-select-visible").handlers.get("click")();
-  assert.equal(ui.refs.get("picker-selection").textContent, "3 files selected");
+  assert.equal(ui.refs.get("picker-selection").textContent, "2 files selected");
   assert.match(ui.refs.get("picker-status").textContent, /limited to 10,000 files in total/);
   await ui.refs.get("picker-accept").handlers.get("click")();
-  assert.equal(accepted.length, 3);
-  assert.equal(accepted.includes("c:/existing/0.txt"), true, "An already added alias does not consume remaining capacity");
+  assert.equal(accepted.length, 2);
+  assert.equal(accepted.includes("c:/existing/0.txt"), false, "Already added aliases are disabled and cannot be bulk selected");
   assert.equal(accepted.includes("C:/vault/blocked.txt"), false);
   assert.equal(accepted.includes("C:/vault/folder"), false);
   ui.context.accepted = accepted;
@@ -675,7 +936,7 @@ test("bulk picker selection spans the filtered listing, skips blocked entries, a
   assert.equal(all.refs.get("picker-selection").textContent, "100 files selected");
   all.evaluate('state.busy=false; filePicker.applyActivity()');
   all.refs.get("picker-clear").handlers.get("click")();
-  assert.equal(all.refs.get("picker-selection").textContent, "0 files selected");
+  assert.equal(all.refs.get("picker-selection").textContent, "0 items selected");
 });
 
 test("Shift picker ranges follow current sort and filter identities while retaining other folders", async () => {
@@ -714,7 +975,7 @@ test("Shift picker ranges follow current sort and filter identities while retain
   pickerButton(ui, first).handlers.get("keydown")({ key: "End", shiftKey: true, preventDefault() {} });
   assert.equal(ui.refs.get("picker-selection").textContent, "3 files selected", "Keyboard ranges skip the disabled entry");
   ui.refs.get("picker-clear").handlers.get("click")();
-  assert.equal(ui.refs.get("picker-selection").textContent, "0 files selected");
+  assert.equal(ui.refs.get("picker-selection").textContent, "0 items selected");
 });
 
 test("picker arrows skip a disabled row and leave it unselected", async () => {
@@ -1286,7 +1547,7 @@ test("file picker selection survives browsing and history, while folders remain 
   ui.refs.get("picker-encrypted-only").handlers.get("change")();
   assert.equal(ui.refs.get("picker-list").children.length, 2);
   pickerButton(ui, "C:/vault/one.fenc").handlers.get("click")();
-  pickerButton(ui, "C:/vault/subfolder").handlers.get("dblclick")();
+  pickerButton(ui, "C:/vault/subfolder").handlers.get("click")();
   await settle();
   pickerButton(ui, "C:/vault/subfolder/two.fenc").handlers.get("click")();
   await ui.refs.get("picker-back").handlers.get("click")();
@@ -1600,15 +1861,15 @@ test("the encrypted filter hides empty folder trees, preserves encrypted descend
   const picking = ui.evaluate('filePicker.open("folder")');
   await settle();
   assert.equal(scans.length, 0, "ordinary browsing defers recursive checks");
-  pickerButton(ui, "C:/vault/empty").handlers.get("click")();
-  assert.equal(ui.refs.get("picker-selection").textContent, "Folder: empty");
+  pickerCheckbox(ui, "C:/vault/empty").handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 folder selected");
   setPickerEncryptedOnly(ui, true);
   await settle();
   assert.equal(pickerButton(ui, "C:/vault/empty"), undefined);
   assert.equal(pickerButton(ui, "C:/vault/link"), undefined);
   assert.ok(pickerButton(ui, "C:/vault/nested"));
   assert.ok(pickerButton(ui, "C:/vault/zip-only"));
-  assert.equal(ui.refs.get("picker-selection").textContent, "Folder: vault");
+  assert.equal(ui.refs.get("picker-selection").textContent, "0 items selected");
   assert.match(pickerButton(ui, "C:/vault/unreadable").children[2].textContent, /Could not fully check/);
   assert.match(pickerButton(ui, "C:/vault/unreadable").title, /Access denied/);
   assert.match(ui.refs.get("picker-status").textContent, /could not be checked/);
@@ -1698,8 +1959,8 @@ test("folder picking expands the chosen folder through the existing bounded sele
   ui.evaluate("filePicker.init()");
   const picking = ui.evaluate('selectFiles(()=>filePicker.open("folder"))');
   await settle();
-  assert.equal(pickerButton(ui, "C:/vault/file.fenc").disabled, true);
-  pickerButton(ui, "C:/vault/subfolder").handlers.get("click")();
+  assert.equal(pickerButton(ui, "C:/vault/file.fenc").disabled, false);
+  pickerCheckbox(ui, "C:/vault/subfolder").handlers.get("click")();
   await ui.refs.get("picker-accept").handlers.get("click")();
   await picking;
   assert.equal(ui.evaluate('state.folderRoots.get("C:/vault/subfolder/one.fenc")'), "C:/vault/subfolder");
@@ -3542,9 +3803,64 @@ test("Ctrl zoom shortcuts change the image instead of the webview page", () => {
   key("0");
   assert.equal(viewer.sent.at(-1).fit, true);
   assert.equal(prevented, 3);
-  const count = viewer.sent.length;
   key("ArrowRight");
-  assert.equal(viewer.sent.length, count);
+  assert.equal(viewer.sent.at(-1).type, "navigate");
+  assert.equal(viewer.sent.at(-1).direction, 1);
+});
+
+test("Ctrl arrows switch files from image and media content without changing playback or editing fields", () => {
+  for (const kind of ["image", "audio", "video", "text"]) {
+    const viewer = viewerFixture(kind);
+    const key = viewer.handlers.get("keydown");
+    for (const [value, direction] of [["ArrowLeft", -1], ["ArrowRight", 1]]) {
+      let prevented = false;
+      key({ key: value, ctrlKey: true, preventDefault() { prevented = true; } });
+      assert.equal(prevented, true);
+      assert.equal(viewer.sent.at(-1).type, "navigate");
+      assert.equal(viewer.sent.at(-1).direction, direction);
+    }
+    const count = viewer.sent.length;
+    key({ key: "ArrowLeft", ctrlKey: true, target: { tagName: "INPUT" }, preventDefault() { assert.fail("Field editing must be preserved"); } });
+    key({ key: "ArrowRight", ctrlKey: true, target: { isContentEditable: true }, preventDefault() { assert.fail("Field editing must be preserved"); } });
+    assert.equal(viewer.sent.length, count);
+  }
+});
+
+test("preview header separates PDF page arrows from file shortcuts and advertises the file keys", async () => {
+  const ui = fixture();
+  await ui.evaluate("initPrivatePreview({inline:true})");
+  ui.context.fileSwitches = [];
+  ui.context.pageControls = [];
+  ui.evaluate('previewWindow.closed=false; previewWindow.kind="pdf"; navigatePrivatePreview=(direction)=>fileSwitches.push(direction); sendPrivatePdfControl=(action, detail)=>pageControls.push({action,...detail})');
+  const key = ui.documentHandlers.get("keydown");
+  key({ key: "ArrowRight", preventDefault() {} });
+  assert.equal(ui.context.pageControls.at(-1).action, "page");
+  assert.equal(ui.context.pageControls.at(-1).direction, 1);
+  assert.equal(ui.context.fileSwitches.length, 0);
+  key({ key: "ArrowLeft", ctrlKey: true, preventDefault() {} });
+  assert.deepEqual(ui.context.fileSwitches, [-1]);
+  assert.equal(ui.context.pageControls.length, 1);
+  key({ key: "ArrowRight", ctrlKey: true, target: { tagName: "INPUT" }, preventDefault() { assert.fail("Field editing must be preserved"); } });
+  assert.equal(ui.context.fileSwitches.length, 1);
+  assert.match(ui.refs.get("preview-next-image").title, /Ctrl\+Right/);
+  assert.equal(ui.refs.get("preview-next-image").attributes.get("aria-keyshortcuts"), "Control+ArrowRight");
+});
+
+test("hidden retained media pauses without losing playback position or automatically resuming", () => {
+  for (const kind of ["audio", "video"]) {
+    const viewer = viewerFixture(kind);
+    viewer.media.currentTime = 42;
+    viewer.media.paused = false;
+    const message = { data: { channel: "fileencrypt-preview", type: "visibility", visible: false } };
+    viewer.handlers.get("message")({ ...message, source: {} });
+    assert.equal(viewer.media.paused, false);
+    viewer.handlers.get("message")({ ...message, source: viewer.parent });
+    assert.equal(viewer.media.paused, true);
+    assert.equal(viewer.media.currentTime, 42);
+    viewer.handlers.get("message")({ source: viewer.parent, data: { ...message.data, visible: true } });
+    assert.equal(viewer.media.paused, true);
+    assert.equal(viewer.media.currentTime, 42);
+  }
 });
 
 test("viewer forwards Escape and media errors, and rejects zoom messages from other windows", () => {
@@ -4037,7 +4353,7 @@ test("single click selects without reading plaintext and double click opens the 
   ui.evaluate("resetSandbox()");
 });
 
-test("the preview X restores explorer state and discards the frame without closing FileEncrypt", async () => {
+test("the preview X restores explorer state and retains the loaded frame without closing FileEncrypt", async () => {
   const { ui, calls } = await recoveryFixture(false);
   await ui.refs.get("preview-close").handlers.get("click")();
   ui.evaluate('sandbox.sort="name-desc"; sandbox.query="second"; $("sandbox-search").value="second"; renderSandboxExplorer()');
@@ -4064,10 +4380,128 @@ test("the preview X restores explorer state and discards the frame without closi
   assert.equal(ui.refs.get("sandbox-file-scroll").scrollTop, 175);
   assert.equal(ui.refs.get("sandbox-file-scroll").scrollLeft, 9);
   assert.equal(ui.context.document.activeElement, selected);
-  assert.equal(frame.srcdoc, "");
-  assert.equal(ui.refs.get("preview-content").children.length, 0);
-  assert.ok(calls.some(({ command }) => command === "close_sandbox_preview"));
+  assert.notEqual(frame.srcdoc, "");
+  assert.equal(ui.refs.get("preview-content").children[0], frame);
+  assert.equal(ui.evaluate("previewWindow.retained"), true);
+  assert.equal(frame.contentWindow.messages.at(-1).type, "visibility");
+  assert.equal(frame.contentWindow.messages.at(-1).visible, false);
+  assert.ok(!calls.some(({ command }) => command === "close_sandbox_preview"));
   assert.ok(!calls.some(({ command }) => command === "open_sandbox_preview"));
+  ui.evaluate("resetSandbox()");
+});
+
+test("reopening the retained file refreshes navigation without rereading or replacing the frame", async () => {
+  const { ui, calls } = await recoveryFixture(false);
+  const frame = ui.refs.get("preview-content").children[0];
+  const reads = calls.filter(({ command }) => command === "read_sandbox_preview").length;
+  await ui.refs.get("preview-close").handlers.get("click")();
+  ui.evaluate('sandbox.sort="name-desc"; renderSandboxExplorer()');
+  await ui.evaluate("viewSandboxFile(sandbox.items[1])");
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, true);
+  assert.equal(ui.refs.get("preview-content").children[0], frame);
+  assert.equal(calls.filter(({ command }) => command === "read_sandbox_preview").length, reads);
+  assert.equal(calls.filter(({ command }) => command === "open_inline_sandbox_preview").length, 2);
+  assert.equal(JSON.stringify(calls.filter(({ command }) => command === "open_inline_sandbox_preview").at(-1).args.navigationIds), "[1,0]");
+  assert.equal(frame.contentWindow.messages.at(-1).visible, true);
+  assert.equal(ui.evaluate("previewWindow.retained"), false);
+  await ui.refs.get("preview-close").handlers.get("click")();
+  await ui.evaluate("viewSandboxFile(sandbox.items[0])");
+  assert.equal(frame.srcdoc, "");
+  const replacement = ui.refs.get("preview-content").children[0];
+  assert.notEqual(replacement, frame);
+  assert.equal(calls.filter(({ command }) => command === "read_sandbox_preview").length, reads + 1);
+  await ui.refs.get("preview-close").handlers.get("click")();
+  await ui.evaluate("viewSandboxFile(sandbox.items[1])");
+  assert.equal(replacement.srcdoc, "");
+  assert.notEqual(ui.refs.get("preview-content").children[0], frame);
+  assert.equal(calls.filter(({ command }) => command === "read_sandbox_preview").length, reads + 2);
+  ui.evaluate("resetSandbox()");
+});
+
+test("retained PDF reopens on the same page and zoom without loading its document again", async () => {
+  let reads = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "open_inline_sandbox_preview") return { sessionId: args.sessionId, item: { id: 0, name: "report.pdf", kind: "pdf" } };
+    if (command === "read_sandbox_preview") { reads++; return { kind: "pdf", mime: "application/pdf", data: "JVBERi0xLjc=" }; }
+  });
+  ui.context.AbortController = AbortController;
+  ui.context.fetch = async () => ({ ok: true, async json() { return { script: "", hash: ui.evaluate("SANDBOX_PDF_SCRIPT_HASH") }; } });
+  ui.evaluate('sandbox.sessionId="1"; sandbox.items=[{id:0,name:"report.pdf",kind:"pdf"}]; indexSandboxFiles(); renderSandboxExplorer()');
+  await ui.evaluate("viewSandboxFile(sandbox.items[0])");
+  const frame = ui.refs.get("preview-content").children[0];
+  ui.evaluate('receivePrivatePdfState({page:7,pages:17,scale:1.5,mode:"custom"})');
+  await ui.refs.get("preview-close").handlers.get("click")();
+  await ui.evaluate("viewSandboxFile(sandbox.items[0])");
+  assert.equal(reads, 1);
+  assert.equal(ui.refs.get("preview-content").children[0], frame);
+  assert.equal(ui.refs.get("preview-pdf-page").value, "7");
+  assert.equal(ui.refs.get("preview-pdf-zoom-custom").textContent, "150%");
+  ui.evaluate("resetSandbox()");
+  assert.equal(frame.srcdoc, "");
+});
+
+test("key loss discards a retained hidden preview without reopening the dismissed file", async () => {
+  const { ui, change } = await recoveryFixture(false);
+  const frame = ui.refs.get("preview-content").children[0];
+  await ui.refs.get("preview-close").handlers.get("click")();
+  change({ ...disconnectedKeyStatus, keyRevision: 2 });
+  assert.equal(frame.srcdoc, "");
+  assert.equal(ui.evaluate("previewWindow.retained"), false);
+  assert.equal(ui.refs.get("preview-content").children.length, 0);
+  change({ ...savedKeyStatus, keyRevision: 3 });
+  await settle();
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, false);
+  ui.evaluate("resetSandbox()");
+});
+
+test("reopening still requires fresh backend access and a refusal discards the retained frame", async () => {
+  let authorized = true;
+  const ui = fixture(async (command, args) => {
+    if (command === "open_inline_sandbox_preview") {
+      if (!authorized) throw new Error("Sandbox locked. Key file unavailable.");
+      return { sessionId: args.sessionId, item: { id: 0, name: "notes.txt", kind: "text" } };
+    }
+    if (command === "read_sandbox_preview") return textPreview();
+  });
+  ui.evaluate('sandbox.sessionId="1"; sandbox.items=[{id:0,name:"notes.txt",kind:"text"}]; indexSandboxFiles(); renderSandboxExplorer()');
+  await ui.evaluate("viewSandboxFile(sandbox.items[0])");
+  const frame = ui.refs.get("preview-content").children[0];
+  await ui.refs.get("preview-close").handlers.get("click")();
+  authorized = false;
+  await ui.evaluate("viewSandboxFile(sandbox.items[0])");
+  assert.equal(frame.srcdoc, "");
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, false);
+  assert.equal(ui.evaluate("previewWindow.retained"), false);
+  assert.equal(ui.evaluate("sandbox.sessionId"), null);
+});
+
+test("a retained preview remains monitored and is discarded when its access check fails", async () => {
+  let available = true;
+  const ui = fixture(async (command, args) => {
+    if (command === "open_inline_sandbox_preview") return { sessionId: args.sessionId, item: { id: 0, name: "notes.txt", kind: "text" } };
+    if (command === "read_sandbox_preview") return textPreview();
+    if (command === "check_sandbox_preview" && !available) throw new Error("Sandbox locked.");
+  });
+  ui.evaluate('sandbox.sessionId="1"; sandbox.items=[{id:0,name:"notes.txt",kind:"text"}]; indexSandboxFiles(); renderSandboxExplorer()');
+  await ui.evaluate("viewSandboxFile(sandbox.items[0])");
+  const frame = ui.refs.get("preview-content").children[0];
+  await ui.refs.get("preview-close").handlers.get("click")();
+  available = false;
+  await ui.fireDelay(500);
+  assert.equal(frame.srcdoc, "");
+  assert.equal(ui.evaluate("previewWindow.retained"), false);
+  assert.equal(ui.evaluate("sandbox.sessionId"), null);
+});
+
+test("a hidden frame reporting a decode error is discarded instead of reused", async () => {
+  const { ui } = await recoveryFixture(false);
+  const frame = ui.refs.get("preview-content").children[0];
+  await ui.refs.get("preview-close").handlers.get("click")();
+  ui.context.hiddenFrame = frame;
+  ui.evaluate('handlePrivatePreviewMessage({source:hiddenFrame.contentWindow,origin:"null",data:{channel:"fileencrypt-preview",type:"error",kind:"text"}})');
+  assert.equal(frame.srcdoc, "");
+  assert.equal(ui.evaluate("previewWindow.retained"), false);
+  assert.equal(ui.refs.get("sandbox-inline-preview").open, false);
   ui.evaluate("resetSandbox()");
 });
 

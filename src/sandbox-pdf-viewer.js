@@ -6,7 +6,7 @@ async function startSandboxPdf(pdfjs, binaries) {
   const send = (type, detail = {}) => parent.postMessage({ channel, type, kind: "pdf", ...detail }, "*");
   const $ = (id) => document.getElementById(id);
   const stage = $("pdf-stage"), paper = $("pdf-paper"), state = $("pdf-state");
-  let disposed = false, announced = false, pdf = null, task = null;
+  let disposed = false, suspended = false, announced = false, pdf = null, task = null;
   let pageNumber = 1, rotation = 0, scale = 1, zoomMode = "page", generation = 0, renderTask = null;
   let queue = Promise.resolve(), resizeTimer;
   const announce = () => { if (!announced && !disposed) { announced = true; send("ready"); } };
@@ -20,7 +20,7 @@ async function startSandboxPdf(pdfjs, binaries) {
     send("pdf-state", { page: pageNumber, pages: pdf?.numPages || 0, scale, mode: zoomMode });
   }
   function render(resetScroll = false) {
-    if (!pdf || disposed) return;
+    if (!pdf || disposed || suspended || !stage.clientWidth || !stage.clientHeight) return;
     const current = ++generation;
     renderTask?.cancel();
     queue = queue.catch(() => {}).then(async () => {
@@ -97,6 +97,11 @@ async function startSandboxPdf(pdfjs, binaries) {
   document.addEventListener("keydown", (event) => {
     const field = ["INPUT", "SELECT", "TEXTAREA"].includes(event.target?.tagName);
     if (event.key === "Escape") { event.preventDefault(); send("close"); return; }
+    if (!field && !event.target?.isContentEditable && event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+      event.preventDefault();
+      send("navigate", { direction: event.key === "ArrowRight" ? 1 : -1 });
+      return;
+    }
     if (field || event.altKey || ((event.ctrlKey || event.metaKey) && !["+", "=", "-", "0"].includes(event.key))) return;
     if (["ArrowLeft", "PageUp"].includes(event.key)) { event.preventDefault(); navigate(pageNumber - 1); }
     else if (["ArrowRight", "PageDown"].includes(event.key)) { event.preventDefault(); navigate(pageNumber + 1); }
@@ -114,6 +119,11 @@ async function startSandboxPdf(pdfjs, binaries) {
   window.addEventListener("message", (event) => {
     if (event.source !== parent || event.data?.channel !== channel) return;
     const data = event.data;
+    if (data.type === "visibility" && typeof data.visible === "boolean") {
+      suspended = !data.visible;
+      clearTimeout(resizeTimer);
+      if (!suspended) render();
+    }
     if (data.type === "pdf-control" && pdf) {
       if (data.action === "page") {
         if (data.direction === -1 || data.direction === 1) navigate(pageNumber + data.direction);
@@ -132,7 +142,7 @@ async function startSandboxPdf(pdfjs, binaries) {
   document.addEventListener("contextmenu", (event) => event.preventDefault());
   const observer = new ResizeObserver(() => {
     clearTimeout(resizeTimer);
-    if (zoomMode !== "custom") resizeTimer = setTimeout(() => render(), 100);
+    if (!suspended && zoomMode !== "custom") resizeTimer = setTimeout(() => render(), 100);
   });
   observer.observe(stage);
   window.addEventListener("pagehide", () => {

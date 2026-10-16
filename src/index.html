@@ -81,23 +81,22 @@
               </div>
               <div class="row">
                 <button type="button" class="text-button" id="clear-files" disabled>Clear list</button>
-                <button type="button" id="add-files"><svg class="button-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg> Add files</button>
-                <button type="button" id="add-folder"><svg class="button-icon" aria-hidden="true"><use href="explorer-icons.svg#folder" /></svg> Add folder</button>
+                <button type="button" id="add-files" aria-haspopup="dialog" aria-controls="picker-dialog"><svg class="button-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg> Add files or folders</button>
               </div>
             </div>
             <div class="files-body">
               <div class="file-workspace">
               <div id="selection-area" class="selection-area">
-                <div id="file-empty" class="empty" role="button" tabindex="0" aria-label="Choose files or drop files here">
+                <div id="file-empty" class="empty" role="button" tabindex="0" aria-label="Choose files or folders, or drop them here">
                   <div class="empty-icon">
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
                       <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M12 17v-5m-3 2 3-3 3 3" />
                     </svg>
                   </div>
                   <div class="empty-copy">
-                    <p>Drop your files here</p>
-                    <span>or click to browse files</span>
-                    <small>Use Add folder to include its subfolders.</small>
+                    <p>Drop your files or folders here</p>
+                    <span>or click to browse</span>
+                    <small>ZIPs are files. Folders include their files and subfolders.</small>
                   </div>
                 </div>
                 <ul id="file-list" class="file-list" aria-label="Selected files"></ul>
@@ -189,7 +188,7 @@
       </main>
       <dialog id="picker-dialog" class="key-dialog sandbox-dialog picker-dialog" aria-labelledby="picker-heading" aria-describedby="picker-description">
         <header class="explorer-titlebar">
-          <div class="explorer-title"><span class="explorer-app-icon" aria-hidden="true"><svg><use href="explorer-icons.svg#folder" /></svg></span><div><h2 id="picker-heading">Choose files</h2><p id="picker-description">Choose files by their original names</p></div></div>
+          <div class="explorer-title"><span class="explorer-app-icon" aria-hidden="true"><svg><use href="explorer-icons.svg#folder" /></svg></span><div><h2 id="picker-heading">Choose files or folders</h2><p id="picker-description">Check items to include them. Click a folder name to browse.</p></div></div>
           <button type="button" id="picker-close" class="explorer-icon-button explorer-close" aria-label="Close file picker"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button>
         </header>
         <div class="explorer-toolbar">
@@ -208,13 +207,13 @@
             <div class="explorer-key-card"><span class="explorer-key-indicator"><svg aria-hidden="true"><use href="explorer-icons.svg#lock" /></svg><strong id="picker-key-state">Names locked</strong></span><p>The loaded key reveals original names. Files stay encrypted on disk.</p></div>
           </aside>
           <section class="sandbox-files" aria-labelledby="picker-location-name">
-            <div class="explorer-content-head"><div class="explorer-location"><h3 id="picker-location-name">Choose files</h3><p>Click to select. Double-click a folder to browse.</p></div><div class="explorer-view-switch" role="group" aria-label="File view"><button type="button" id="picker-grid" class="explorer-icon-button" aria-label="Grid view" title="Grid view"><svg aria-hidden="true"><use href="explorer-icons.svg#grid" /></svg></button><button type="button" id="picker-details" class="explorer-icon-button" aria-label="Details view" title="Details view"><svg aria-hidden="true"><use href="explorer-icons.svg#list" /></svg></button></div></div>
+            <div class="explorer-content-head"><div class="explorer-location"><h3 id="picker-location-name">Choose files or folders</h3><p>Check to select · Shift-click for a range · Ctrl/Cmd+A selects visible items</p></div><div class="explorer-view-switch" role="group" aria-label="File view"><button type="button" id="picker-grid" class="explorer-icon-button" aria-label="Grid view" title="Grid view"><svg aria-hidden="true"><use href="explorer-icons.svg#grid" /></svg></button><button type="button" id="picker-details" class="explorer-icon-button" aria-label="Details view" title="Details view"><svg aria-hidden="true"><use href="explorer-icons.svg#list" /></svg></button></div></div>
             <div class="explorer-commandbar"><span id="picker-item-count">0 items</span><label class="check picker-filter"><input id="picker-encrypted-only" type="checkbox" />Encrypted files only</label><label class="explorer-sort">Sort by <select id="picker-sort" aria-label="Sort files"><option value="name">Name A–Z</option><option value="name-desc">Name Z–A</option><option value="type">File type</option></select></label></div>
             <div id="picker-list-heading" class="explorer-list-heading"><span>Name</span><span>Type</span></div>
             <div id="picker-scroll" class="explorer-file-scroll" tabindex="-1"><ul id="picker-list" class="explorer-details" aria-label="Files and folders"></ul><div id="picker-empty" class="explorer-empty" hidden><h4>No files to show</h4><p id="picker-empty-message">Choose another folder.</p></div></div>
           </section>
         </div>
-        <div class="picker-selection"><span id="picker-selection">0 files selected</span><button type="button" id="picker-select-visible" class="text-button" title="Select selectable files in this folder matching the current filter">Select visible</button><button type="button" id="picker-clear" class="text-button">Clear selected</button><button type="button" id="picker-system" class="text-button">System picker</button><button type="button" id="picker-cancel">Cancel</button><button type="button" id="picker-accept" class="primary">Add files</button></div>
+        <div class="picker-selection"><span id="picker-selection">0 items selected</span><button type="button" id="picker-select-visible" class="text-button" title="Select files and folders in this folder matching the current filter">Select visible</button><button type="button" id="picker-clear" class="text-button">Clear selected</button><button type="button" id="picker-system" class="text-button" title="Choose files, including ZIPs, using the system file picker">System file picker</button><button type="button" id="picker-cancel">Cancel</button><button type="button" id="picker-accept" class="primary">Add selection</button></div>
         <footer class="explorer-statusbar"><span id="picker-index-spinner" class="picker-index-spinner" aria-hidden="true" hidden></span><p id="picker-status" class="sandbox-status" role="status" aria-live="polite"></p></footer>
       </dialog>
       <dialog id="sandbox-dialog" class="key-dialog sandbox-dialog" aria-labelledby="sandbox-heading" aria-describedby="sandbox-description">
@@ -297,29 +296,31 @@
       <dialog id="sandbox-inline-preview" class="key-dialog private-preview inline-private-preview" aria-label="Private file preview">
         <div class="preview-header">
           <span id="preview-image-name" class="preview-image-name"></span>
-          <div id="preview-navigation" class="preview-image-navigation" role="group" aria-label="File navigation">
-            <button id="preview-previous-image" type="button" aria-label="Previous file" title="Previous file">&#x2039;</button>
-            <span id="preview-image-position"></span>
-            <button id="preview-next-image" type="button" aria-label="Next file" title="Next file">&#x203a;</button>
-          </div>
           <div id="preview-image-toolbar" class="preview-image-zoom" role="group" aria-label="Image zoom" hidden>
-            <button id="preview-zoom-out" type="button" aria-label="Zoom out" title="Zoom out (-)">&#x2212;</button>
+            <button id="preview-zoom-out" type="button" aria-label="Zoom out" title="Zoom out (-)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 12h12" /></svg></button>
             <select id="preview-image-zoom" aria-label="Image zoom" title="Pinch to zoom; scroll to pan"></select>
-            <button id="preview-zoom-in" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
+            <button id="preview-zoom-in" type="button" aria-label="Zoom in" title="Zoom in (+)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 12h12M12 6v12" /></svg></button>
           </div>
           <div id="preview-pdf-toolbar" class="preview-pdf-toolbar" role="group" aria-label="PDF controls" hidden>
             <div class="preview-pdf-pages" role="group" aria-label="PDF page navigation">
-              <button id="preview-pdf-previous" type="button" aria-label="Previous PDF page" title="Previous PDF page (Left arrow)" disabled>&#x2039;</button>
+              <button id="preview-pdf-previous" type="button" aria-label="Previous PDF page" title="Previous PDF page (Left arrow)" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m14 7-5 5 5 5" /></svg></button>
+              <label for="preview-pdf-page" class="preview-pdf-label">Page</label>
               <input id="preview-pdf-page" type="number" min="1" max="1" step="1" value="1" aria-label="PDF page number" disabled>
               <span id="preview-pdf-total" aria-label="Total PDF pages">/ &#8212;</span>
-              <button id="preview-pdf-next" type="button" aria-label="Next PDF page" title="Next PDF page (Right arrow)" disabled>&#x203a;</button>
+              <button id="preview-pdf-next" type="button" aria-label="Next PDF page" title="Next PDF page (Right arrow)" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 7 5 5-5 5" /></svg></button>
             </div>
-            <div class="preview-pdf-zoom" role="group" aria-label="PDF zoom and rotation">
-              <button id="preview-pdf-zoom-out" type="button" aria-label="Zoom out PDF" title="Zoom out (-)" disabled>&#x2212;</button>
+            <div class="preview-pdf-zoom" role="group" aria-label="PDF zoom">
+              <button id="preview-pdf-zoom-out" type="button" aria-label="Zoom out PDF" title="Zoom out (-)" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 12h12" /></svg></button>
               <select id="preview-pdf-zoom" aria-label="PDF zoom" disabled><option value="page">Fit page</option><option value="width">Fit width</option><option value="0.25">25%</option><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option><option value="3">300%</option><option value="4">400%</option><option id="preview-pdf-zoom-custom" value="custom" hidden>100%</option></select>
-              <button id="preview-pdf-zoom-in" type="button" aria-label="Zoom in PDF" title="Zoom in (+)" disabled>+</button>
-              <button id="preview-pdf-rotate" type="button" aria-label="Rotate PDF clockwise" title="Rotate clockwise (R)" disabled><svg aria-hidden="true"><use href="explorer-icons.svg#refresh" /></svg></button>
+              <button id="preview-pdf-zoom-in" type="button" aria-label="Zoom in PDF" title="Zoom in (+)" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 12h12M12 6v12" /></svg></button>
             </div>
+            <button id="preview-pdf-rotate" type="button" aria-label="Rotate PDF clockwise" title="Rotate clockwise (R)" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-2.3 7.7M20 4v6h-6" /></svg></button>
+          </div>
+          <div id="preview-navigation" class="preview-image-navigation" role="group" aria-label="Switch files">
+            <span class="preview-file-label">Files</span>
+            <button id="preview-previous-image" type="button" aria-label="Previous file" title="Previous file"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M16 15H8m3-3-3 3 3 3" /></svg></button>
+            <span id="preview-image-position"></span>
+            <button id="preview-next-image" type="button" aria-label="Next file" title="Next file"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M8 15h8m-3-3 3 3-3 3" /></svg></button>
           </div>
           <button id="preview-close" type="button" class="dialog-close" aria-label="Close preview" title="Close preview (Escape)"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button>
         </div>

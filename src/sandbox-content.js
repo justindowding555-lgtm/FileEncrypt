@@ -275,7 +275,7 @@ function sandboxPdfBody(encoded, name) {
       <form id="pdf-password-form" class="pdf-password-form" hidden><h2>This PDF is protected</h2><p id="pdf-password-error" role="status"></p><label for="pdf-password">Document password</label><input id="pdf-password" type="password" autocomplete="off" aria-describedby="pdf-password-error" required><button id="pdf-unlock" class="pdf-unlock" type="submit">Unlock PDF</button></form>
     </div>
     <p class="video-sr" id="pdf-state" role="status" aria-live="polite">Opening PDF...</p>
-    <p class="video-sr" id="pdf-help">Use the preview header to change pages, zoom, fit the page or width, and rotate. Left and right arrows or Page Up and Page Down change pages. Home and End go to the first and last page. Plus and minus zoom. Zero fits the page. R rotates. Escape closes the preview.</p><p id="pdf-text" class="video-sr"></p>
+    <p class="video-sr" id="pdf-help">Use the preview header to change pages, zoom, fit the page or width, and rotate. Left and right arrows or Page Up and Page Down change pages. Control plus left and right arrows switch files. Home and End go to the first and last page. Plus and minus zoom. Zero fits the page. R rotates. Escape closes the preview.</p><p id="pdf-text" class="video-sr"></p>
     <div id="pdf-data" hidden>${encoded}</div>
   </main>`;
 }
