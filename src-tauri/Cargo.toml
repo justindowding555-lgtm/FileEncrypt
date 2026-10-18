@@ -35,7 +35,8 @@ thiserror = "2"
 crc32fast = "1.5.2"
 flate2 = "1.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
-tauri-plugin-updater = "2.14"
+# Updates use signed NSIS executables; archive installer support is unused.
+tauri-plugin-updater = { version = "2.14", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
 tokio = { version = "1", features = ["time", "macros"] }
 
