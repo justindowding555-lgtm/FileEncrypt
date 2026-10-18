@@ -4,8 +4,16 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$previousPath = $env:PATH
 Push-Location $projectRoot
 try {
+    if (-not (Get-Command cargo-audit -ErrorAction SilentlyContinue)) {
+        $auditDirectory = Join-Path $projectRoot '.audit-tools/bin'
+        if (-not (Test-Path -LiteralPath (Join-Path $auditDirectory 'cargo-audit.exe') -PathType Leaf)) {
+            throw 'Install cargo-audit before releasing: .\scripts\with-msvc.ps1 cargo install cargo-audit --version 0.22.2 --locked'
+        }
+        $env:PATH = "$auditDirectory;$env:PATH"
+    }
     $branch = git branch --show-current
     if ($LASTEXITCODE -ne 0 -or $branch -ne 'main') { throw 'Run the release command from the main branch.' }
     $version = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
@@ -21,5 +29,6 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not push the release source to GitHub.' }
     & (Join-Path $PSScriptRoot 'publish-release.ps1') -NotesPath $notesPath -Publish:$Publish
 } finally {
+    $env:PATH = $previousPath
     Pop-Location
 }
