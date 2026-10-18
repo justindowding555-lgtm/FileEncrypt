@@ -1,7 +1,51 @@
+// The backend survives frontend reloads. Seed request ordering across reloads,
+// leaving room for same-millisecond requests within JavaScript's safe integers.
 const previewWindow = { generation: 0, sessionId: null, timer: null, closed: false, loading: false, frame: null, decoded: null, info: null, kind: null, scale: null, controlSize: 1, pdfPhase: null, pdfState: null,
-  inline: false, initialized: false, retained: false, onClose: null, onNavigate: null, closing: null };
+  inline: false, initialized: false, retained: false, pinchEnabled: false, pinchRequest: Date.now() * 1000, onClose: null, onNavigate: null, closing: null };
 const previewElement = (id) => document.getElementById(id);
 const previewInvoke = (command, args) => window.__TAURI__.core.invoke(command, args);
+const previewFullscreen = { task: Promise.resolve(), active: false, previous: false, native: null };
+
+function updatePrivateVideoFullscreen(active, error = false) {
+  const visible = active && !previewWindow.closed && previewWindow.kind === "video" && Boolean(previewWindow.frame);
+  previewElement("preview-content").classList.toggle("is-video-fullscreen", visible);
+  if (previewWindow.kind === "video") {
+    previewWindow.frame?.contentWindow?.postMessage({ channel: "fileencrypt-preview", type: "fullscreen", value: visible, error }, "*");
+  }
+}
+
+function setPrivateVideoFullscreen(active) {
+  const frame = previewWindow.frame;
+  const generation = previewWindow.generation;
+  // Serialize native changes so a late enter cannot win over Escape or closing.
+  previewFullscreen.task = previewFullscreen.task.then(async () => {
+    if (active && (previewWindow.closed || previewWindow.kind !== "video" || previewWindow.frame !== frame || previewWindow.generation !== generation)) return;
+    if (active !== previewFullscreen.active) {
+      if (active) {
+        const native = window.__TAURI__?.window?.getCurrentWindow?.();
+        if (!native?.setFullscreen) throw new Error("Native fullscreen is unavailable.");
+        const previous = await native.isFullscreen();
+        if (previewWindow.closed || previewWindow.frame !== frame || previewWindow.generation !== generation) return;
+        await native.setFullscreen(true);
+        previewFullscreen.native = native;
+        previewFullscreen.previous = previous;
+        previewFullscreen.active = true;
+        if (previewWindow.closed || previewWindow.frame !== frame || previewWindow.generation !== generation) {
+          await native.setFullscreen(previous);
+          previewFullscreen.active = false;
+          previewFullscreen.native = null;
+          return;
+        }
+      } else {
+        await previewFullscreen.native.setFullscreen(previewFullscreen.previous);
+        previewFullscreen.active = false;
+        previewFullscreen.native = null;
+      }
+    }
+    updatePrivateVideoFullscreen(previewFullscreen.active);
+  }).catch(() => updatePrivateVideoFullscreen(previewFullscreen.active, true));
+  return previewFullscreen.task;
+}
 
 function setPrivatePreviewMessage(state, title, detail = "") {
   const message = previewElement("preview-message");
@@ -23,6 +67,8 @@ function previewDeadline(promise) {
 }
 
 function clearPrivatePreview(keepNavigation = false) {
+  void setPrivateVideoFullscreen(false);
+  updatePrivateVideoFullscreen(false);
   previewWindow.retained = false;
   window.getSelection?.()?.removeAllRanges();
   previewWindow.generation++;
@@ -38,6 +84,8 @@ function clearPrivatePreview(keepNavigation = false) {
   previewWindow.scale = null;
   previewWindow.pdfPhase = null;
   previewWindow.pdfState = null;
+  previewElement("preview-video-help").open = false;
+  previewElement("preview-video-help").hidden = true;
   updatePrivatePdfControls();
   previewElement("preview-content").replaceChildren();
   previewElement("preview-content").hidden = true;
@@ -55,15 +103,31 @@ function clearPrivatePreview(keepNavigation = false) {
     previewElement("preview-next-image").disabled = true;
   }
   document.title = previewWindow.inline ? "FileEncrypt" : "Private preview - FileEncrypt";
+  syncInlineImagePinch();
+}
+
+function syncInlineImagePinch() {
+  // Gate the native fallback without changing WebView2 settings: those only
+  // take effect after navigation. Loading, hidden and failed previews cannot zoom.
+  if (!previewWindow.inline) return;
+  const enabled = Boolean(!previewWindow.closed && !previewWindow.loading && previewWindow.frame
+    && previewElement("preview-message").hidden && previewWindow.kind === "image");
+  if (previewWindow.pinchEnabled === enabled) return;
+  previewWindow.pinchEnabled = enabled;
+  const request = ++previewWindow.pinchRequest;
+  void window.__TAURI__.core.invoke("set_inline_image_pinch", { enabled, request }).catch(() => {});
 }
 
 function closePrivatePreview(locked = false) {
   if (previewWindow.closed && !(locked && previewWindow.retained)) return;
+  void setPrivateVideoFullscreen(false);
+  updatePrivateVideoFullscreen(false);
   const retain = !locked && previewWindow.inline && !previewWindow.loading && !previewWindow.decoded
     && previewWindow.frame && previewElement("preview-message").hidden
     && (previewWindow.kind !== "pdf" || previewWindow.pdfState?.pages > 0);
   previewWindow.closed = true;
   previewWindow.loading = false;
+  syncInlineImagePinch();
   if (retain) {
     previewWindow.retained = true;
     previewWindow.frame.contentWindow.postMessage({ channel: "fileencrypt-preview", type: "visibility", visible: false }, "*");
@@ -87,6 +151,7 @@ function discardInlinePrivatePreview() {
   previewWindow.loading = false;
   previewWindow.sessionId = null;
   clearPrivatePreview();
+  syncInlineImagePinch();
 }
 
 async function openInlinePrivatePreview(info, callbacks) {
@@ -130,6 +195,9 @@ function updatePrivatePreviewToolbar(info, kind = info.item.kind) {
   const navigation = info.navigation || {};
   previewElement("preview-image-toolbar").hidden = kind !== "image";
   previewElement("preview-pdf-toolbar").hidden = kind !== "pdf";
+  const videoHelp = previewElement("preview-video-help");
+  videoHelp.hidden = kind !== "video";
+  if (kind !== "video") videoHelp.open = false;
   updatePrivatePdfControls();
   previewElement("preview-navigation").hidden = !previewWindow.inline && kind !== "image";
   previewElement("preview-previous-image").disabled = previewWindow.loading || !navigation.previous;
@@ -137,6 +205,7 @@ function updatePrivatePreviewToolbar(info, kind = info.item.kind) {
   previewElement("preview-image-position").textContent = navigation.total ? `${navigation.index} / ${navigation.total}` : "";
   previewElement("preview-image-name").textContent = info.item.name.split(/[\\/]/).pop();
   previewElement("preview-image-zoom").disabled = previewWindow.loading;
+  syncInlineImagePinch();
   previewElement("preview-zoom-in").disabled = previewWindow.loading || previewWindow.scale >= 4;
   previewElement("preview-zoom-out").disabled = previewWindow.loading || (previewWindow.scale !== null && previewWindow.scale <= 0.05);
 }
@@ -145,6 +214,34 @@ function sendPrivatePreviewZoom(detail) {
   if (previewWindow.closed || previewWindow.loading || previewWindow.kind !== "image") return;
   previewWindow.frame?.contentWindow?.postMessage({ channel: "fileencrypt-preview", type: "zoom", ...detail }, "*");
 }
+
+function zoomSandboxImageBy(factor) {
+  if (!Number.isFinite(factor) || factor <= 0) return;
+  // The frame owns the current scale. Relative commands cannot overwrite a
+  // newer wheel update while its zoom report is still crossing the frame boundary.
+  sendPrivatePreviewZoom({ factor });
+}
+
+function applySandboxImagePinch(factor) {
+  if (previewWindow.closed || previewWindow.loading || previewWindow.kind !== "image") return;
+  if (!Number.isFinite(factor) || factor < 0.2 || factor > 5 || Math.abs(factor - 1) < 0.001) return;
+  zoomSandboxImageBy(factor);
+}
+
+// Register before the first preview opens so enabling WebView2's input support
+// cannot enable browser zoom elsewhere in the app. Frame events stay isolated.
+window.addEventListener("wheel", (event) => {
+  if (!event.ctrlKey) return;
+  event.preventDefault();
+  if (previewWindow.closed || previewWindow.loading || !previewWindow.frame) return;
+  if (previewWindow.kind === "pdf") sendPrivatePdfControl("zoom", { direction: event.deltaY > 0 ? -1 : 1 });
+  else if (previewWindow.kind === "image") {
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 800 : 1;
+    const delta = Math.max(-100, Math.min(100, event.deltaY * unit));
+    zoomSandboxImageBy(Math.exp(-delta * 0.01));
+  }
+  else resizePrivatePreview(Math.max(1, Math.min(2, previewWindow.controlSize + (event.deltaY > 0 ? -0.25 : 0.25))));
+}, { capture: true, passive: false });
 
 function updatePrivatePdfControls() {
   const state = previewWindow.pdfState;
@@ -283,8 +380,11 @@ function handlePrivatePreviewMessage(event) {
     if (previewWindow.decoded) previewWindow.decoded.reject(new Error(message));
     else void showPrivatePreviewError(message);
   } else if (data.type === "close") closePrivatePreview();
+  else if (data.type === "fullscreen" && previewWindow.kind === "video" && typeof data.value === "boolean") void setPrivateVideoFullscreen(data.value);
   else if (data.type === "navigate" && (data.direction === -1 || data.direction === 1)) navigatePrivatePreview(data.direction);
-  else if (data.type === "zoom" && previewWindow.kind === "image") updatePrivatePreviewZoom(data.scale, data.fit);
+  else if (data.type === "zoom" && previewWindow.kind === "image") {
+    updatePrivatePreviewZoom(data.scale, data.fit);
+  }
   else if (data.type === "size" && previewWindow.kind !== "image") resizePrivatePreview(data.value);
 }
 
@@ -366,6 +466,11 @@ async function initPrivatePreview({ inline = false, onClose = null, onNavigate =
   if (previewWindow.initialized) return;
   previewWindow.initialized = true;
   previewElement("preview-close").addEventListener("click", () => closePrivatePreview());
+  document.addEventListener("pointerdown", (event) => {
+    const help = previewElement("preview-video-help");
+    if (help.open && !help.contains(event.target)) help.open = false;
+  });
+  window.addEventListener("blur", () => { previewElement("preview-video-help").open = false; });
   if (inline) {
     previewWindow.closed = true;
     previewElement("sandbox-inline-preview").addEventListener("cancel", (event) => {
@@ -416,18 +521,24 @@ async function initPrivatePreview({ inline = false, onClose = null, onNavigate =
   document.addEventListener("contextmenu", (event) => {
     if (!previewWindow.closed && previewWindow.kind === "image") event.preventDefault();
   }, true);
-  // Wheel events inside the opaque frame are handled by its viewer. Cancel
-  // browser zoom over the toolbar or loading/error screen as well.
-  window.addEventListener("wheel", (event) => {
-    if (previewWindow.closed || !event.ctrlKey) return;
-    event.preventDefault();
-    if (previewWindow.kind === "pdf") sendPrivatePdfControl("zoom", { direction: event.deltaY > 0 ? -1 : 1 });
-    else if (previewWindow.kind !== "image") resizePrivatePreview(Math.max(1, Math.min(2, previewWindow.controlSize + (event.deltaY > 0 ? -0.25 : 0.25))));
-  }, { passive: false });
   previewElement("retry-private-preview").addEventListener("click", () => loadPrivatePreview());
+  await window.__TAURI__.event.listen("sandbox-image-pinch", ({ payload }) => applySandboxImagePinch(payload));
   if (!inline) window.addEventListener("pagehide", () => { clearPrivatePreview(); void previewInvoke("cancel_sandbox_preview_read").catch(() => {}); });
   document.addEventListener("keydown", (event) => {
     if (previewWindow.closed) return;
+    if (event.key === "Escape" && previewElement("preview-video-help").open) {
+      event.preventDefault();
+      event.stopPropagation();
+      previewElement("preview-video-help").open = false;
+      previewElement("preview-video-shortcuts").focus();
+      return;
+    }
+    if (event.key === "Escape" && previewFullscreen.active) {
+      event.preventDefault();
+      event.stopPropagation();
+      void setPrivateVideoFullscreen(false);
+      return;
+    }
     if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && ["ArrowLeft", "ArrowRight"].includes(event.key)
         && !["INPUT", "SELECT", "TEXTAREA"].includes(event.target?.tagName) && !event.target?.isContentEditable) {
       event.preventDefault();

@@ -117,6 +117,7 @@ function frontendBenchmark() {
     clearTimeout(id) { timers.delete(id); },
   });
   // Expose existing functions only in the in-memory copy used for measurement.
+  vm.runInContext(read("src/file-types.js"), context);
   const marker = "return { open, init, applyStatus, applySelection, applyChanges, startWarmup, applyActivity, applyWarmupProgress };";
   assert.ok(pickerSource.includes(marker), "Picker benchmark hook needs updating");
   vm.runInContext(pickerSource.replace(marker,

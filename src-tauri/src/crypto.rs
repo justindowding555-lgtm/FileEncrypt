@@ -33,14 +33,11 @@ use crate::{
     deletion::{self, Removal},
     publication::{self, PublishedFile},
 };
+use aead_stream::DecryptorBE32;
+#[cfg(test)]
+use aead_stream::EncryptorBE32;
 use aegis::aegis256::Aegis256;
-use aes_gcm::aead::generic_array::GenericArray;
-use aes_gcm::aead::stream::DecryptorBE32;
-#[cfg(test)]
-use aes_gcm::aead::stream::EncryptorBE32;
-#[cfg(test)]
-use aes_gcm::aead::AeadCore;
-use aes_gcm::aead::{KeyInit, OsRng};
+use aes_gcm::aead::Generate;
 use aes_gcm::{Aes256Gcm, Key};
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -975,7 +972,7 @@ fn decrypt_named(
 }
 
 pub(crate) fn random_key() -> Zeroizing<[u8; 32]> {
-    let mut generated = Aes256Gcm::generate_key(OsRng);
+    let mut generated = Key::<Aes256Gcm>::generate();
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(generated.as_slice());
     generated.as_mut_slice().zeroize();
@@ -1598,8 +1595,7 @@ fn encrypt_stream(
     let header = file_header(CHUNK_SIZE, &nonce_prefix);
     writer.write_all(&header)?;
 
-    let nonce = GenericArray::from_slice(&nonce_prefix);
-    let mut encryptor = EncryptorBE32::<Aes256Gcm>::new(Key::<Aes256Gcm>::from_slice(key), nonce);
+    let mut encryptor = EncryptorBE32::<Aes256Gcm>::new(key.into(), (&nonce_prefix).into());
     let aad = &header[..AAD_LEN];
     let chunk = CHUNK_SIZE as usize;
 
@@ -1630,8 +1626,7 @@ fn decrypt_stream(
     writer: &mut dyn Write,
 ) -> Result<(), CryptoError> {
     let header = read_header(reader)?;
-    let nonce = GenericArray::from_slice(&header.nonce);
-    let mut decryptor = DecryptorBE32::<Aes256Gcm>::new(Key::<Aes256Gcm>::from_slice(key), nonce);
+    let mut decryptor = DecryptorBE32::<Aes256Gcm>::new(key.into(), (&header.nonce).into());
     let frame = header.chunk_size + TAG_LEN;
     let aad = header.aad.as_slice();
 
@@ -1667,7 +1662,7 @@ fn decrypt_stream(
 
 #[cfg(test)]
 fn random_nonce_prefix() -> [u8; NONCE_PREFIX_LEN] {
-    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let nonce = aes_gcm::aead::Nonce::<Aes256Gcm>::generate();
     let mut prefix = [0u8; NONCE_PREFIX_LEN];
     prefix.copy_from_slice(&nonce[..NONCE_PREFIX_LEN]);
     prefix
@@ -1855,6 +1850,19 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_wrap_key_matches_existing_format_vector() {
+        // Independently generated with Python's OpenSSL-backed HMAC-SHA256.
+        let master = std::array::from_fn(|index| index as u8);
+        let derived = wrap_key(&master).unwrap();
+        let actual: String = derived.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            actual,
+            "6360f8ed21c3987ddfa46ac2b015be6d33800b2dd2954204247eda31fefaa6ab"
+        );
+    }
+
     #[test]
     fn cancellation_at_exact_header_nonce_and_name_boundaries_finishes() {
         let dir = crate::test_support::TestDir::new();
@@ -2238,6 +2246,97 @@ mod tests {
         assert!(verify_file(&key, &encrypted, None).is_err());
         assert!(!input.exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    // OpenSSL-generated STREAM BE32 fixtures: key 0..31, nonce prefix 1..7,
+    // eight-byte chunks, and plaintext bytes 0..length.
+    const LEGACY_STREAM_FIXTURES: &[(usize, &str)] = &[
+        (0, "RkVOQwEAAAAIAQIDBAUGB9xg1RHQpAdkilFH15CILtg="),
+        (
+            8,
+            "RkVOQwEAAAAIAQIDBAUGB3jIVgfO+FnYzbkN0Y+ewj8XGYFDNuv5Og==",
+        ),
+        (
+            9,
+            "RkVOQwEAAAAIAQIDBAUGBxZaw66nAEOZX9TR4cXW+XFgh6ZWBj1Mfy0Md9gUOQi9CNLZGDT6G0V4",
+        ),
+        (
+            17,
+            concat!(
+                "RkVOQwEAAAAIAQIDBAUGBxZaw66nAEOZX9TR4cXW+XFgh6ZWBj1Mf0oT6AgfuouS",
+                "mXRf8ME6NJyTWXZJm8UWRsqq2Km4eA/izDHVIAFpcFV7"
+            ),
+        ),
+    ];
+
+    #[test]
+    fn legacy_stream_decrypts_fixed_ciphertext_at_chunk_boundaries() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let key = std::array::from_fn(|index| index as u8);
+        for &(length, encoded) in LEGACY_STREAM_FIXTURES {
+            let ciphertext = STANDARD.decode(encoded).unwrap();
+            let mut plaintext = Vec::new();
+            decrypt_stream(&key, &mut ciphertext.as_slice(), &mut plaintext).unwrap();
+            assert_eq!(
+                plaintext,
+                (0..length).map(|index| index as u8).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_stream_rejects_wrong_keys_tampering_truncation_and_reordering() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let key = std::array::from_fn(|index| index as u8);
+        for &(_, encoded) in LEGACY_STREAM_FIXTURES {
+            let ciphertext = STANDARD.decode(encoded).unwrap();
+            assert!(
+                decrypt_stream(&[255; 32], &mut ciphertext.as_slice(), &mut io::sink()).is_err()
+            );
+            for end in 0..ciphertext.len() {
+                assert!(
+                    decrypt_stream(&key, &mut &ciphertext[..end], &mut io::sink()).is_err(),
+                    "truncated at {end}"
+                );
+            }
+            for at in [9, HEADER_LEN, ciphertext.len() - 1] {
+                let mut changed = ciphertext.clone();
+                changed[at] ^= 1;
+                assert!(decrypt_stream(&key, &mut changed.as_slice(), &mut io::sink()).is_err());
+            }
+        }
+        let mut reordered = STANDARD.decode(LEGACY_STREAM_FIXTURES[3].1).unwrap();
+        let frame = 8 + TAG_LEN;
+        let (first, rest) = reordered[HEADER_LEN..].split_at_mut(frame);
+        first.swap_with_slice(&mut rest[..frame]);
+        assert!(decrypt_stream(&key, &mut reordered.as_slice(), &mut io::sink()).is_err());
+    }
+
+    #[test]
+    fn damaged_legacy_stream_never_publishes_partial_plaintext() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let dir = TempDir::new();
+        let input = dir.path().join("legacy.txt.fenc");
+        let output = dir.path().join("legacy.txt");
+        let ciphertext = STANDARD.decode(LEGACY_STREAM_FIXTURES[3].1).unwrap();
+        let key = std::array::from_fn(|index| index as u8);
+        let mut changed = ciphertext.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        let truncated = ciphertext[..HEADER_LEN + 2 * (8 + TAG_LEN)].to_vec();
+        for (bytes, read_key) in [
+            (ciphertext.as_slice(), [255; 32]),
+            (changed.as_slice(), key),
+            (truncated.as_slice(), key),
+        ] {
+            fs::write(&input, bytes).unwrap();
+            assert!(decrypt_file(&read_key, &input, &options(false, false)).is_err());
+            assert!(!output.exists());
+            assert_eq!(fs::read(&input).unwrap(), bytes);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]

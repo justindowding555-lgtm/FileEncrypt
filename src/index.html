@@ -8,6 +8,7 @@
     <script src="theme.js"></script>
     <link rel="stylesheet" href="styles.css" />
     <script src="explorer-icons.js"></script>
+    <script src="file-types.js"></script>
     <script src="file-picker.js"></script>
     <script src="sandbox-viewer.js"></script>
     <script src="sandbox-hashes.generated.js"></script>
@@ -18,9 +19,7 @@
   <body>
     <div class="app">
       <header class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <img src="icon.svg" alt="" width="42" height="42" />
-        </span>
+        <img class="brand-mark" src="icon.svg" alt="" width="35" height="35" />
         <div class="brand-copy">
           <h1>FileEncrypt</h1>
           <p class="lede">Your files. Only your key.</p>
@@ -121,10 +120,11 @@
                     <span id="output-context" class="output-context" hidden>For decrypted copies</span>
                   </div>
                   <div class="destination-selector" role="group" aria-label="Output folder location">
-                    <button type="button" id="clear-output" aria-pressed="true"><svg aria-hidden="true"><use href="explorer-icons.svg#folder" /></svg><span><strong>Original folders</strong><small>Beside each source</small></span></button>
-                    <button type="button" id="choose-output" aria-pressed="false"><svg aria-hidden="true"><use href="explorer-icons.svg#forward" /></svg><span><strong>Choose folder</strong><small>A single destination</small></span></button>
+                    <button type="button" id="clear-output" aria-pressed="true"><svg aria-hidden="true"><use href="explorer-icons.svg#folder" /></svg><span>Original folders</span></button>
+                    <button type="button" id="choose-output" aria-pressed="false"><svg aria-hidden="true"><use href="explorer-icons.svg#forward" /></svg><span>Choose folder</span></button>
                   </div>
                   <div id="output-path-row" class="row output-row" hidden>
+                    <svg class="output-path-icon" aria-hidden="true"><use href="explorer-icons.svg#folder" /></svg>
                     <input id="output-dir" type="text" spellcheck="false" autocomplete="off" placeholder="Same folder as each file" aria-describedby="output-hint" />
                   </div>
                   <p id="output-hint" class="sub output-hint">Encrypted files get a random name. Decryption restores the original name.</p>
@@ -139,8 +139,8 @@
                       <span class="option-copy"><span class="option-title">Compress before encryption</span><span class="option-detail">Reduce the size of the ZIP bundle.</span></span>
                     </label>
                 </div>
-                <details id="advanced-options" class="advanced-options">
-                  <summary><span>Advanced options</span> <span id="advanced-state" class="advanced-state"></span><svg class="disclosure-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7" /></svg></summary>
+                <section id="advanced-options" class="advanced-options" aria-labelledby="advanced-heading">
+                  <div class="advanced-heading"><h3 id="advanced-heading">File options</h3><span id="advanced-state" class="advanced-state" role="status"></span></div>
                   <div class="options-grid">
                     <label class="option-card">
                       <input id="overwrite" type="checkbox" />
@@ -151,7 +151,7 @@
                       <span class="option-copy"><span class="option-title">Delete originals after success</span><span id="original-deletion-hint" class="option-detail">Normal deletion, not secure erasure.</span></span>
                     </label>
                   </div>
-                </details>
+                </section>
                 <p id="deletion-warning" class="deletion-warning" role="status" hidden>Originals will be deleted after success. Normal deletion does not securely erase data.</p>
                 </div>
               </div>
@@ -187,6 +187,7 @@
         </section>
       </main>
       <dialog id="picker-dialog" class="key-dialog sandbox-dialog picker-dialog" aria-labelledby="picker-heading" aria-describedby="picker-description">
+        <div class="sandbox-surface">
         <header class="explorer-titlebar">
           <div class="explorer-title"><span class="explorer-app-icon" aria-hidden="true"><svg><use href="explorer-icons.svg#folder" /></svg></span><div><h2 id="picker-heading">Choose files or folders</h2><p id="picker-description">Check items to include them. Click a folder name to browse.</p></div></div>
           <button type="button" id="picker-close" class="explorer-icon-button explorer-close" aria-label="Close file picker"><svg aria-hidden="true"><use href="explorer-icons.svg#close" /></svg></button>
@@ -203,20 +204,38 @@
         </div>
         <div class="sandbox-layout">
           <aside class="explorer-sidebar" aria-label="File picker locations">
-            <div class="explorer-sidebar-scroll"><span class="explorer-section-label">LOCATIONS</span><button type="button" id="picker-home" class="explorer-sidebar-button"><svg aria-hidden="true"><use href="explorer-icons.svg#home" /></svg><span>Home</span></button><nav id="picker-locations" aria-label="Folders and drives"></nav></div>
-            <div class="explorer-key-card"><span class="explorer-key-indicator"><svg aria-hidden="true"><use href="explorer-icons.svg#lock" /></svg><strong id="picker-key-state">Names locked</strong></span><p>The loaded key reveals original names. Files stay encrypted on disk.</p></div>
+            <div class="explorer-sidebar-scroll"><span class="explorer-section-label">Locations</span><button type="button" id="picker-home" class="explorer-sidebar-button"><svg aria-hidden="true"><use href="explorer-icons.svg#home" /></svg><span>Home</span></button><nav id="picker-locations" aria-label="Folders and drives"></nav></div>
+            <div class="explorer-key-card"><span id="picker-key-indicator" class="explorer-key-indicator"><svg aria-hidden="true"><use href="explorer-icons.svg#lock" /></svg><strong id="picker-key-state">Names locked</strong></span><p>Your key reveals original names.</p><span class="explorer-memory-note">Files stay encrypted on disk</span></div>
           </aside>
           <section class="sandbox-files" aria-labelledby="picker-location-name">
-            <div class="explorer-content-head"><div class="explorer-location"><h3 id="picker-location-name">Choose files or folders</h3><p>Check to select · Shift-click for a range · Ctrl/Cmd+A selects visible items</p></div><div class="explorer-view-switch" role="group" aria-label="File view"><button type="button" id="picker-grid" class="explorer-icon-button" aria-label="Grid view" title="Grid view"><svg aria-hidden="true"><use href="explorer-icons.svg#grid" /></svg></button><button type="button" id="picker-details" class="explorer-icon-button" aria-label="Details view" title="Details view"><svg aria-hidden="true"><use href="explorer-icons.svg#list" /></svg></button></div></div>
-            <div class="explorer-commandbar"><span id="picker-item-count">0 items</span><label class="check picker-filter"><input id="picker-encrypted-only" type="checkbox" />Encrypted files only</label><label class="explorer-sort">Sort by <select id="picker-sort" aria-label="Sort files"><option value="name">Name A–Z</option><option value="name-desc">Name Z–A</option><option value="type">File type</option></select></label></div>
+            <div class="explorer-content-head">
+              <div class="explorer-location"><div class="explorer-location-heading"><h3 id="picker-location-name">Choose files or folders</h3><span id="picker-item-count" class="explorer-item-count">0 items</span></div></div>
+              <div class="explorer-content-controls">
+                <label class="explorer-sort"><span>Sort</span><select id="picker-sort" aria-label="Sort files"><option value="name">Name A–Z</option><option value="name-desc">Name Z–A</option><option value="type">File type</option></select></label>
+                <div class="explorer-view-switch" role="group" aria-label="File view"><button type="button" id="picker-grid" class="explorer-icon-button" aria-label="Grid view" title="Grid view"><svg aria-hidden="true"><use href="explorer-icons.svg#grid" /></svg></button><button type="button" id="picker-details" class="explorer-icon-button" aria-label="Details view" title="Details view"><svg aria-hidden="true"><use href="explorer-icons.svg#list" /></svg></button></div>
+              </div>
+            </div>
+            <div class="explorer-commandbar picker-commandbar">
+              <label class="check picker-filter"><input id="picker-encrypted-only" type="checkbox" />Encrypted files only</label>
+              <div class="picker-selection-tools">
+                <button type="button" id="picker-select-visible" class="text-button" title="Select files and folders matching the current filter">Select visible</button>
+                <button type="button" id="picker-clear" class="text-button">Clear selection</button>
+                <details class="explorer-help picker-help"><summary aria-label="Selection tips" title="Selection tips"><svg aria-hidden="true"><use href="explorer-icons.svg#info" /></svg><span>Selection tips</span></summary><div>Click a file to select it. Click a folder name to browse, or check its box to include the folder and its subfolders. Shift-click selects a range. Ctrl/Cmd+A selects matching items. Your selection stays with you as you browse.</div></details>
+              </div>
+            </div>
             <div id="picker-list-heading" class="explorer-list-heading"><span>Name</span><span>Type</span></div>
             <div id="picker-scroll" class="explorer-file-scroll" tabindex="-1"><ul id="picker-list" class="explorer-details" aria-label="Files and folders"></ul><div id="picker-empty" class="explorer-empty" hidden><h4>No files to show</h4><p id="picker-empty-message">Choose another folder.</p></div></div>
           </section>
         </div>
-        <div class="picker-selection"><span id="picker-selection">0 items selected</span><button type="button" id="picker-select-visible" class="text-button" title="Select files and folders in this folder matching the current filter">Select visible</button><button type="button" id="picker-clear" class="text-button">Clear selected</button><button type="button" id="picker-system" class="text-button" title="Choose files, including ZIPs, using the system file picker">System file picker</button><button type="button" id="picker-cancel">Cancel</button><button type="button" id="picker-accept" class="primary">Add selection</button></div>
-        <footer class="explorer-statusbar"><span id="picker-index-spinner" class="picker-index-spinner" aria-hidden="true" hidden></span><p id="picker-status" class="sandbox-status" role="status" aria-live="polite"></p></footer>
+        <footer class="picker-selection">
+          <div class="picker-selection-summary"><strong id="picker-selection">0 items selected</strong><div class="picker-status-line"><span id="picker-index-spinner" class="picker-index-spinner" aria-hidden="true" hidden></span><p id="picker-status" class="sandbox-status" role="status" aria-live="polite"></p></div></div>
+          <button type="button" id="picker-system" class="text-button" title="Choose files using your system file picker">System file picker</button>
+          <div class="picker-footer-actions"><button type="button" id="picker-cancel">Cancel</button><button type="button" id="picker-accept" class="primary">Add selection</button></div>
+        </footer>
+        </div>
       </dialog>
       <dialog id="sandbox-dialog" class="key-dialog sandbox-dialog" aria-labelledby="sandbox-heading" aria-describedby="sandbox-description">
+        <div class="sandbox-surface">
         <header class="explorer-titlebar">
           <div class="explorer-title">
             <span class="explorer-app-icon" aria-hidden="true"><svg><use href="explorer-icons.svg#folder" /></svg></span>
@@ -246,34 +265,33 @@
         <div id="sandbox-layout" class="sandbox-layout">
           <aside class="explorer-sidebar" aria-label="Sandbox navigation">
             <div class="explorer-sidebar-scroll">
-            <span class="explorer-section-label">WORKSPACE</span>
+            <span class="explorer-section-label">Workspace</span>
             <button type="button" id="sandbox-home" class="explorer-sidebar-button is-active" aria-current="page"><svg aria-hidden="true"><use href="explorer-icons.svg#home" /></svg><span>All files</span><span id="sandbox-total" class="explorer-count">0</span></button>
             <div class="explorer-sidebar-section">
-              <span class="explorer-section-label">FILE TYPES</span>
+              <span class="explorer-section-label">File types</span>
               <nav id="sandbox-categories" aria-label="Filter by file type"></nav>
             </div>
             <div id="sandbox-folder-section" class="explorer-sidebar-section" hidden>
-              <span class="explorer-section-label">FOLDERS</span>
+              <span class="explorer-section-label">Folders</span>
               <nav id="sandbox-folders" aria-label="Folders"></nav>
             </div>
             </div>
             <div class="explorer-key-card">
               <span id="sandbox-key-indicator" class="explorer-key-indicator"><svg aria-hidden="true"><use href="explorer-icons.svg#shield" /></svg><strong id="sandbox-key-state">Viewer locked</strong></span>
-              <p>Keep your saved key connected to keep browsing.</p>
+              <p>Keep your key connected to browse.</p>
               <span class="explorer-memory-note">Previews stay in memory</span>
             </div>
           </aside>
           <section class="sandbox-files" aria-labelledby="sandbox-location-name">
             <div class="explorer-content-head">
-              <div class="explorer-location"><h3 id="sandbox-location-name">All files</h3><p id="sandbox-location-summary">Your encrypted workspace</p></div>
+              <div class="explorer-location"><div class="explorer-location-heading"><h3 id="sandbox-location-name">All files</h3><span id="sandbox-item-count" class="explorer-item-count">0 files</span></div><p id="sandbox-location-summary">Your encrypted workspace</p></div>
+              <div class="explorer-content-controls">
+              <label class="explorer-sort"><span>Sort</span><select id="sandbox-sort" aria-label="Sort files"><option value="name">Name A–Z</option><option value="name-desc">Name Z–A</option><option value="type">File type</option></select></label>
               <div class="explorer-view-switch" role="group" aria-label="File view">
                 <button type="button" id="sandbox-grid" class="explorer-icon-button is-active" aria-label="Grid view" aria-pressed="true" title="Grid view"><svg aria-hidden="true"><use href="explorer-icons.svg#grid" /></svg></button>
                 <button type="button" id="sandbox-details" class="explorer-icon-button" aria-label="Details view" aria-pressed="false" title="Details view"><svg aria-hidden="true"><use href="explorer-icons.svg#list" /></svg></button>
               </div>
-            </div>
-            <div class="explorer-commandbar">
-              <span id="sandbox-item-count">0 items</span>
-              <label class="explorer-sort">Sort by <select id="sandbox-sort" aria-label="Sort files"><option value="name">Name A–Z</option><option value="name-desc">Name Z–A</option><option value="type">File type</option></select></label>
+              </div>
             </div>
             <div id="sandbox-list-heading" class="explorer-list-heading" hidden><span>Name</span><span>Type</span></div>
             <div id="sandbox-file-scroll" class="explorer-file-scroll">
@@ -292,6 +310,7 @@
           <span id="sandbox-status-dot" class="explorer-status-dot" aria-hidden="true"></span><p id="sandbox-status" class="sandbox-status" role="status" aria-live="polite"></p>
           <details class="explorer-help"><summary><svg aria-hidden="true"><use href="explorer-icons.svg#info" /></svg><span>Preview support</span></summary><div>UTF-8 text up to 2 MiB. Images, audio, video, and PDF up to 32 MiB. Office previews are unavailable. HTML and SVG display as text. Screenshots and system memory are outside this viewer’s protection.</div></details>
         </footer>
+        </div>
       </dialog>
       <dialog id="sandbox-inline-preview" class="key-dialog private-preview inline-private-preview" aria-label="Private file preview">
         <div class="preview-header">
@@ -316,6 +335,21 @@
             </div>
             <button id="preview-pdf-rotate" type="button" aria-label="Rotate PDF clockwise" title="Rotate clockwise (R)" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-2.3 7.7M20 4v6h-6" /></svg></button>
           </div>
+          <details id="preview-video-help" class="preview-video-help" hidden>
+            <summary id="preview-video-shortcuts" title="Video keyboard shortcuts" aria-label="Video keyboard shortcuts"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3" /><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M8 15h8" /></svg><span>Shortcuts</span></summary>
+            <div class="preview-video-help-panel">
+              <p>Video shortcuts</p>
+              <dl>
+                <div><dt>Play / pause</dt><dd><kbd>Space</kbd> / <kbd>K</kbd></dd></div>
+                <div><dt>Seek 5 seconds</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
+                <div><dt>Seek 10 seconds</dt><dd><kbd>J</kbd> <kbd>L</kbd></dd></div>
+                <div><dt>Volume</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div>
+                <div><dt>Mute</dt><dd><kbd>M</kbd></dd></div>
+                <div><dt>Fullscreen</dt><dd><kbd>F</kbd> / Double-click</dd></div>
+                <div><dt>Close / exit fullscreen</dt><dd><kbd>Esc</kbd></dd></div>
+              </dl>
+            </div>
+          </details>
           <div id="preview-navigation" class="preview-image-navigation" role="group" aria-label="Switch files">
             <span class="preview-file-label">Files</span>
             <button id="preview-previous-image" type="button" aria-label="Previous file" title="Previous file"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M16 15H8m3-3-3 3 3 3" /></svg></button>

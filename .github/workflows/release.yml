@@ -36,6 +36,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
           .\scripts\with-msvc.ps1 cargo install cargo-audit --version 0.22.2 --locked
           if ($LASTEXITCODE -ne 0) { throw 'cargo-audit installation failed.' }
+      - name: Validate release notes
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $notes = Get-Content -LiteralPath "docs/releases/v$version.md" -Raw -ErrorAction Stop
+          if ([string]::IsNullOrWhiteSpace($notes)) { throw 'Release notes must not be empty.' }
       - name: Set updater public key
         shell: pwsh
         run: |
@@ -60,9 +66,10 @@ jobs:
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $installer = "src-tauri/target/release/bundle/nsis/FileEncrypt_${version}_x64-setup.exe"
+          $notes = Get-Content -LiteralPath "docs/releases/v$version.md" -Raw -ErrorAction Stop
           node scripts/release-provenance.mjs record $installer
           if ($LASTEXITCODE -ne 0) { throw 'Build provenance recording failed.' }
-          .\scripts\create-update-manifest.ps1 -Version $version -InstallerPath $installer -Repository '${{ github.repository }}'
+          .\scripts\create-update-manifest.ps1 -Version $version -InstallerPath $installer -Repository '${{ github.repository }}' -Notes $notes
           node scripts/release-provenance.mjs verify $installer
           if ($LASTEXITCODE -ne 0) { throw 'Build provenance validation failed.' }
       - name: Create verified draft release
@@ -78,5 +85,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Build provenance validation failed.' }
           node scripts/verify-update.mjs $installer $manifest $env:GH_REPO
           if ($LASTEXITCODE -ne 0) { throw 'Release artifact validation failed.' }
-          gh release create "v$version" $installer "$installer.sig" $manifest "$installer.provenance.json" --target $env:GITHUB_SHA --draft --generate-notes
+          gh release create "v$version" $installer "$installer.sig" $manifest "$installer.provenance.json" --target $env:GITHUB_SHA --draft --title "FileEncrypt $version" --notes-file "docs/releases/v$version.md"
           if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed.' }

@@ -15,9 +15,13 @@ fn variant_string_iterator_keeps_borrowed_utf8_strings_in_both_directions() {
 }
 
 #[test]
-fn patched_glib_macros_keep_clone_captures_working() {
+fn current_glib_macros_keep_clone_captures_working() {
     let value = std::rc::Rc::new(37);
-    let captured = glib::clone!(@strong value => move || *value);
+    let captured = glib::clone!(
+        #[strong]
+        value,
+        move || *value
+    );
     assert_eq!(captured(), 37);
     assert_eq!(std::rc::Rc::strong_count(&value), 2);
 }
@@ -51,6 +55,10 @@ glib::wrapper! {
 }
 
 #[test]
-fn patched_gtk_template_derives_compile_without_a_display() {
+fn current_gtk_template_derives_compile_without_a_display() {
     let _ = std::any::TypeId::of::<DependencyTemplate>();
 }
+
+// Exercise the exact channel helper copied into the verified Tao patch.
+#[path = "../../scripts/patches/tao-glib-channel.rs"]
+mod tao_channel;

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { auditFindings, validatePatchedLock } from "../scripts/audit-dependencies.mjs";
+import { auditFindings, registryAuditLock, validatePatchedLock } from "../scripts/audit-dependencies.mjs";
 import { validateProvenance } from "../scripts/release-provenance.mjs";
 import { checkVersions } from "../scripts/check-versions.mjs";
 
@@ -35,15 +35,30 @@ test("source backports never excuse the vulnerable registry package or another a
   assert.equal(auditFindings(report({ ...finding, package: { ...finding.package, source: "registry+https://github.com/rust-lang/crates.io-index" } }), [], undefined, [patch]).rejected.length, 1);
   assert.equal(auditFindings(report({ ...finding, advisory: { id: "RUSTSEC-other" } }), [], undefined, [patch]).rejected.length, 1);
 });
-test("both lockfiles resolve the verified local backports and omit abandoned macro packages", () => {
+test("both lockfiles resolve the verified compatibility patches and omit abandoned macro packages", () => {
   const patches = JSON.parse(read("scripts/dependency-patches.json")).packages;
   for (const directory of ["src-tauri", "fuzz"]) {
     const lock = read(`${directory}/Cargo.lock`), cargo = read(`${directory}/Cargo.toml`);
     validatePatchedLock(lock, cargo, patches);
-    assert.throws(() => validatePatchedLock(lock.replace('name = "glib"', 'source = "registry+https://github.com/rust-lang/crates.io-index"\nname = "glib"'), cargo, patches), /verified local patch/);
+    assert.throws(() => validatePatchedLock(lock.replace('name = "tauri"', 'source = "registry+https://github.com/rust-lang/crates.io-index"\nname = "tauri"'), cargo, patches), /verified local patch/);
     assert.throws(() => validatePatchedLock(`${lock}\n[[package]]\nname = "proc-macro-error2"\nversion = "2.0.1"\n`, cargo, patches), /Unmaintained/);
   }
 });
+test("the complete advisory scan restores all patched upstream identities and checksums", () => {
+  const patches = JSON.parse(read("scripts/dependency-patches.json")).packages;
+  for (const directory of ["src-tauri", "fuzz"]) {
+    const lock = read(`${directory}/Cargo.lock`);
+    const audited = registryAuditLock(lock, patches).replace(/\r\n/g, "\n");
+    assert.equal(registryAuditLock(lock.replace(/\r?\n/g, "\r\n"), patches).replace(/\r\n/g, "\n"), audited);
+    for (const patch of patches) {
+      assert.ok(audited.includes(`name = "${patch.name}"\nversion = "${patch.version}"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "${patch.archiveSha256}"`));
+    }
+    assert.throws(() => registryAuditLock(lock.replace('name = "tauri"', 'name = "missing"'), patches), /omitted/);
+    assert.throws(() => registryAuditLock(lock, patches.map((p) => ({ ...p, archiveSha256: "invalid" }))), /match/);
+    assert.equal((audited.match(/^\[\[package\]\]$/gm) ?? []).length, (lock.match(/^\[\[package\]\]\r?$/gm) ?? []).length);
+  }
+});
+
 test("dependency extraction rejects escaping archives and source or patch tampering", () => {
   const result = spawnSync(process.platform === "win32" ? "python" : "python3", [fileURLToPath(new URL("dependency_patches_test.py", import.meta.url))], { encoding: "utf8" });
   assert.equal(result.status, 0, result.error?.message ?? result.stderr);
@@ -113,7 +128,7 @@ test("both release commands pass the installed Tauri parser and forward locking 
 });
 
 test("release PowerShell scripts parse without running signing or publication", { skip: process.platform !== "win32" }, () => {
-  const paths = ["scripts/build-release.ps1", "scripts/publish-release.ps1"].map((path) => fileURLToPath(new URL(`../${path}`, import.meta.url)));
+  const paths = ["scripts/release.ps1", "scripts/build-release.ps1", "scripts/create-update-manifest.ps1", "scripts/publish-release.ps1"].map((path) => fileURLToPath(new URL(`../${path}`, import.meta.url)));
   for (const path of paths) {
     const result = spawnSync("powershell.exe", ["-NoProfile", "-Command", "$tokens=$null; $errors=$null; [System.Management.Automation.Language.Parser]::ParseFile($env:FILEENCRYPT_PARSE_TARGET,[ref]$tokens,[ref]$errors) > $null; if($errors.Count){$errors | ForEach-Object {Write-Error $_}; exit 1}"], { encoding: "utf8", env: { ...process.env, FILEENCRYPT_PARSE_TARGET: path } });
     assert.equal(result.status, 0, result.error?.message ?? result.stderr);

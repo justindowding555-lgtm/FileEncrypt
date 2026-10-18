@@ -66,7 +66,13 @@ impl Batch {
 #[derive(Default)]
 struct Pending {
     batch: Batch,
+    // Events that arrive after this window has already latched a reset.
+    // They must not disappear into that reset: a recreated directory watch
+    // reports the lost handle, then has to report files created once the new
+    // watch is installed.
+    queued: Batch,
     deadline: Option<Instant>,
+    queued_deadline: Option<Instant>,
     stopped: bool,
 }
 
@@ -83,6 +89,13 @@ impl NotificationSender {
     pub(crate) fn push(&self, changes: Changes) {
         let mut pending = lock(&self.0.pending);
         if pending.stopped {
+            return;
+        }
+        if pending.batch.reset && !changes.reset {
+            if pending.queued_deadline.is_none() {
+                pending.queued_deadline = Some(Instant::now() + self.1);
+            }
+            pending.queued.add(changes);
             return;
         }
         pending.batch.add(changes);
@@ -137,6 +150,10 @@ impl NotificationDebouncer {
                         Some(_) => {
                             let changes = pending.batch.take();
                             pending.deadline = None;
+                            if pending.queued_deadline.is_some() {
+                                pending.batch = std::mem::take(&mut pending.queued);
+                                pending.deadline = pending.queued_deadline.take();
+                            }
                             drop(pending);
                             listener(changes);
                             pending = lock(&shared.pending);
@@ -205,6 +222,26 @@ mod tests {
         assert!(batch.take().reset);
         batch.add(changes(&[], &[&"x".repeat(MAX_BYTES + 1)], false));
         assert!(batch.take().reset);
+    }
+
+    #[test]
+    fn events_after_a_reset_are_delivered_in_the_next_batch() {
+        let (tx, rx) = mpsc::channel();
+        let debouncer = NotificationDebouncer::with_window(
+            Arc::new(move |changes| tx.send(changes).unwrap()),
+            Duration::from_millis(30),
+        )
+        .unwrap();
+        let sender = debouncer.sender();
+        sender.push(changes(&[], &[], true));
+        sender.push(changes(&[], &["second.txt"], false));
+        let reset = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(reset.reset && reset.paths.is_empty() && reset.folders.is_empty());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap().paths,
+            ["second.txt"]
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

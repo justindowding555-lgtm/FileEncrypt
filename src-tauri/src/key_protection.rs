@@ -104,8 +104,8 @@ impl AccessRecord {
     }
 
     fn mac(&self, key: &[u8], purpose: &str) -> Hmac<Sha256> {
-        let mut mac =
-            <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key)
+            .expect("HMAC accepts any key length");
         mac.update(
             format!(
                 "{ACCESS_HEADER}\npbkdf2-sha256:{}\n{}\n{purpose}",
@@ -1494,6 +1494,34 @@ mod tests {
 
     const PASSPHRASE: &str = "a long unique key reference";
     const REPLACEMENT: &str = "a different long key reference";
+
+    #[test]
+    fn emergency_access_tags_match_existing_format_vectors() {
+        // Serialized tags independently generated with Python's HMAC-SHA256.
+        let record = AccessRecord::parse(
+            concat!(
+                "FileEncrypt-Emergency-Access-v1\npbkdf2-sha256:600000\n",
+                "AAECAwQFBgcICQoLDA0ODw==\n",
+                "GISHJgFUoq/RejhTkQHvRRJs1ZTWCtdi/BIgPvKKpWc=\n",
+                "Zde3dU7XbipWP85uBExAGSO01DyUtlOZ3dQPden7IUQ=\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let key: [u8; 32] = std::array::from_fn(|index| index as u8);
+        record
+            .mac(&key, "password")
+            .verify_slice(&record.password_tag)
+            .unwrap();
+        record
+            .mac(&key, "recovery")
+            .verify_slice(&record.recovery_tag)
+            .unwrap();
+        assert!(record
+            .mac(&key, "password")
+            .verify_slice(&record.recovery_tag)
+            .is_err());
+    }
 
     fn fixture() -> (TestDir, AppState, PathBuf) {
         let dir = TestDir::new();

@@ -45,7 +45,6 @@ const savedSelection = { revision: 0, ready: false, pending: true, restoring: fa
 const fileVerification = { ready: false, generation: 0, running: false, entries: new Map(), badges: new Map(), labels: new Map() };
 const archiveClassification = { running: false };
 const selectionMetadata = { ready: false, running: false, entries: new Map() };
-const selectedFileKinds = new Map();
 const KEY_DISCONNECTED_GUIDANCE = "Reconnect your key drive to continue.";
 const KEY_READ_ERROR = "Unable to read the saved key.";
 const MAX_SELECTED_FILES = 10000;
@@ -279,18 +278,9 @@ function updateFileVerification(path) {
     labels.detail.textContent = [type, typeof metadata?.bytes === "number" ? formatBytes(metadata.bytes) : metadata?.error ? "Size unavailable" : "", count, label].filter(Boolean).join(" · ");
     if (labels.metadata) labels.metadata.textContent = labels.detail.textContent;
     if (labels.glyph) {
-      const identity = pathIdentity(path);
-      // Retain only the type icon when authenticated names are cleared.
-      let kind = selectedFileKinds.get(identity) || "file";
-      if (/\.zip$/i.test(path)) kind = "archive";
-      else if (originalName || !encrypted) {
-        kind = /^zip$/i.test(extension) ? "archive"
-          : /^(png|jpe?g|gif|webp|bmp|ico)$/i.test(extension) ? "image"
-          : /^(mp3|wav|ogg|flac|m4a|aac)$/i.test(extension) ? "audio"
-          : /^(mp4|webm|mov|mkv)$/i.test(extension) ? "video"
-          : /^(txt|md|csv|json|html|xml|js|ts|css)$/i.test(extension) ? "text" : "file";
-      }
-      selectedFileKinds.set(identity, kind);
+      // Decrypted types are only visible while their original names are verified.
+      const kind = encrypted && !originalName && !/\.zip$/i.test(path)
+        ? "encryptedFile" : fileIconKind(originalName || baseName(path));
       labels.glyph.className = `file-glyph file-glyph-${kind}`;
       labels.glyph.innerHTML = EXPLORER_ICONS[kind];
     }
@@ -1061,7 +1051,6 @@ function renderFiles() {
   if (archiveContentsRequest && !state.fileSet.has(pathIdentity(archiveContentsRequest.path))) closeArchiveContents();
   if (archiveClosingPresentation && !state.fileSet.has(pathIdentity(archiveClosingPresentation.path))) clearArchiveContentsPresentation();
   for (const path of selectionMetadata.entries.keys()) if (!state.fileSet.has(pathIdentity(path))) selectionMetadata.entries.delete(path);
-  for (const identity of selectedFileKinds.keys()) if (!state.fileSet.has(identity)) selectedFileKinds.delete(identity);
   const empty = $("file-empty");
   empty.hidden = state.files.length > 0;
   $("selection-area").classList.toggle("has-files", state.files.length > 0);
@@ -1733,9 +1722,9 @@ const SANDBOX_TYPES = {
   unsupported: { label: "Other files", singular: "File", icon: "file" },
 };
 
-function sandboxIcon(kind) {
-  const icon = document.createElement("span");
-  const name = ["folder", "lock", "home", "indexing"].includes(kind) ? kind : SANDBOX_TYPES[kind]?.icon || "file";
+function sandboxIcon(kind, { name: fileName = "", target: icon = document.createElement("span") } = {}) {
+  const name = kind === "folder" ? "folder" : fileName ? fileIconKind(fileName)
+    : SANDBOX_TYPES[kind]?.icon || (Object.hasOwn(EXPLORER_ICONS, kind) ? kind : "file");
   icon.className = `explorer-type-icon explorer-type-${name}`;
   icon.setAttribute("aria-hidden", "true");
   // Only fixed Lucide symbol names enter markup; file names use textContent.
@@ -1940,7 +1929,7 @@ function renderSandboxExplorer() {
     : sandbox.folders.get(sandbox.folder)?.label || "All files";
   $("sandbox-location-summary").textContent = sandbox.query ? `Matches for “${sandbox.query}” across the sandbox`
     : sandbox.category ? "Across your encrypted workspace"
-    : sandbox.folder ? "Browse this encrypted folder" : "Your encrypted workspace, in one place";
+    : sandbox.folder ? "Browse this encrypted folder" : "Files stay encrypted on disk";
   $("sandbox-item-count").textContent = [folderCount ? `${folderCount} ${folderCount === 1 ? "folder" : "folders"}` : "",
     `${fileCount} ${fileCount === 1 ? "file" : "files"}`].filter(Boolean).join(" · ");
   $("sandbox-list").className = sandbox.view === "grid" ? "explorer-grid" : "explorer-details";
@@ -1964,14 +1953,18 @@ function renderSandboxExplorer() {
     const label = document.createElement("span");
     label.className = "explorer-file-label";
     label.textContent = entry.label;
+    label.title = entry.label;
     const detail = document.createElement("span");
     detail.className = "explorer-file-detail";
     detail.textContent = isFolder ? `${entry.count} ${entry.count === 1 ? "file" : "files"}`
-      : sandbox.query || sandbox.category ? entry.parent || "Sandbox" : sandboxFileType(entry);
+      : [sandboxFileType(entry), entry.kind === "unsupported" ? "No preview" : "",
+        (sandbox.query || sandbox.category) && entry.parent].filter(Boolean).join(" · ");
+    detail.title = detail.textContent;
+    button.setAttribute("aria-label", `${entry.label}, ${detail.textContent}`);
     const type = document.createElement("span");
     type.className = "explorer-file-type";
     type.textContent = isFolder ? "Folder" : sandboxFileType(entry);
-    button.append(sandboxIcon(entry.kind), label, detail, type);
+    button.append(sandboxIcon(entry.kind, { name: entry.name }), label, detail, type);
     button.addEventListener("click", () => selectSandboxEntry(entry));
     button.addEventListener("dblclick", () => openSandboxEntry(entry));
     button.addEventListener("keydown", (event) => {
@@ -2075,7 +2068,7 @@ function showSandboxProperties(entry) {
   $("sandbox-property-name").textContent = entry.label || entry.name;
   $("sandbox-property-type").textContent = entry.kind === "folder" ? `Folder · ${entry.count} files` : sandboxFileType(entry);
   $("sandbox-property-location").textContent = entry.parent || "Sandbox";
-  $("sandbox-property-icon").replaceChildren(sandboxIcon(entry.kind));
+  $("sandbox-property-icon").replaceChildren(sandboxIcon(entry.kind, { name: entry.name }));
   $("sandbox-properties").showModal();
   $("close-sandbox-properties").focus();
 }
@@ -2214,8 +2207,7 @@ function resetSandbox({ preservePresentation = false } = {}) {
 function finishSandboxClose() {
   const dialog = $("sandbox-dialog");
   const fingerprint = sandbox.fingerprint;
-  const animations = dialog.getAnimations?.().filter((animation) =>
-    ["opacity", "transform", "display", "overlay"].includes(animation.transitionProperty)) || [];
+  const animations = dialogExitAnimations(dialog);
   const preservePresentation = animations.length > 0 && state.sandboxAvailable
     && !state.emergencyLocked && state.keyFingerprint === fingerprint;
   // Revoke access and invalidate pending reads immediately. A voluntary close

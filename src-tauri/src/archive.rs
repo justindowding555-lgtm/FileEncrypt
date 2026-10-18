@@ -375,7 +375,7 @@ pub(crate) fn verify_manifest(
     }
     let mac_start = comment.len() - 32;
     let derived = manifest_key(key);
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(derived.as_slice()).unwrap();
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(derived.as_slice()).unwrap();
     mac.update(&comment[..mac_start]);
     mac.verify_slice(&comment[mac_start..])
         .map_err(|_| CryptoError::AuthenticationFailed)?;
@@ -564,7 +564,7 @@ impl<'a> ZipWriter<'a> {
             comment.extend_from_slice(&sealed);
         }
         let derived = manifest_key(key);
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(derived.as_slice()).unwrap();
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(derived.as_slice()).unwrap();
         mac.update(&comment);
         comment.extend_from_slice(&mac.finalize().into_bytes());
         w.write_all(&0x0605_4b50u32.to_le_bytes())?;
@@ -601,6 +601,53 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn bundle_authentication_matches_existing_format_vectors() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        // Fixed format vectors generated independently with Python hashlib/HMAC.
+        let key = std::array::from_fn(|index| index as u8);
+        let derived = bundle_name_key(&key);
+        let actual: String = derived.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            actual,
+            "77cadc26150c01a90d3e1d06a806191b88575ee9526ab00f802e34df6417fecc"
+        );
+        let mut entries = vec![
+            archive_read::Entry {
+                name: "first.fenc".into(),
+                size: 0,
+                data_offset: 0,
+                crc: 0x12345678,
+            },
+            archive_read::Entry {
+                name: "second.fenc".into(),
+                size: 65_537,
+                data_offset: 0,
+                crc: 0x90abcdef,
+            },
+        ];
+        let mut comment = STANDARD
+            .decode(concat!(
+                "RkVCMQABAgMEBQYHCAkKCwwNDg8AAAACNihpppXzqxq9L59pOeRsgmAk4VQ3K3F7",
+                "sjRP8yVQUuAZU5Sc3BPJKKBOBlW5IBE27jTMLV4G+SvC424gIYV6Fg=="
+            ))
+            .unwrap();
+        let manifest = verify_manifest(&key, &comment, &entries).unwrap().unwrap();
+        assert_eq!(
+            manifest.binding.id,
+            std::array::from_fn(|index| index as u8)
+        );
+        assert_eq!(manifest.binding.count, 2);
+        assert!(manifest.name.is_none());
+        assert!(verify_manifest(&[255; 32], &comment, &entries).is_err());
+        entries.reverse();
+        assert!(verify_manifest(&key, &comment, &entries).is_err());
+        entries.reverse();
+        *comment.last_mut().unwrap() ^= 1;
+        assert!(verify_manifest(&key, &comment, &entries).is_err());
     }
 
     #[test]
@@ -889,7 +936,8 @@ mod tests {
         let mut replaced = bytes.clone();
         replaced[comment_start + 4] ^= 1;
         let mac_start = replaced.len() - 32;
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(manifest_key(&key).as_slice()).unwrap();
+        let mut mac =
+            <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(manifest_key(&key).as_slice()).unwrap();
         mac.update(&replaced[comment_start..mac_start]);
         replaced[mac_start..].copy_from_slice(&mac.finalize().into_bytes());
         assert!(read(&replaced, &key).is_err());
@@ -912,7 +960,8 @@ mod tests {
         let comment_start = bytes.len() - NAMED_MANIFEST_LEN;
         let mut old_comment = bytes[comment_start..comment_start + 56].to_vec();
         old_comment[..4].copy_from_slice(MANIFEST_MAGIC);
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(manifest_key(&key).as_slice()).unwrap();
+        let mut mac =
+            <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(manifest_key(&key).as_slice()).unwrap();
         mac.update(&old_comment);
         old_comment.extend_from_slice(&mac.finalize().into_bytes());
         bytes[comment_start - 2..comment_start].copy_from_slice(&88u16.to_le_bytes());

@@ -43,6 +43,24 @@ use tauri::Manager;
 #[cfg(not(fuzzing))]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    let context = {
+        let mut context = context;
+        // WebView2 applies zoom settings at the next top-level navigation.
+        // Enable input before the first navigation; the sandbox bridge keeps
+        // the page at 1x and forwards zoom only to a visible image preview.
+        if let Some(window) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|window| window.label == "main")
+        {
+            window.zoom_hotkeys_enabled = true;
+        }
+        context
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -137,6 +155,7 @@ pub fn run() {
             sandbox::cancel_sandbox_preview_read,
             sandbox::navigate_sandbox_preview,
             sandbox::close_sandbox_preview,
+            sandbox::set_inline_image_pinch,
             ]);
             move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
                 if !command_allowed(invoke.message.webview_ref().label(), invoke.message.command()) {
@@ -157,7 +176,7 @@ pub fn run() {
                 handler(invoke)
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building FileEncrypt")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, .. } = &event {
@@ -219,6 +238,11 @@ mod authorization_tests {
             "read_sandbox_preview"
         ));
         assert!(!command_allowed("unknown", "read_sandbox_preview"));
+        assert!(command_allowed("main", "set_inline_image_pinch"));
+        assert!(!command_allowed(
+            "sandbox-preview-1-1-1",
+            "set_inline_image_pinch"
+        ));
     }
 
     #[test]

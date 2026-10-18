@@ -3,8 +3,10 @@ import { readFile, writeFile } from "node:fs/promises";
 // Ship only the Lucide icons used by the explorer. The generated SVG is checked
 // in so Tauri's static frontend needs neither a bundler nor a runtime icon loader.
 const icons = {
-  folder: "folder-closed", archive: "folder-archive", file: "file", text: "file-text", image: "image",
-  audio: "music-2", video: "film", home: "house", shield: "shield-check",
+  folder: "folder-closed", archive: "file-archive", file: "file", text: "file-text", image: "file-image",
+  audio: "file-audio", video: "file-play", home: "house", shield: "shield-check",
+  code: "file-code", spreadsheet: "file-spreadsheet", encryptedFile: "file-lock",
+  download: "download", desktop: "monitor", drive: "hard-drive",
   lock: "lock-keyhole", search: "search", back: "arrow-left", forward: "arrow-right",
   up: "arrow-up", refresh: "refresh-cw", chevron: "chevron-right", grid: "layout-grid", list: "list",
   expand: "maximize-2", collapse: "minimize-2", close: "x", info: "info", eye: "scan-eye",

@@ -58,13 +58,44 @@ class PatchTests(unittest.TestCase):
             (destination / "build.rs").write_bytes(b"unexpected")
             self.assertNotEqual(original, deps.tree_digest(destination))
 
+    def test_patch_additions_cannot_escape_or_replace_sources(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            destination = Path(scratch)
+            for path in ["../escape.rs", "src/../escape.rs", "/escape.rs", "src\\escape.rs", "src/file:stream.rs"]:
+                package = {"files": [{"source": "tao-glib-channel.rs", "path": path}]}
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    deps.add_patch_files(destination, package)
+            existing = destination / "src/existing.rs"
+            existing.parent.mkdir()
+            existing.write_bytes(b"original")
+            package = {"files": [{"source": "tao-glib-channel.rs", "path": "src/existing.rs"}]}
+            with self.assertRaises(ValueError):
+                deps.add_patch_files(destination, package)
+            self.assertEqual(existing.read_bytes(), b"original")
+
+    def test_patch_additions_use_only_scoped_resources_and_affect_the_tree_hash(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            destination = Path(scratch)
+            original = deps.tree_digest(destination)
+            package = {"files": [{"source": "../outside.rs", "path": "src/added.rs"}]}
+            with self.assertRaises(ValueError):
+                deps.add_patch_files(destination, package)
+            package["files"][0]["source"] = "tao-glib-channel.rs"
+            deps.add_patch_files(destination, package)
+            self.assertEqual((destination / "src/added.rs").read_bytes(),
+                             (ROOT / "scripts/patches/tao-glib-channel.rs").read_bytes())
+            self.assertNotEqual(original, deps.tree_digest(destination))
+
     def test_official_archive_checksums_and_complete_patched_trees_are_pinned(self):
         policy = deps.manifest()
-        self.assertEqual({p["name"] for p in policy["packages"]}, {"glib", "glib-macros", "gtk3-macros"})
+        packages = {p["name"]: p for p in policy["packages"]}
+        self.assertEqual(set(packages), {"brotli", "tauri-codegen", "tauri", "tauri-runtime",
+                                        "tauri-runtime-wry", "tao", "wry", "muda", "libappindicator",
+                                        "libappindicator-sys", "webkit2gtk", "webkit2gtk-sys", "soup3-sys", "rfd"})
         self.assertEqual(json.loads((ROOT / "scripts/dependency-exceptions.json").read_text())["exceptions"], [])
-        glib = policy["packages"][0]
-        self.assertEqual(glib["advisory"], "RUSTSEC-2024-0429")
-        self.assertIn("&mut p", glib["edits"][1]["after"])
+        self.assertEqual(packages["tao"]["files"], [{"source": "tao-glib-channel.rs",
+                                                   "path": "src/platform_impl/linux/channel.rs"}])
+        self.assertTrue(all("macroEntries" not in p for p in packages.values()))
 
 
 if __name__ == "__main__":

@@ -51,6 +51,9 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       else if (!suspended && kind === "image" && fit && ready) zoom("fit");
     }
     if (data.type === "theme" && (data.theme === "light" || data.theme === "dark")) document.documentElement.dataset.theme = data.theme;
+    if (data.type === "fullscreen" && kind === "video" && typeof data.value === "boolean") {
+      document.getElementById("player")?.mediaKeys?.syncFullscreen(data.value, data.error === true);
+    }
     if (data.type === "size" && kind !== "image" && Number.isFinite(data.value) && data.value >= 1 && data.value <= 2) {
       controlSize = data.value;
       document.body.style.zoom = String(controlSize);
@@ -60,6 +63,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     if (data.type === "zoom" && kind === "image") {
       if (data.value === "fit") zoom("fit");
       else if (Number.isFinite(data.value)) zoom(data.value);
+      else if (Number.isFinite(data.factor) && data.factor > 0) zoom(scale * data.factor);
       else if (data.direction === -1 || data.direction === 1) zoom(scale * (data.direction === 1 ? 1.25 : 0.8));
     }
   });
@@ -199,6 +203,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     const resolution = kind === "video" ? document.getElementById("video-resolution") : null;
     const rates = [1, 1.25, 1.5, 2, 0.75];
     let scrubbing = false, remembered = 1, waiting = false, started = false, playbackError = false, playbackRequest = 0;
+    let syncVideoControls = () => {};
     const span = () => Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0;
     const bufferedRatio = () => {
       if (!span() || !media.buffered || !media.buffered.length) return 0;
@@ -225,6 +230,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
         overlay.setAttribute("aria-label", caption);
         overlay.setAttribute("title", caption + " (Space)");
         spinner.hidden = !active || playing;
+        syncVideoControls();
       }
       const message = playbackError ? "Could not start playback. Try again." : media.ended ? "Playback finished" : active ? (!playing ? "Buffering…" : media.muted || !media.volume ? "Muted" : "Playing") : started || media.currentTime > 0 ? "Paused" : "Ready to play";
       if (status && status.textContent !== message) status.textContent = message;
@@ -341,17 +347,86 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       const focus = document.getElementById("video-focus");
       const fill = document.getElementById("video-fit");
       const screen = document.getElementById("video-screen");
-      let focused = false, filled = false;
-      function setFocus(value) {
-        focused = value;
-        player.classList.toggle("is-focus", focused);
-        focus.setAttribute("aria-pressed", focused ? "true" : "false");
-        focus.setAttribute("aria-label", focused ? "Leave focus mode" : "Enter focus mode");
-        focus.setAttribute("title", (focused ? "Leave focus mode" : "Focus mode") + " (F)");
+      const dock = document.getElementById("video-dock");
+      let idleTimer = null, idle = false, disposed = false, pointerOnControls = false, pointerHeld = false;
+      let keyboardModality = true, keyboardFocus = false, revealOnly = false;
+      const canHideControls = () => !disposed && !suspended && !document.hidden && !media.paused && !media.ended
+        && !waiting && !media.seeking && media.readyState >= 2 && !scrubbing && !pointerOnControls && !pointerHeld && !keyboardFocus;
+      function clearIdleTimer() { clearTimeout(idleTimer); idleTimer = null; }
+      syncVideoControls = () => {
+        if (!canHideControls()) {
+          clearIdleTimer();
+          idle = false;
+          player.classList.remove("is-idle");
+        } else if (idleTimer === null && !idle) {
+          idleTimer = setTimeout(() => {
+            idleTimer = null;
+            if (!canHideControls()) return;
+            idle = true;
+            player.classList.add("is-idle");
+          }, 2600);
+        }
+      };
+      function revealControls(keyboard = false) {
+        if (disposed) return;
+        if (keyboard) {
+          keyboardModality = true;
+          keyboardFocus = dock.contains(document.activeElement);
+        }
+        clearIdleTimer();
+        idle = false;
+        player.classList.remove("is-idle");
+        syncVideoControls();
       }
-      player.mediaKeys.toggleFocus = () => setFocus(!focused);
-      player.mediaKeys.leaveFocus = () => { if (!focused) return false; setFocus(false); return true; };
-      focus.addEventListener("click", player.mediaKeys.toggleFocus);
+      player.mediaKeys.revealControls = revealControls;
+      player.addEventListener("pointermove", () => revealControls());
+      player.addEventListener("focusin", () => revealControls());
+      player.addEventListener("pointerdown", (event) => {
+        revealOnly = idle && event.pointerType === "touch";
+        keyboardModality = false;
+        keyboardFocus = false;
+        pointerHeld = true;
+        revealControls();
+      });
+      for (const name of ["pointerup", "pointercancel"]) {
+        window.addEventListener(name, () => { pointerHeld = false; revealControls(); });
+      }
+      window.addEventListener("blur", () => {
+        pointerHeld = false;
+        pointerOnControls = false;
+        keyboardFocus = false;
+        syncVideoControls();
+      });
+      window.addEventListener("focus", () => revealControls(keyboardModality));
+      dock.addEventListener("pointerenter", () => { pointerOnControls = true; revealControls(); });
+      dock.addEventListener("pointerleave", () => { pointerOnControls = false; revealControls(); });
+      dock.addEventListener("focusin", () => { keyboardFocus = keyboardModality; revealControls(); });
+      dock.addEventListener("focusout", (event) => {
+        keyboardFocus = keyboardModality && dock.contains(event.relatedTarget);
+        revealControls();
+      });
+      document.addEventListener("visibilitychange", syncVideoControls);
+      let fullscreen = false, requestedFullscreen = false, filled = false;
+      player.mediaKeys.syncFullscreen = (value, error) => {
+        fullscreen = value;
+        requestedFullscreen = value;
+        player.classList.toggle("is-fullscreen", fullscreen);
+        focus.setAttribute("aria-pressed", fullscreen ? "true" : "false");
+        focus.setAttribute("aria-label", fullscreen ? "Exit fullscreen" : "Enter fullscreen");
+        focus.setAttribute("title", (fullscreen ? "Exit fullscreen" : "Enter fullscreen") + " (F)");
+        document.getElementById("video-fullscreen-enter").toggleAttribute("hidden", fullscreen);
+        document.getElementById("video-fullscreen-exit").toggleAttribute("hidden", !fullscreen);
+        if (error && status) status.textContent = "Could not change fullscreen. Try again.";
+        revealControls();
+      };
+      function requestFullscreen(value) {
+        requestedFullscreen = value;
+        send("fullscreen", { value });
+        revealControls();
+      }
+      player.mediaKeys.toggleFullscreen = () => requestFullscreen(!requestedFullscreen);
+      player.mediaKeys.leaveFullscreen = () => { if (!fullscreen && !requestedFullscreen) return false; requestFullscreen(false); return true; };
+      focus.addEventListener("click", player.mediaKeys.toggleFullscreen);
       fill.addEventListener("click", () => {
         filled = !filled;
         screen.classList.toggle("is-fill", filled);
@@ -361,25 +436,33 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       });
       let surfaceClick = null;
       const scheduleSurfaceToggle = (event) => {
+        if (revealOnly) { revealOnly = false; return; }
         if ((event?.detail || 1) > 1) return;
         clearTimeout(surfaceClick);
         surfaceClick = setTimeout(() => { surfaceClick = null; togglePlayback(); }, 250);
       };
-      const focusFromDoubleClick = (event) => {
+      const fullscreenFromDoubleClick = (event) => {
         event?.preventDefault?.();
         clearTimeout(surfaceClick);
         surfaceClick = null;
-        player.mediaKeys.toggleFocus();
+        player.mediaKeys.toggleFullscreen();
       };
       overlay.addEventListener("click", scheduleSurfaceToggle);
       media.addEventListener("click", scheduleSurfaceToggle);
-      screen.addEventListener("dblclick", focusFromDoubleClick);
-      document.getElementById("video-close").addEventListener("click", () => send("close"));
-      window.addEventListener("pagehide", () => { clearTimeout(surfaceClick); surfaceClick = null; playbackRequest++; media.pause(); });
+      screen.addEventListener("dblclick", fullscreenFromDoubleClick);
+      window.addEventListener("pagehide", () => {
+        disposed = true;
+        clearIdleTimer();
+        clearTimeout(surfaceClick);
+        surfaceClick = null;
+        playbackRequest++;
+        media.pause();
+      });
     }
     paint();
   }
   document.addEventListener("keydown", (event) => {
+    if (kind === "video") document.getElementById("player")?.mediaKeys?.revealControls(true);
     if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && ["ArrowLeft", "ArrowRight"].includes(event.key)
         && !["INPUT", "SELECT", "TEXTAREA"].includes(event.target?.tagName) && !event.target?.isContentEditable) {
       event.preventDefault();
@@ -398,7 +481,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     }
     if (event.key === "Escape") {
       event.preventDefault();
-      if (kind === "video" && document.getElementById("player")?.mediaKeys?.leaveFocus()) return;
+      if (kind === "video" && document.getElementById("player")?.mediaKeys?.leaveFullscreen()) return;
       send("close");
     }
     else if (kind === "image" && !event.altKey) {
@@ -421,7 +504,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
         if (event.key === "k" || event.key === "K") { event.preventDefault(); keys.togglePlayback(); }
         else if (event.key === "j" || event.key === "J") { event.preventDefault(); keys.skip(-10); }
         else if (event.key === "l" || event.key === "L") { event.preventDefault(); keys.skip(10); }
-        else if (event.key === "f" || event.key === "F") { event.preventDefault(); keys.toggleFocus(); }
+        else if (event.key === "f" || event.key === "F") { event.preventDefault(); keys.toggleFullscreen(); }
       }
     }
   }, true);

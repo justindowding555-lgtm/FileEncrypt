@@ -65,7 +65,7 @@ function fixture(invoke, script = "main", automaticVerification = false, automat
     setTimeout(callback, delay) { const id = ++nextTimer; if (delay === 16) { queueMicrotask(callback); return id; } timers.set(id, { callback, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
   });
-  for (const file of ["explorer-icons.js", "sandbox-viewer.js", "sandbox-hashes.generated.js", "sandbox-content.js", "file-picker.js", "sandbox-preview.js", ...(script === "main" ? ["main.js"] : [])]) {
+  for (const file of ["explorer-icons.js", "file-types.js", "sandbox-viewer.js", "sandbox-hashes.generated.js", "sandbox-content.js", "file-picker.js", "sandbox-preview.js", ...(script === "main" ? ["main.js"] : [])]) {
     vm.runInContext(fs.readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"), context);
   }
   return { context, refs, timers, frames, events, documentHandlers, windowHandlers, resize: () => resizeObservers.forEach((observer) => observer.callback()), count: () => created, evaluate: (code) => vm.runInContext(code, context),
@@ -104,7 +104,7 @@ test("added encrypted files and folder ZIPs verify with an icon before the filen
   const rows = ui.refs.get("file-list").children;
   const heading = rows[0].children[0].children[0];
   assert.match(heading.children[0].className, /is-checking/);
-  assert.match(rows[0].children[0].children[2].className, /file-glyph-file/);
+  assert.match(rows[0].children[0].children[2].className, /file-glyph-encryptedFile/);
   assert.match(rows[1].children[0].children[2].className, /file-glyph-archive/);
   assert.equal(rows[1].children[0].children[2].innerHTML, ui.evaluate('EXPLORER_ICONS.archive'));
   assert.equal(heading.children[1].textContent, "one.fenc");
@@ -180,12 +180,12 @@ test("ZIP encryption selects the shared archive once and does not re-add removed
   assert.equal(ui.evaluate("state.fileSet.size"), 1);
 });
 
-test("verified original filenames clear on key loss and stay hidden for failed verification", () => {
+test("verified original filenames and type icons clear on key loss and failed verification", () => {
   const ui = fixture();
   ui.evaluate('state.keyLoaded=true; state.keyFingerprint="1234"; state.keyRevision=1; state.archiveClasses.set(pathIdentity("C:/bundle.zip"),{state:"recognized"}); addSelectedFiles(["C:/opaque.fenc","C:/bundle.zip","C:/plain.zip"]); fileVerification.entries.set("C:/opaque.fenc",{state:"verified",originalName:"secret.txt"}); updateFileVerification("C:/opaque.fenc"); fileVerification.entries.set("C:/bundle.zip",{state:"verified",originalName:"private.zip"}); updateFileVerification("C:/bundle.zip")');
   const row = ui.refs.get("file-list").children[0];
   const glyphs = ui.refs.get("file-list").children.map((item) => item.children[0].children[2]);
-  const icons = glyphs.map((glyph) => glyph.innerHTML);
+  const hiddenIcons = ui.evaluate('[EXPLORER_ICONS.encryptedFile, EXPLORER_ICONS.archive, EXPLORER_ICONS.archive]');
   assert.match(glyphs[0].className, /file-glyph-text/);
   assert.match(glyphs[1].className, /file-glyph-archive/);
   assert.match(glyphs[2].className, /file-glyph-archive/);
@@ -195,8 +195,8 @@ test("verified original filenames clear on key loss and stay hidden for failed v
   ui.evaluate('applyStatus({keyLoaded:false,startupKeyUnavailable:true,fingerprint:null,keyRevision:2},false)');
   assert.equal(name.textContent, "opaque.fenc");
   assert.match(row.children[0].children[1].textContent, /Encrypted file/);
-  assert.deepEqual(glyphs.map((glyph) => glyph.innerHTML), icons);
-  assert.match(row.children[0].children[2].className, /file-glyph-text/);
+  assert.deepEqual(glyphs.map((glyph) => glyph.innerHTML), Array.from(hiddenIcons));
+  assert.match(row.children[0].children[2].className, /file-glyph-encryptedFile/);
   assert.equal(name.title, "C:/opaque.fenc");
   assert.match(detail.textContent, /Encrypted file · Key disconnected/);
   assert.doesNotMatch(detail.textContent, /secret|TXT/);
@@ -204,11 +204,43 @@ test("verified original filenames clear on key loss and stay hidden for failed v
   assert.equal(name.textContent, "opaque.fenc");
   assert.match(detail.textContent, /Encrypted file · Verification failed/);
   assert.doesNotMatch(detail.textContent, /untrusted|TXT/);
-  assert.deepEqual(glyphs.map((glyph) => glyph.innerHTML), icons);
+  assert.deepEqual(glyphs.map((glyph) => glyph.innerHTML), Array.from(hiddenIcons));
   ui.evaluate('renderFiles()');
-  assert.deepEqual(ui.refs.get("file-list").children.map((item) => item.children[0].children[2].innerHTML), icons);
-  ui.evaluate('state.files=[]; state.fileSet.clear(); renderFiles()');
-  assert.equal(ui.evaluate('selectedFileKinds.size'), 0);
+  assert.deepEqual(ui.refs.get("file-list").children.map((item) => item.children[0].children[2].innerHTML), Array.from(hiddenIcons));
+});
+
+test("key loss, emergency lock, and key replacement hide decrypted media types until verified again", () => {
+  const statuses = [
+    { keyLoaded: false, fingerprint: "1234", keyRevision: 1 },
+    { keyLoaded: false, startupKeyUnavailable: true, fingerprint: null, keyRevision: 2 },
+    { keyLoaded: true, emergencyLocked: true, fingerprint: "1234", keyRevision: 2 },
+    { keyLoaded: true, fingerprint: "other", keyRevision: 2 },
+  ];
+  for (const status of statuses) {
+    const ui = fixture();
+    ui.evaluate('state.keyLoaded=true; state.keyFingerprint="1234"; state.keyRevision=1; addSelectedFiles(["C:/image.fenc","C:/audio.fenc","C:/video.fenc","C:/archive.fenc","C:/plain.png"])');
+    const types = ["image", "audio", "video", "archive"];
+    for (const [index, extension] of ["png", "mp3", "mp4", "zip"].entries()) {
+      ui.context.path = `C:/${types[index]}.fenc`;
+      ui.context.originalName = `secret.${extension}`;
+      ui.evaluate('fileVerification.entries.set(path,{state:"verified",originalName}); updateFileVerification(path)');
+    }
+    const glyphs = () => ui.refs.get("file-list").children.map((row) => row.children[0].children[2]);
+    assert.deepEqual(glyphs().map((glyph) => glyph.className), [...types, "image"].map((kind) => `file-glyph file-glyph-${kind}`));
+    ui.context.status = status;
+    ui.evaluate('applyStatus(status,false)');
+    const hiddenKinds = ["encryptedFile", "encryptedFile", "encryptedFile", "encryptedFile", "image"].map((kind) => `file-glyph file-glyph-${kind}`);
+    assert.deepEqual(glyphs().map((glyph) => glyph.className), hiddenKinds);
+    ui.evaluate('renderFiles()');
+    assert.deepEqual(glyphs().map((glyph) => glyph.className), hiddenKinds);
+    ui.evaluate('state.keyLoaded=true; state.keyDisconnected=false; fileVerification.entries.set("C:/image.fenc",{state:"verified",originalName:"secret.png"}); updateFileVerification("C:/image.fenc")');
+    assert.equal(glyphs()[0].className, "file-glyph file-glyph-image");
+    for (const verificationState of ["pending", "checking", "failed", "deferred"]) {
+      ui.context.verificationState = verificationState;
+      ui.evaluate('fileVerification.entries.set("C:/image.fenc",{state:verificationState,originalName:"secret.png"}); updateFileVerification("C:/image.fenc")');
+      assert.equal(glyphs()[0].className, "file-glyph file-glyph-encryptedFile");
+    }
+  }
 });
 
 test("automatic verification handles large selections in bounded batches", async () => {
@@ -807,7 +839,7 @@ test("folder names open with one click without selecting or accepting files", as
   ui.evaluate("filePicker.init(); filePicker.open()"); await settle();
   const folderButton = pickerButton(ui, folder);
   assert.equal(folderButton.attributes.get("aria-label"), "Open folder folder");
-  assert.equal(folderButton.children[4].textContent, "Open ›");
+  assert.equal(folderButton.children[4].children[0].innerHTML, ui.evaluate('EXPLORER_ICONS.chevron'));
   folderButton.handlers.get("click")(); await settle();
   assert.equal(ui.refs.get("picker-path").value, folder);
   assert.equal(ui.refs.get("picker-selection").textContent, "0 items selected");
@@ -3320,9 +3352,10 @@ test("video playback rejection restores an actionable overlay and retry clears t
   assert.equal(viewer.elements.get("player").classList.classes.has("has-playback-error"), false);
 });
 
-test("video shortcuts respect sliders and Escape leaves focus before closing the preview", () => {
+test("video shortcuts respect sliders and Escape exits fullscreen before closing the preview", () => {
   const viewer = viewerFixture("video", { readyState: 4 });
   const player = viewer.elements.get("player");
+  const acknowledge = (value) => viewer.handlers.get("message")({ source: viewer.parent, data: { channel: "fileencrypt-preview", type: "fullscreen", value } });
   const key = (value, target) => viewer.handlers.get("keydown")({ key: value, target, preventDefault() {} });
   key("k");
   assert.equal(viewer.media.paused, false);
@@ -3335,27 +3368,36 @@ test("video shortcuts respect sliders and Escape leaves focus before closing the
   key("ArrowRight");
   assert.equal(viewer.media.currentTime, 5);
   key("f", { tagName: "INPUT" });
-  assert.equal(player.classList.classes.has("is-focus"), false);
+  assert.equal(player.classList.classes.has("is-fullscreen"), false);
   key("f");
-  assert.equal(player.classList.classes.has("is-focus"), true);
+  assert.equal(viewer.sent.at(-1).type, "fullscreen");
+  assert.equal(viewer.sent.at(-1).value, true);
+  assert.equal(player.classList.classes.has("is-fullscreen"), false, "wait for the native window acknowledgement");
+  acknowledge(true);
+  assert.equal(player.classList.classes.has("is-fullscreen"), true);
   assert.equal(viewer.elements.get("video-focus").attributes["aria-pressed"], "true");
   const messages = viewer.sent.length;
   key("Escape");
-  assert.equal(player.classList.classes.has("is-focus"), false);
-  assert.equal(viewer.sent.length, messages);
+  assert.equal(viewer.sent.length, messages + 1);
+  assert.equal(viewer.sent.at(-1).type, "fullscreen");
+  assert.equal(viewer.sent.at(-1).value, false);
+  acknowledge(false);
+  assert.equal(player.classList.classes.has("is-fullscreen"), false);
   viewer.elements.get("video-fit").handlers.get("click")();
   assert.equal(viewer.elements.get("video-screen").classList.classes.has("is-fill"), true);
   assert.equal(viewer.elements.get("video-fit").attributes["aria-label"], "Fit entire video");
   viewer.elements.get("video-fit").handlers.get("click")();
   assert.equal(viewer.elements.get("video-screen").classList.classes.has("is-fill"), false);
   viewer.elements.get("video-screen").handlers.get("dblclick")();
-  assert.equal(player.classList.classes.has("is-focus"), true);
+  acknowledge(true);
+  assert.equal(player.classList.classes.has("is-fullscreen"), true);
   key("Escape");
+  acknowledge(false);
   key("Escape");
   assert.equal(viewer.sent.at(-1).type, "close");
 });
 
-test("a video surface click waits, and a double-click toggles focus without starting playback", () => {
+test("a video surface click waits, and a double-click requests fullscreen without starting playback", () => {
   const viewer = viewerFixture("video", { readyState: 4 });
   const player = viewer.elements.get("player");
   const overlay = viewer.elements.get("video-overlay-play");
@@ -3367,7 +3409,8 @@ test("a video surface click waits, and a double-click toggles focus without star
   surface(overlay.handlers, 1);
   surface(overlay.handlers, 2);
   doubleClick();
-  assert.equal(player.classList.classes.has("is-focus"), true);
+  assert.equal(viewer.sent.at(-1).type, "fullscreen");
+  assert.equal(viewer.sent.at(-1).value, true);
   assert.equal(viewer.media.paused, true);
   assert.equal(viewer.timers.size, 0);
   assert.equal(plays, 0);
@@ -3377,7 +3420,8 @@ test("a video surface click waits, and a double-click toggles focus without star
   surface(viewer.mediaHandlers, 1);
   surface(viewer.mediaHandlers, 2);
   doubleClick();
-  assert.equal(player.classList.classes.has("is-focus"), false);
+  assert.equal(viewer.sent.at(-1).value, false);
+  assert.equal(player.classList.classes.has("is-fullscreen"), false);
   assert.equal(viewer.media.paused, true);
   assert.equal(viewer.timers.size, 0);
   assert.equal(plays, 0);
@@ -3393,6 +3437,176 @@ test("a video surface click waits, and a double-click toggles focus without star
   viewer.flush();
   assert.equal(viewer.media.paused, true);
   assert.equal(plays, 1);
+});
+
+test("fullscreen uses the native window, acknowledges actual state, and restores the previous mode", async () => {
+  for (const initiallyFullscreen of [false, true]) {
+    const ui = fixture();
+    const changes = [];
+    ui.context.window.__TAURI__.window = { getCurrentWindow: () => ({
+      isFullscreen: async () => initiallyFullscreen,
+      setFullscreen: async (value) => { changes.push(value); },
+    }) };
+    ui.evaluate('previewWindow.kind="video"; previewWindow.frame=createSandboxFrame({kind:"video",mime:"video/mp4",data:""}, "clip.mp4")');
+    const frame = ui.evaluate("previewWindow.frame");
+    ui.evaluate('handlePrivatePreviewMessage({source:previewWindow.frame.contentWindow,origin:"null",data:{channel:"fileencrypt-preview",type:"fullscreen",value:true}})');
+    await ui.evaluate("previewFullscreen.task");
+    assert.deepEqual(changes, [true]);
+    assert.equal(ui.evaluate("previewFullscreen.active"), true);
+    assert.equal(frame.contentWindow.messages.at(-1).value, true);
+    await ui.evaluate("setPrivateVideoFullscreen(false)");
+    assert.deepEqual(changes, [true, initiallyFullscreen]);
+    assert.equal(ui.evaluate("previewFullscreen.active"), false);
+    assert.equal(frame.contentWindow.messages.at(-1).value, false);
+  }
+});
+
+test("closing during a native fullscreen request restores the window without reviving the preview", async () => {
+  const ui = fixture();
+  const changes = [];
+  let entered;
+  ui.context.window.__TAURI__.window = { getCurrentWindow: () => ({
+    isFullscreen: async () => false,
+    setFullscreen(value) {
+      changes.push(value);
+      return value ? new Promise((resolve) => { entered = resolve; }) : Promise.resolve();
+    },
+  }) };
+  ui.evaluate('previewWindow.kind="video"; previewWindow.frame=createSandboxFrame({kind:"video",mime:"video/mp4",data:""}, "clip.mp4"); void setPrivateVideoFullscreen(true)');
+  await settle();
+  assert.deepEqual(changes, [true]);
+  ui.evaluate("clearPrivatePreview()");
+  entered();
+  await ui.evaluate("previewFullscreen.task");
+  assert.deepEqual(changes, [true, false]);
+  assert.equal(ui.evaluate("previewWindow.frame"), null);
+  assert.equal(ui.evaluate("previewFullscreen.active"), false);
+});
+
+test("fullscreen rejects unrelated frames and restores its button after a native failure", async () => {
+  const ui = fixture();
+  let requests = 0;
+  ui.context.window.__TAURI__.window = { getCurrentWindow: () => ({
+    isFullscreen: async () => false,
+    setFullscreen: async () => { requests++; throw new Error("Fullscreen refused"); },
+  }) };
+  ui.evaluate('previewWindow.kind="video"; previewWindow.frame=createSandboxFrame({kind:"video",mime:"video/mp4",data:""}, "clip.mp4")');
+  ui.evaluate('handlePrivatePreviewMessage({source:{},origin:"null",data:{channel:"fileencrypt-preview",type:"fullscreen",value:true}})');
+  await ui.evaluate("previewFullscreen.task");
+  assert.equal(requests, 0);
+  await ui.evaluate("setPrivateVideoFullscreen(true)");
+  const reply = ui.evaluate("previewWindow.frame.contentWindow.messages.at(-1)");
+  assert.equal(requests, 1);
+  assert.equal(reply.value, false);
+  assert.equal(reply.error, true);
+  const viewer = viewerFixture("video", { readyState: 4 });
+  viewer.elements.get("video-focus").handlers.get("click")();
+  viewer.handlers.get("message")({ source: viewer.parent, data: reply });
+  assert.equal(viewer.elements.get("video-focus").attributes["aria-label"], "Enter fullscreen");
+  assert.equal(viewer.elements.get("player").classList.classes.has("is-fullscreen"), false);
+  assert.equal(viewer.elements.get("player-state").textContent, "Could not change fullscreen. Try again.");
+});
+
+test("video controls hide after playback inactivity and pointer movement restores them", () => {
+  const viewer = viewerFixture("video", { readyState: 4 });
+  const player = viewer.elements.get("player");
+  const idle = () => player.classList.classes.has("is-idle");
+  viewer.flush();
+  assert.equal(idle(), false, "paused controls stay visible");
+  viewer.elements.get("player-play").handlers.get("click")();
+  viewer.mediaHandlers.get("timeupdate")();
+  viewer.flush();
+  assert.equal(idle(), true, "media progress must not reset the inactivity timer");
+  player.handlers.get("pointermove")();
+  assert.equal(idle(), false);
+  viewer.flush();
+  assert.equal(idle(), true);
+  viewer.elements.get("player-play").handlers.get("click")();
+  viewer.flush();
+  assert.equal(idle(), false);
+});
+
+test("video controls remain visible during hover, seeking, buffering, and pointer holds", () => {
+  const viewer = viewerFixture("video", { readyState: 4 });
+  const player = viewer.elements.get("player");
+  const dock = viewer.elements.get("video-dock");
+  const seek = viewer.elements.get("player-seek");
+  const idle = () => player.classList.classes.has("is-idle");
+  viewer.elements.get("player-play").handlers.get("click")();
+  dock.handlers.get("pointerenter")();
+  viewer.flush();
+  assert.equal(idle(), false);
+  dock.handlers.get("pointerleave")();
+  viewer.flush();
+  assert.equal(idle(), true);
+  player.handlers.get("pointerdown")({ pointerType: "mouse" });
+  viewer.flush();
+  assert.equal(idle(), false);
+  viewer.handlers.get("pointerup")();
+  seek.handlers.get("pointerdown")();
+  viewer.flush();
+  assert.equal(idle(), false, "do not hide a scrubber while it is held");
+  seek.handlers.get("pointercancel")();
+  viewer.flush();
+  assert.equal(idle(), true);
+  viewer.mediaHandlers.get("waiting")();
+  viewer.flush();
+  assert.equal(idle(), false);
+  viewer.mediaHandlers.get("playing")();
+  viewer.flush();
+  assert.equal(idle(), true);
+  viewer.media.ended = true;
+  viewer.mediaHandlers.get("ended")();
+  viewer.flush();
+  assert.equal(idle(), false);
+});
+
+test("keyboard focus keeps video controls visible and touch reveals without pausing", () => {
+  const viewer = viewerFixture("video", { readyState: 4 });
+  const player = viewer.elements.get("player");
+  const dock = viewer.elements.get("video-dock");
+  const play = viewer.elements.get("player-play");
+  dock.children = [play];
+  play.handlers.get("click")();
+  viewer.flush();
+  assert.equal(player.classList.classes.has("is-idle"), true);
+  viewer.context.document.activeElement = play;
+  viewer.handlers.get("keydown")({ key: "Tab", preventDefault() {} });
+  dock.handlers.get("focusin")();
+  viewer.flush();
+  assert.equal(player.classList.classes.has("is-idle"), false);
+  viewer.context.document.activeElement = null;
+  dock.handlers.get("focusout")({ relatedTarget: null });
+  viewer.flush();
+  assert.equal(player.classList.classes.has("is-idle"), true);
+  player.handlers.get("pointerdown")({ pointerType: "touch" });
+  viewer.handlers.get("pointerup")();
+  viewer.mediaHandlers.get("click")({ detail: 1 });
+  assert.equal(player.classList.classes.has("is-idle"), false);
+  viewer.flush();
+  assert.equal(viewer.media.paused, false, "first touch reveals hidden controls");
+  player.handlers.get("pointerdown")({ pointerType: "touch" });
+  viewer.handlers.get("pointerup")();
+  viewer.mediaHandlers.get("click")({ detail: 1 });
+  viewer.handlers.get("pagehide")();
+  assert.equal(viewer.timers.size, 0, "closing cancels both inactivity and surface-click timers");
+});
+
+test("video shortcut help belongs to the preview header and Escape dismisses it first", async () => {
+  const ui = fixture();
+  await ui.evaluate("initPrivatePreview({ inline: true })");
+  ui.evaluate('previewWindow.closed=false; updatePrivatePreviewToolbar({item:{name:"clip.mp4",kind:"video"}})');
+  const help = ui.refs.get("preview-video-help");
+  assert.equal(help.hidden, false);
+  help.open = true;
+  ui.documentHandlers.get("keydown")({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.equal(help.open, false);
+  assert.equal(ui.evaluate("previewWindow.closed"), false);
+  assert.equal(ui.context.document.activeElement, ui.refs.get("preview-video-shortcuts"));
+  help.open = true;
+  ui.evaluate('updatePrivatePreviewToolbar({item:{name:"song.mp3",kind:"audio"}})');
+  assert.equal(help.hidden, true);
+  assert.equal(help.open, false);
 });
 
 test("audio player seeks, changes volume, and toggles playback from its controls", () => {
@@ -3489,6 +3703,7 @@ function viewerControl() {
     setAttribute(name, value) { this.attributes[name] = value; },
     toggleAttribute(name, force) { if (force) this.attributes[name] = ""; else delete this.attributes[name]; },
     addEventListener(name, action) { handlers.set(name, action); },
+    contains(target) { return this === target || (this.children || []).some((child) => child.contains?.(target)); },
   };
 }
 
@@ -3755,6 +3970,35 @@ test("pinch zoom changes image scale, clamps extreme gestures, and preserves nor
   assert.equal(viewerFixture("audio").stageHandlers.has("gesturestart"), false);
 });
 
+test("native pinch factors compose with frame zoom without waiting for parent reports", () => {
+  const viewer = viewerFixture();
+  const message = (data) => viewer.handlers.get("message")({ source: viewer.parent, data: { channel: "fileencrypt-preview", type: "zoom", ...data } });
+  message({ value: 1 });
+  message({ factor: 1.5 });
+  message({ factor: 1.5 });
+  assert.equal(viewer.sent.at(-1).scale, 2.25);
+  viewer.stageHandlers.get("wheel").action({ ctrlKey: true, deltaY: 30, deltaMode: 0, clientX: 200, clientY: 180, preventDefault() {} });
+  const wheelScale = viewer.sent.at(-1).scale;
+  message({ factor: 0.8 });
+  assert.equal(viewer.sent.at(-1).scale, wheelScale * 0.8);
+  message({ factor: 5 });
+  assert.equal(viewer.sent.at(-1).scale, 4);
+  const count = viewer.sent.length;
+  for (const factor of [0, -1, Infinity, NaN, "2"]) message({ factor });
+  assert.equal(viewer.sent.length, count);
+});
+
+test("touchpad zoom is blocked before opening any preview and ordinary scrolling is preserved", () => {
+  const ui = fixture();
+  const wheel = ui.windowHandlers.get("wheel");
+  let prevented = 0;
+  wheel({ ctrlKey: true, deltaY: -30, preventDefault() { prevented++; } });
+  wheel({ ctrlKey: false, deltaY: -30, preventDefault() { prevented++; } });
+  assert.equal(prevented, 1);
+  assert.equal(ui.evaluate("previewWindow.scale"), null);
+  assert.equal(ui.refs.has("preview-content"), false);
+});
+
 test("image selection is cleared on entry and clicking, and Ctrl or Cmd A cannot select the image", () => {
   let cleared = 0;
   const selection = { rangeCount: 1, removeAllRanges() { this.rangeCount = 0; cleared++; } };
@@ -3903,6 +4147,7 @@ test("image navigation reuses the window and clears the previous image before lo
   assert.equal(ui.refs.get("preview-previous-image").disabled, false);
   assert.ok(calls.includes("cancel_sandbox_preview_read"));
   assert.ok(!calls.includes("open_sandbox_preview"));
+  assert.ok(!calls.includes("set_inline_image_pinch"));
 });
 
 test("only the active opaque frame can report decoder failures or request closing", async () => {
@@ -4166,6 +4411,65 @@ function explorerFixture(items) {
   return ui;
 }
 
+test("file lists, picker, and sandbox share type icons without changing preview formats", async () => {
+  const files = [
+    { name: "script.PY", kind: "text", icon: "code" },
+    { name: "data.csv", kind: "text", icon: "spreadsheet" },
+    { name: "budget.xlsx", kind: "unsupported", icon: "spreadsheet" },
+    { name: "report.pdf", kind: "pdf", icon: "text" },
+    { name: "letter.docx", kind: "unsupported", icon: "text" },
+    { name: "logo.svg", kind: "text", icon: "image" },
+    { name: "opaque.fenc", kind: "unsupported", icon: "encryptedFile" },
+    { name: "unknown.custom", kind: "unsupported", icon: "file" },
+    { name: "extensionless", kind: "image", icon: "file" },
+  ];
+  const ui = fixture(async (command) => command === "browse_file_picker"
+    ? pickerDirectory("C:/vault", files.map(({ name }) => pickerEntry(`C:/vault/${name}`))) : undefined);
+  ui.context.paths = files.map(({ name }) => `C:/vault/${name}`);
+  ui.evaluate('addSelectedFiles(paths); filePicker.init(); filePicker.open()');
+  await settle();
+  ui.context.catalogItems = files.map(({ name, kind }, id) => ({ id, name, kind }));
+  ui.evaluate('sandbox.items=catalogItems; sandbox.sessionId="explorer"; indexSandboxFiles(); renderSandboxExplorer()');
+  for (const [index, file] of files.entries()) {
+    const expected = ui.evaluate(`EXPLORER_ICONS.${file.icon}`);
+    assert.equal(ui.refs.get("file-list").children[index].children[0].children[2].innerHTML, expected);
+    assert.equal(pickerButton(ui, `C:/vault/${file.name}`).children[0].innerHTML, expected);
+    const row = ui.refs.get("sandbox-list").children.find((row) => row.children[0].sandboxItemId === index);
+    assert.equal(row.children[0].children[0].innerHTML, expected);
+    ui.context.propertyEntry = ui.evaluate(`sandbox.entries.find((entry) => entry.id === ${index})`);
+    ui.evaluate('showSandboxProperties(propertyEntry)');
+    assert.equal(ui.refs.get("sandbox-property-icon").children[0].innerHTML, expected);
+    ui.refs.get("sandbox-properties").close();
+    assert.equal(ui.evaluate(`sandbox.entries.find((entry) => entry.id === ${index}).kind`), file.kind);
+  }
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
+test("picker replaces decrypted code icons with locked files when the key is lost", async () => {
+  let finishNames;
+  const path = "C:/vault/opaque.fenc";
+  const ui = fixture(async (command) => {
+    if (command === "browse_file_picker") return pickerDirectory("C:/vault", [pickerEntry(path)]);
+    if (command === "read_file_picker_names") return new Promise((resolve) => { finishNames = resolve; });
+  });
+  ui.evaluate('state.keyLoaded=true; state.keyFingerprint="1234"; state.keyRevision=1; filePicker.init(); filePicker.open()');
+  await settle();
+  const row = pickerButton(ui, path);
+  const glyph = row.children[0];
+  assert.equal(glyph.innerHTML, ui.evaluate('EXPLORER_ICONS.encryptedFile'));
+  finishNames([{ input: path, originalName: "private.py" }]);
+  await settle();
+  assert.equal(pickerButton(ui, path).children[0].innerHTML, ui.evaluate('EXPLORER_ICONS.code'));
+  assert.equal(pickerButton(ui, path).children[1].title, "private.py");
+  assert.equal(pickerButton(ui, path).children[3].textContent, "PY file");
+  ui.evaluate('applyStatus({keyLoaded:false,startupKeyUnavailable:true,fingerprint:null,keyRevision:2},false)');
+  assert.equal(pickerButton(ui, path).children[0].innerHTML, ui.evaluate('EXPLORER_ICONS.encryptedFile'));
+  assert.equal(pickerButton(ui, path).children[1].textContent, "opaque.fenc");
+  assert.equal(pickerButton(ui, path).children[1].title, "opaque.fenc");
+  assert.equal(pickerButton(ui, path).children[3].textContent, "Encrypted file");
+  ui.refs.get("picker-cancel").handlers.get("click")();
+});
+
 test("explorer groups paths into folders and opens the correct file when names repeat", () => {
   const ui = explorerFixture([
     { id: 0, name: "Projects/April/report.txt", kind: "text" },
@@ -4213,7 +4517,7 @@ test("explorer search spans nested folders and respects the selected file type",
   ]);
   ui.evaluate('navigateSandbox("Projects"); sandbox.query="SUNSET"; renderSandboxExplorer()');
   assert.equal(ui.refs.get("sandbox-list").children.length, 2);
-  assert.equal(ui.refs.get("sandbox-list").children[0].children[0].children[2].textContent, "Photos/Holidays");
+  assert.equal(ui.refs.get("sandbox-list").children[0].children[0].children[2].textContent, "MD file · Photos/Holidays");
   ui.evaluate('navigateSandbox("", "image"); sandbox.query="sunset"; renderSandboxExplorer()');
   assert.equal(ui.refs.get("sandbox-list").children.length, 1);
   assert.equal(ui.refs.get("sandbox-list").children[0].children[0].sandboxItemId, 0);
@@ -4323,6 +4627,74 @@ test("closing the explorer cannot revive a late preview-window response", async 
   assert.equal(ui.evaluate("sandbox.openedItemId"), null);
   assert.equal(ui.refs.has("sandbox-preview"), false);
   assert.equal(ui.evaluate("sandbox.loading"), false);
+  ui.evaluate("resetSandbox()");
+});
+
+test("inline image preview enables trackpad pinch only while that image is visible", async () => {
+  const pinch = [];
+  let image = false;
+  const ui = fixture(async (command, args) => {
+    if (command === "set_inline_image_pinch") pinch.push(args);
+    if (command === "open_inline_sandbox_preview") {
+      image = args.itemId === 0;
+      return { sessionId: "1", item: { id: args.itemId, name: image ? "photo.png" : "notes.txt", kind: image ? "image" : "text" }, navigation: { index: 1, total: 1 } };
+    }
+    if (command === "read_sandbox_preview") return image
+      ? { kind: "image", mime: "image/png", data: "cHJpdmF0ZQ==" }
+      : { kind: "text", mime: "text/plain", data: "aGVsbG8=" };
+  });
+  ui.evaluate('sandbox.sessionId="1"; sandbox.items=[{id:0,name:"photo.png",kind:"image"},{id:1,name:"notes.txt",kind:"text"}]; indexSandboxFiles(); renderSandboxExplorer()');
+  const initialRequest = ui.evaluate("previewWindow.pinchRequest");
+  assert.ok(initialRequest > 1000, "Requests must not restart at zero after a frontend reload");
+  await ui.evaluate("viewSandboxFile(sandbox.items[0])");
+  assert.deepEqual(pinch.map((args) => args.enabled), [true]);
+  const frame = ui.refs.get("preview-content").children[0];
+  const pinchEvent = ui.events.get("sandbox-image-pinch");
+  await pinchEvent({ payload: 2 });
+  assert.equal(frame.contentWindow.messages.at(-1).type, "zoom");
+  assert.equal(frame.contentWindow.messages.at(-1).factor, 2);
+  await pinchEvent({ payload: 1.5 });
+  assert.equal(frame.contentWindow.messages.at(-1).factor, 1.5);
+  const zoomMessages = frame.contentWindow.messages.filter((message) => message.type === "zoom").length;
+  await pinchEvent({ payload: 1 });
+  assert.equal(frame.contentWindow.messages.filter((message) => message.type === "zoom").length, zoomMessages);
+  await ui.refs.get("preview-close").handlers.get("click")();
+  assert.equal(ui.evaluate("previewWindow.retained"), true);
+  let prevented = false;
+  ui.windowHandlers.get("wheel")({ ctrlKey: true, deltaY: -30, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, "Browser zoom must be blocked outside a sandbox preview");
+  await pinchEvent({ payload: 1.5 });
+  assert.equal(frame.contentWindow.messages.filter((message) => message.type === "zoom").length, zoomMessages);
+  assert.deepEqual(pinch.map((args) => args.enabled), [true, false]);
+  await ui.evaluate("viewSandboxFile(sandbox.items[0])");
+  assert.deepEqual(pinch.map((args) => args.enabled), [true, false, true]);
+  await ui.evaluate("viewSandboxFile(sandbox.items[1])");
+  assert.deepEqual(pinch.map((args) => args.enabled), [true, false, true, false]);
+  assert.deepEqual(pinch.map((args) => args.request), [1, 2, 3, 4].map((value) => initialRequest + value));
+  const textFrame = ui.refs.get("preview-content").children[0];
+  const before = textFrame.contentWindow.messages.length;
+  await pinchEvent({ payload: 1.5 });
+  assert.equal(textFrame.contentWindow.messages.length, before);
+  ui.evaluate("resetSandbox()");
+});
+
+test("inline pinch stays disabled until decoding completes and after a preview error", async () => {
+  const pinch = [];
+  const ui = fixture(async (command, args) => {
+    if (command === "set_inline_image_pinch") pinch.push(args.enabled);
+    if (command === "open_inline_sandbox_preview") return { sessionId: "1", item: { id: 0, name: "photo.png", kind: "image" } };
+    if (command === "read_sandbox_preview") return { kind: "image", mime: "image/png", data: "cHJpdmF0ZQ==" };
+  }, "main", false, false);
+  ui.evaluate('sandbox.sessionId="1"; sandbox.items=[{id:0,name:"photo.png",kind:"image"}]; indexSandboxFiles()');
+  const opening = ui.evaluate("viewSandboxFile(sandbox.items[0])");
+  await settle();
+  assert.deepEqual(pinch, []);
+  ui.context.activeFrame = ui.refs.get("preview-content").children[0];
+  ui.evaluate('handlePrivatePreviewMessage({source:activeFrame.contentWindow,origin:"null",data:{channel:"fileencrypt-preview",type:"ready",kind:"image"}})');
+  await opening;
+  assert.deepEqual(pinch, [true]);
+  await ui.evaluate('showPrivatePreviewError("This image could not be displayed.")');
+  assert.deepEqual(pinch, [true, false]);
   ui.evaluate("resetSandbox()");
 });
 
@@ -5708,13 +6080,13 @@ test("archive dismissal preserves its list, ignores old close events, and clears
   }
 });
 
-test("deletion stays visible when advanced options close and updates live in Settings", async () => {
+test("deletion warnings stay visible and Settings updates live", async () => {
   const ui = fixture(async (command) => {
     if (command === "get_status") return savedKeyStatus;
     if (command === "restore_selected_files") return { paths: [], roots: {} };
   });
   await ui.evaluate("init()");
-  ui.evaluate('$("remove-original").checked=true; $("advanced-options").open=false; renderControls()');
+  ui.evaluate('$("remove-original").checked=true; renderControls()');
   assert.equal(ui.refs.get("deletion-warning").hidden, false);
   assert.match(ui.refs.get("advanced-state").textContent, /Deletion on/);
   ui.refs.get("open-settings").handlers.get("click")();

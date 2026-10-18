@@ -89,25 +89,26 @@ def apply_edits(directory, edits):
             raise ValueError(f"Dependency patch context changed: {edit['glob']} expected {edit['count']}, got {changes}")
 
 
-def adapt_macros(directory, package):
-    if "macroEntries" not in package:
-        return
-    path = directory / "src/lib.rs"
-    contents = path.read_text(encoding="utf-8")
-    pattern = r"#\[proc_macro_error\]\n(pub fn [^\n]+ \{\n)(.*?)(^\})"
-
-    def wrap(match):
-        body = "".join("    " + line if line.strip() else line for line in match[2].splitlines(keepends=True))
-        function = re.search(r"pub fn (\w+)", match[1])[1]
-        expression = "true" if function in package.get("expressionEntries", []) else "false"
-        return match[1] + f"    crate::macro_errors::run({expression}, || {{\n" + body + "    })\n}"
-
-    contents, count = re.subn(pattern, wrap, contents, flags=re.MULTILINE | re.DOTALL)
-    if count != package["macroEntries"]:
-        raise ValueError("Macro entry point patch context changed")
-    path.write_bytes(contents.encode())
-    helper = (ROOT / "scripts/patches/macro-errors.rs").read_text(encoding="utf-8")
-    (directory / "src/macro_errors.rs").write_bytes(helper.encode())
+def add_patch_files(directory, package):
+    resources = ROOT / "scripts/patches"
+    for addition in package.get("files", []):
+        source_name = addition["source"]
+        relative = PurePosixPath(addition["path"])
+        if (not re.fullmatch(r"[a-z0-9_-]+\.rs", source_name)
+                or relative.is_absolute() or ".." in relative.parts
+                or relative.as_posix() != addition["path"]
+                or not relative.parts or relative.parts[0] != "src"
+                or relative.suffix != ".rs" or "\\" in addition["path"] or ":" in addition["path"]):
+            raise ValueError("Unsafe dependency patch addition")
+        source = resources / source_name
+        target = directory.joinpath(*relative.parts)
+        if (source.is_symlink() or not source.is_file() or source.stat().st_size > 64 * 1024
+                or source.resolve().parent != resources.resolve()
+                or not target.resolve().is_relative_to(directory.resolve())
+                or target.exists() or target.is_symlink()):
+            raise ValueError("Invalid dependency patch addition source or destination")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source.read_bytes())
 
 
 def archive_bytes(package):
@@ -131,11 +132,17 @@ def archive_bytes(package):
 
 def manifest():
     policy = json.loads((ROOT / "scripts/dependency-patches.json").read_text())
-    if policy["schema"] != 1 or len(policy["packages"]) != 3:
+    if policy["schema"] != 1 or not 1 <= len(policy["packages"]) <= 32:
         raise ValueError("Invalid dependency patch manifest")
+    names = set()
     for package in policy["packages"]:
         if not re.fullmatch(r"[a-z0-9-]+", package["name"]) or not re.fullmatch(r"\d+\.\d+\.\d+", package["version"]):
             raise ValueError("Invalid dependency package identity")
+        if package["name"] in names:
+            raise ValueError("Duplicate dependency package identity")
+        names.add(package["name"])
+        if len(package.get("files", [])) > 8:
+            raise ValueError("Dependency patch exceeds its source addition budget")
         for field in ("archiveSha256", "treeSha256"):
             if not re.fullmatch(r"[0-9a-f]{64}", package[field]):
                 raise ValueError("Dependency patch manifest lacks a pinned checksum")
@@ -167,7 +174,7 @@ def prepare(check_only=False):
                 temporary.mkdir()
                 unpack(archive_bytes(package), temporary, package_id)
                 apply_edits(temporary, package["edits"])
-                adapt_macros(temporary, package)
+                add_patch_files(temporary, package)
                 if tree_digest(temporary) != package["treeSha256"]:
                     raise ValueError(f"Patched dependency checksum mismatch: {package_id}")
                 temporary.rename(target)
@@ -178,7 +185,8 @@ def prepare(check_only=False):
         if tree_digest(target) != package["treeSha256"]:
             raise ValueError(f"Dependency cache was modified: {package_id}")
         verified.append({"name": package["name"], "version": package["version"],
-                         "treeSha256": package["treeSha256"], "advisory": package.get("advisory")})
+                         "treeSha256": package["treeSha256"], "archiveSha256": package["archiveSha256"],
+                         "advisory": package.get("advisory")})
     return verified
 
 
@@ -188,4 +196,4 @@ if __name__ == "__main__":
     parser.add_argument("--json", action="store_true", help="Emit verified package identities for the advisory gate")
     options = parser.parse_args()
     verified_packages = prepare(options.check)
-    print(json.dumps(verified_packages) if options.json else "Verified three patched Linux dependencies in .dependency-cache/.")
+    print(json.dumps(verified_packages) if options.json else f"Verified {len(verified_packages)} patched dependencies in .dependency-cache/.")

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareDependencies } from "./prepare-dependencies.mjs";
 
@@ -38,7 +40,33 @@ export function validatePatchedLock(lock, cargo, verified) {
     assert.ok(cargo.includes(`${patch.name} = { path = "../.dependency-cache/${patch.name}-${patch.version}" }`), "Cargo manifest does not select the verified patch");
   }
   assert.ok(!packages.some((block) => /^name = "proc-macro-error(?:-attr)?2?"$/m.test(block)), "Unmaintained macro diagnostic package remains in the dependency graph");
-  assert.ok(packages.some((block) => /^name = "manyhow"$/m.test(block) && /^version = "0\.14\.0"$/m.test(block)), "Maintained macro diagnostic support is missing");
+  for (const [name, version] of [["gtk", "0.19"], ["glib", "0.22"]]) {
+    const matches = packages.filter((block) => block.match(/^name = "([^"]+)"/m)?.[1] === name);
+    assert.equal(matches.length, 1, `Expected one current ${name} binding`);
+    assert.ok(matches[0].match(/^version = "([^"]+)"/m)?.[1].startsWith(`${version}.`), `Outdated ${name} binding remains`);
+  }
+  assert.ok(!packages.some((block) => /^name = "generic-array"$/m.test(block)), "Obsolete generic-array branch remains");
+}
+
+// cargo-audit must also inspect the upstream identities of local compatibility
+// patches. Restoring the verified archive checksums prevents path dependencies
+// from silently dropping those crates from the registry advisory scan.
+export function registryAuditLock(lock, patches) {
+  const restored = new Set();
+  const result = lock.split(/(?=^\[\[package\]\]\r?$)/m).map((block) => {
+    const name = block.match(/^name = "([^"]+)"/m)?.[1];
+    const patch = patches.find((entry) => entry.name === name);
+    if (!patch) return block;
+    assert.ok(!restored.has(name), `Duplicate audit identity for ${name}`);
+    assert.ok(!/^source =|^checksum =/m.test(block), `Expected a verified local ${name}`);
+    assert.match(patch.archiveSha256, /^[0-9a-f]{64}$/);
+    assert.equal(block.match(/^version = "([^"]+)"/m)?.[1], patch.version);
+    restored.add(name);
+    return block.replace(/^(version = "[^"]+")\r?$/m,
+      `$1\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "${patch.archiveSha256}"`);
+  }).join("");
+  assert.equal(restored.size, patches.length, "Audit lockfile omitted a patched upstream package");
+  return result;
 }
 
 function jsonCommand(command, args, options = {}) {
@@ -61,10 +89,21 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const policy = JSON.parse(readFileSync(new URL("dependency-exceptions.json", import.meta.url), "utf8"));
   assert.equal(policy.schema, 1);
   for (const lockfile of ["src-tauri/Cargo.lock", "fuzz/Cargo.lock"]) {
-    validatePatchedLock(readFileSync(new URL(`../${lockfile}`, import.meta.url), "utf8"),
+    const lock = readFileSync(new URL(`../${lockfile}`, import.meta.url), "utf8");
+    validatePatchedLock(lock,
       readFileSync(new URL(`../${lockfile.replace("Cargo.lock", "Cargo.toml")}`, import.meta.url), "utf8"), patched);
-    console.log(`${lockfile}: verified all three patched source trees and local lockfile resolution; no abandoned macro-error package remains`);
-    const { report, status } = jsonCommand("cargo", ["audit", "--json", "--file", lockfile]);
+    console.log(`${lockfile}: verified ${patched.length} patched source trees and local lockfile resolution`);
+    const directory = mkdtempSync(join(tmpdir(), "fileencrypt-audit-"));
+    const auditLock = join(directory, "Cargo.lock");
+    let scan;
+    try {
+      writeFileSync(auditLock, registryAuditLock(lock, patched));
+      scan = jsonCommand("cargo", ["audit", "--json", "--file", auditLock]);
+    } finally {
+      rmSync(auditLock, { force: true });
+      rmdirSync(directory);
+    }
+    const { report, status } = scan;
     assert.ok(status === 0 || status === 1, `${lockfile}: Cargo audit failed before completing`);
     const { accepted, rejected, remediated } = auditFindings(report, policy.exceptions, undefined, patched);
     for (const entry of accepted) console.log(`${lockfile}: temporary advisory exception ${entry.id} ${entry.package}@${entry.version}; ${entry.scope}; expires ${entry.expires}; ${entry.tracking}`);

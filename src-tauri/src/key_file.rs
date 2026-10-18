@@ -14,8 +14,8 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use aegis::aegis256::Aegis256;
-use aes_gcm::aead::{KeyInit, OsRng};
-use aes_gcm::Aes256Gcm;
+use aes_gcm::aead::Generate;
+use aes_gcm::{Aes256Gcm, Key};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -31,7 +31,7 @@ const KDF_ROUNDS: u32 = 600_000;
 const MAX_KEY_FILE_BYTES: u64 = 4096;
 
 pub fn generate_key() -> Zeroizing<[u8; 32]> {
-    let mut generated = Aes256Gcm::generate_key(OsRng);
+    let mut generated = Key::<Aes256Gcm>::generate();
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(generated.as_slice());
     Zeroize::zeroize(generated.as_mut_slice());
@@ -115,8 +115,8 @@ pub(crate) fn derive_passphrase_key(
 
 fn pbkdf2_sha256(passphrase: &[u8], salt: &[u8], rounds: u32) -> Zeroizing<[u8; 32]> {
     // PBKDF2-HMAC-SHA256, one block for a 32-byte derived key.
-    let base =
-        <Hmac<Sha256> as Mac>::new_from_slice(passphrase).expect("HMAC accepts any key length");
+    let base = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(passphrase)
+        .expect("HMAC accepts any key length");
     let mut mac = base.clone();
     mac.update(salt);
     mac.update(&1u32.to_be_bytes());
@@ -151,10 +151,10 @@ fn protected_key_text(key: &[u8; 32], passphrase: &str) -> Result<Zeroizing<Stri
             "enter a passphrase to protect the key".into(),
         ));
     }
-    let random = Aes256Gcm::generate_key(OsRng);
+    let random = Key::<Aes256Gcm>::generate();
     let mut salt = [0u8; 16];
     salt.copy_from_slice(&random[..16]);
-    let nonce_random = Aes256Gcm::generate_key(OsRng);
+    let nonce_random = Key::<Aes256Gcm>::generate();
     let mut nonce = [0u8; 32];
     nonce.copy_from_slice(&nonce_random);
     let wrapping = derive_passphrase_key(passphrase, &salt, KDF_ROUNDS)?;
