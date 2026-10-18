@@ -9,9 +9,33 @@ impl TestDir {
             crate::crypto::opaque_file_name().to_string_lossy()
         ));
         fs::create_dir(&path).unwrap();
+        // Windows runner temp paths can use short names or directory aliases.
+        // Match the canonical paths used by file guards, watchers, and caches.
+        let path = fs::canonicalize(path).unwrap();
+        #[cfg(windows)]
+        let path = ordinary_windows_path(path);
         Self(path)
     }
 }
+
+#[cfg(windows)]
+fn ordinary_windows_path(path: PathBuf) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path;
+    };
+    // Canonicalize adds a verbatim prefix, which changes trailing-dot/space
+    // semantics. Keep those normal Windows aliases available to safety tests.
+    let mut ordinary = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => PathBuf::from(r"\\").join(server).join(share),
+        _ => return path,
+    };
+    ordinary.push(components.as_path());
+    ordinary
+}
+
 impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
