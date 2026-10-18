@@ -108,7 +108,9 @@ def add_patch_files(directory, package):
                 or target.exists() or target.is_symlink()):
             raise ValueError("Invalid dependency patch addition source or destination")
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(source.read_bytes())
+        # Git checkouts may use CRLF on Windows. Materialize these text resources
+        # with LF so the pinned dependency tree is identical on every platform.
+        target.write_bytes(source.read_text(encoding="utf-8").encode("utf-8"))
 
 
 def archive_bytes(package):

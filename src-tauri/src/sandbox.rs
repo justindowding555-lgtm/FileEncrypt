@@ -1271,6 +1271,7 @@ fn install_main_window_image_pinch(app: &tauri::AppHandle) {
 
 /// A real change from 1x that should scale the sandbox image.
 /// Legacy Windows touchpad input can reach WebView2 as browser zoom.
+#[cfg(any(windows, test))]
 fn sandbox_pinch_multiplier(factor: f64, forward: bool) -> Option<f64> {
     if !forward
         || !factor.is_finite()

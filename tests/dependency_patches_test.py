@@ -7,6 +7,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
@@ -83,8 +84,37 @@ class PatchTests(unittest.TestCase):
             package["files"][0]["source"] = "tao-glib-channel.rs"
             deps.add_patch_files(destination, package)
             self.assertEqual((destination / "src/added.rs").read_bytes(),
-                             (ROOT / "scripts/patches/tao-glib-channel.rs").read_bytes())
+                             (ROOT / "scripts/patches/tao-glib-channel.rs").read_text(encoding="utf-8").encode("utf-8"))
             self.assertNotEqual(original, deps.tree_digest(destination))
+
+    def test_fresh_patch_trees_match_for_lf_and_crlf_checkout_resources(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            resources = root / "scripts/patches"
+            resources.mkdir(parents=True)
+            source = resources / "channel.rs"
+            contents = b"// patched channel\nfn channel() {}\n"
+            expected = root / "expected"
+            (expected / "src").mkdir(parents=True)
+            (expected / "src/channel.rs").write_bytes(contents)
+            expected_digest = deps.tree_digest(expected)
+            package = {"name": "fixture", "version": "1.0.0", "edits": [],
+                       "files": [{"source": "channel.rs", "path": "src/channel.rs"}],
+                       "treeSha256": expected_digest, "archiveSha256": "0" * 64}
+            policy = {"schema": 1, "packages": [package]}
+            for line_ending in [b"\n", b"\r\n"]:
+                with self.subTest(line_ending=line_ending):
+                    source.write_bytes(contents.replace(b"\n", line_ending))
+                    cache = root / ("crlf" if line_ending == b"\r\n" else "lf")
+                    with patch.object(deps, "ROOT", root), patch.object(deps, "CACHE", cache), \
+                            patch.object(deps, "manifest", return_value=policy), \
+                            patch.object(deps, "archive_bytes", return_value=archive("fixture-1.0.0/", kind=tarfile.DIRTYPE)):
+                        deps.prepare()
+                        self.assertEqual(deps.tree_digest(cache / "fixture-1.0.0"), expected_digest)
+                        deps.prepare(check_only=True)
+                        (cache / "fixture-1.0.0/src/channel.rs").write_bytes(b"tampered\n")
+                        with self.assertRaisesRegex(ValueError, "cache was modified"):
+                            deps.prepare(check_only=True)
 
     def test_official_archive_checksums_and_complete_patched_trees_are_pinned(self):
         policy = deps.manifest()

@@ -1,0 +1,2 @@
+# Added dependency sources must match the pinned source-tree checksums.
+scripts/patches/*.rs text eol=lf
