@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { createHash } from "node:crypto";
+import { inspectHtml } from "../scripts/check-html.mjs";
 
 function fixture(invoke, script = "main", automaticVerification = false, automaticDecode = true, explicitArchiveClassification = false) {
   let created = 0;
@@ -3271,6 +3272,11 @@ test("video preview uses custom controls and escapes names inside the opaque fra
   assert.equal(frame.attributes.get("sandbox"), "allow-scripts");
   assert.equal(frame.attributes.get("referrerpolicy"), "no-referrer");
   assert.match(frame.srcdoc, /<main class="video-player"/);
+  assert.match(frame.attributes.get("allow"), /picture-in-picture \*/);
+  assert.doesNotMatch(frame.srcdoc, /<video[^>]*disablepictureinpicture/i);
+  const { ids } = inspectHtml(frame.srcdoc);
+  assert.equal(ids.get("video-pip").parentNode, ids.get("video-focus").parentNode);
+  assert.equal(ids.get("video-fit").parentNode, ids.get("video-settings-panel"));
   assert.match(frame.srcdoc, /<video id="preview-media" src="data:video\/mp4;base64,cHJpdmF0ZQ=="/);
   assert.doesNotMatch(frame.srcdoc, /<video[^>]*\scontrols(?:\s|>)/);
   assert.match(frame.srcdoc, />demo &amp; live\.mp4</);
@@ -3385,7 +3391,7 @@ test("video shortcuts respect sliders and Escape exits fullscreen before closing
   assert.equal(player.classList.classes.has("is-fullscreen"), false);
   viewer.elements.get("video-fit").handlers.get("click")();
   assert.equal(viewer.elements.get("video-screen").classList.classes.has("is-fill"), true);
-  assert.equal(viewer.elements.get("video-fit").attributes["aria-label"], "Fit entire video");
+  assert.equal(viewer.elements.get("video-fit").attributes["aria-pressed"], "true");
   viewer.elements.get("video-fit").handlers.get("click")();
   assert.equal(viewer.elements.get("video-screen").classList.classes.has("is-fill"), false);
   viewer.elements.get("video-screen").handlers.get("dblclick")();
@@ -3395,6 +3401,157 @@ test("video shortcuts respect sliders and Escape exits fullscreen before closing
   acknowledge(false);
   key("Escape");
   assert.equal(viewer.sent.at(-1).type, "close");
+});
+
+test("picture-in-picture is hidden without runtime support and waits for video metadata", () => {
+  assert.equal(viewerFixture("video").elements.get("video-pip").hidden, true);
+  const viewer = pictureInPictureFixture({ readyState: 0, videoWidth: 0 });
+  const pip = viewer.elements.get("video-pip");
+  assert.equal(pip.hidden, false);
+  assert.equal(pip.disabled, true);
+  viewer.media.readyState = 1;
+  viewer.media.videoWidth = 1920;
+  viewer.mediaHandlers.get("loadedmetadata")();
+  assert.equal(pip.disabled, false);
+  viewer.media.readyState = 0;
+  viewer.mediaHandlers.get("emptied")();
+  assert.equal(pip.disabled, true);
+  const blocked = pictureInPictureFixture({ document: { pictureInPictureEnabled: false } });
+  assert.equal(blocked.elements.get("video-pip").hidden, true);
+});
+
+test("picture-in-picture follows native entry and exit without restarting playback", async () => {
+  const viewer = pictureInPictureFixture();
+  const pip = viewer.elements.get("video-pip");
+  const click = () => pip.handlers.get("click")();
+  const document = viewer.context.document;
+  viewer.media.currentTime = 42;
+  viewer.media.paused = false;
+  viewer.handlers.get("message")({ source: viewer.parent, data: { channel: "fileencrypt-preview", type: "fullscreen", value: true } });
+  const entering = click();
+  assert.equal(pip.disabled, true, "ignore repeated clicks while entering");
+  await click();
+  await entering;
+  assert.equal(viewer.requests(), 1);
+  assert.equal(document.pictureInPictureElement, viewer.media);
+  assert.equal(pip.attributes["aria-pressed"], "true");
+  assert.equal(pip.attributes["aria-label"], "Exit picture-in-picture");
+  assert.equal(pip.disabled, false);
+  assert.equal(viewer.sent.at(-1).type, "fullscreen");
+  assert.equal(viewer.sent.at(-1).value, false, "leave native fullscreen when the video floats");
+  assert.equal(viewer.media.currentTime, 42);
+  assert.equal(viewer.media.paused, false);
+  await click();
+  assert.equal(viewer.exits(), 1);
+  assert.equal(pip.attributes["aria-pressed"], "false");
+  assert.equal(pip.attributes.title, "Picture-in-Picture");
+  await click();
+  await document.exitPictureInPicture();
+  assert.equal(pip.attributes["aria-pressed"], "false", "closing the native window updates the control");
+  await click();
+  viewer.elements.get("video-focus").handlers.get("click")();
+  await settle();
+  assert.equal(document.pictureInPictureElement, null, "entering fullscreen closes PiP");
+  assert.equal(viewer.sent.at(-1).type, "fullscreen");
+  assert.equal(viewer.sent.at(-1).value, true);
+});
+
+test("picture-in-picture failures restore the control and allow another attempt", async () => {
+  const viewer = pictureInPictureFixture();
+  const pip = viewer.elements.get("video-pip");
+  const request = viewer.media.requestPictureInPicture;
+  viewer.media.requestPictureInPicture = () => Promise.reject(new Error("Runtime rejected PiP"));
+  await pip.handlers.get("click")();
+  assert.equal(pip.disabled, false);
+  assert.equal(pip.attributes["aria-pressed"], "false");
+  assert.match(viewer.elements.get("player-state").textContent, /Could not change picture-in-picture/);
+  viewer.media.requestPictureInPicture = request;
+  await pip.handlers.get("click")();
+  assert.equal(pip.attributes["aria-pressed"], "true");
+});
+
+test("hiding or unloading a video closes only its own floating window and pauses playback", async () => {
+  for (const action of ["hide", "pagehide"]) {
+    const viewer = pictureInPictureFixture();
+    await viewer.elements.get("video-pip").handlers.get("click")();
+    viewer.media.paused = false;
+    viewer.media.currentTime = 42;
+    if (action === "pagehide") viewer.handlers.get("pagehide")();
+    else viewer.handlers.get("message")({ source: viewer.parent, data: { channel: "fileencrypt-preview", type: "visibility", visible: false } });
+    await settle();
+    assert.equal(viewer.media.paused, true);
+    assert.equal(viewer.media.currentTime, 42);
+    assert.equal(viewer.context.document.pictureInPictureElement, null);
+    assert.equal(viewer.elements.get("video-pip").disabled, true);
+    assert.equal(viewer.exits(), 1);
+    viewer.context.document.pictureInPictureElement = {};
+    viewer.handlers.get("pagehide")();
+    assert.equal(viewer.exits(), 1, "do not close a different video's PiP window");
+  }
+});
+
+test("a late picture-in-picture request cannot revive a hidden or unloaded preview", async () => {
+  for (const action of ["hide", "reopen", "pagehide"]) {
+    const viewer = pictureInPictureFixture();
+    let complete;
+    viewer.media.requestPictureInPicture = () => new Promise((resolve) => { complete = resolve; });
+    const entering = viewer.elements.get("video-pip").handlers.get("click")();
+    const visibility = (visible) => viewer.handlers.get("message")({ source: viewer.parent, data: { channel: "fileencrypt-preview", type: "visibility", visible } });
+    if (action === "pagehide") viewer.handlers.get("pagehide")();
+    else visibility(false);
+    if (action === "reopen") visibility(true);
+    viewer.context.document.pictureInPictureElement = viewer.media;
+    viewer.mediaHandlers.get("enterpictureinpicture")();
+    complete();
+    await entering;
+    assert.equal(viewer.context.document.pictureInPictureElement, null);
+    assert.equal(viewer.media.paused, true);
+    assert.equal(viewer.elements.get("video-pip").attributes["aria-pressed"], "false");
+    if (action === "reopen") assert.equal(viewer.elements.get("video-pip").disabled, false);
+  }
+});
+
+test("a failed floating-window cleanup revokes the hidden preview instead of retaining it", async () => {
+  const viewer = pictureInPictureFixture();
+  await viewer.elements.get("video-pip").handlers.get("click")();
+  viewer.context.document.exitPictureInPicture = () => Promise.reject(new Error("Could not close floating window"));
+  viewer.handlers.get("message")({ source: viewer.parent, data: { channel: "fileencrypt-preview", type: "visibility", visible: false } });
+  await settle();
+  assert.equal(viewer.media.paused, true);
+  assert.equal(viewer.sent.at(-1).type, "error");
+  assert.equal(viewer.sent.at(-1).kind, "video");
+});
+
+test("video settings keep cropping accessible and dismiss before fullscreen or the preview", () => {
+  const viewer = viewerFixture("video", { readyState: 4 });
+  const control = (id) => viewer.elements.get(id);
+  const settings = control("video-settings");
+  const toggle = control("video-settings-toggle");
+  const panel = control("video-settings-panel");
+  const fill = control("video-fit");
+  settings.children = [toggle, panel];
+  panel.children = [fill];
+  control("video-dock").children = [settings];
+  control("player-play").handlers.get("click")();
+  toggle.handlers.get("click")();
+  assert.equal(toggle.attributes["aria-expanded"], "true");
+  assert.equal(panel.hidden, false);
+  assert.equal(viewer.context.document.activeElement, fill);
+  viewer.flush();
+  assert.equal(control("player").classList.classes.has("is-idle"), false, "keep open settings visible during playback");
+  fill.handlers.get("click")();
+  assert.equal(fill.attributes["aria-pressed"], "true");
+  assert.equal(control("video-screen").classList.classes.has("is-fill"), true);
+  viewer.handlers.get("keydown")({ key: "Escape", preventDefault() {} });
+  assert.equal(panel.hidden, true);
+  assert.equal(viewer.context.document.activeElement, toggle);
+  assert.equal(viewer.sent.some(({ type }) => type === "close" || type === "fullscreen"), false);
+  toggle.handlers.get("click")();
+  viewer.handlers.get("pointerdown")({ target: control("video-screen") });
+  assert.equal(panel.hidden, true);
+  toggle.handlers.get("click")();
+  viewer.handlers.get("focusin")({ target: control("video-pip") });
+  assert.equal(panel.hidden, true);
 });
 
 test("a video surface click waits, and a double-click requests fullscreen without starting playback", () => {
@@ -3728,8 +3885,12 @@ function viewerFixture(kind = "image", environment = {}) {
     buffered: { length: 1, end() { return 45; } },
     play() { this.paused = false; this.ended = false; return Promise.resolve(); },
     pause() { this.paused = true; },
-    addEventListener(name, action) { mediaHandlers.set(name, action); },
+    addEventListener(name, action) {
+      const previous = mediaHandlers.get(name);
+      mediaHandlers.set(name, previous ? (...args) => { previous(...args); action(...args); } : action);
+    },
     getBoundingClientRect() { return { left: 24 - stage.scrollLeft, top: 24 - stage.scrollTop }; },
+    ...environment.media,
   };
   const context = vm.createContext({ parent, setTimeout, clearTimeout, window: { addEventListener(name, action) { handlers.set(name, action); }, setTimeout, clearTimeout, ...environment.window },
     document: { body: { dataset: { kind }, style: {} }, documentElement: { dataset: {} }, getElementById(id) {
@@ -3737,17 +3898,38 @@ function viewerFixture(kind = "image", environment = {}) {
       if (id === "preview-stage") return stage;
       if (!elements.has(id)) {
         const control = viewerControl();
+        control.focus = () => { context.document.activeElement = control; };
         if (id === "player-wave") control.children = environment.bars || [];
         elements.set(id, control);
       }
       return elements.get(id);
-    }, addEventListener(name, action) { handlers.set(name, action); } },
+    }, addEventListener(name, action) { handlers.set(name, action); }, ...environment.document },
     ResizeObserver: class { observe() {} },
   });
   const source = fs.readFileSync(new URL("../src/sandbox-viewer.js", import.meta.url), "utf8");
   const script = vm.runInNewContext(source + "; SANDBOX_VIEWER_SCRIPT");
   vm.runInContext(script, context);
   return { sent, parent, handlers, media, mediaHandlers, stageHandlers, elements, context, timers, flush };
+}
+
+function pictureInPictureFixture(environment = {}) {
+  let requests = 0, exits = 0;
+  const viewer = viewerFixture("video", { readyState: 4, videoWidth: 1920, ...environment,
+    document: { pictureInPictureEnabled: true, pictureInPictureElement: null,
+      exitPictureInPicture() {
+        exits++;
+        this.pictureInPictureElement = null;
+        viewer.mediaHandlers.get("leavepictureinpicture")();
+        return Promise.resolve();
+      }, ...environment.document },
+    media: { requestPictureInPicture() {
+      requests++;
+      viewer.context.document.pictureInPictureElement = viewer.media;
+      viewer.mediaHandlers.get("enterpictureinpicture")();
+      return Promise.resolve();
+    }, ...environment.media },
+  });
+  return { ...viewer, requests: () => requests, exits: () => exits };
 }
 
 function audioVisualizerFixture(reducedMotion = false) {

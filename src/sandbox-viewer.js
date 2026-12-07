@@ -49,6 +49,11 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       suspended = !data.visible;
       if (suspended && (kind === "audio" || kind === "video")) media.pause();
       else if (!suspended && kind === "image" && fit && ready) zoom("fit");
+      if (kind === "video") {
+        const keys = document.getElementById("player")?.mediaKeys;
+        if (suspended) keys?.suspend?.();
+        else keys?.syncPictureInPicture?.();
+      }
     }
     if (data.type === "theme" && (data.theme === "light" || data.theme === "dark")) document.documentElement.dataset.theme = data.theme;
     if (data.type === "fullscreen" && kind === "video" && typeof data.value === "boolean") {
@@ -203,7 +208,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     const resolution = kind === "video" ? document.getElementById("video-resolution") : null;
     const rates = [1, 1.25, 1.5, 2, 0.75];
     let scrubbing = false, remembered = 1, waiting = false, started = false, playbackError = false, playbackRequest = 0;
-    let syncVideoControls = () => {};
+    let syncVideoControls = () => {}, syncVideoPictureInPicture = () => {};
     const span = () => Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0;
     const bufferedRatio = () => {
       if (!span() || !media.buffered || !media.buffered.length) return 0;
@@ -272,6 +277,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       }
       syncPlayback();
       syncVolume();
+      syncVideoPictureInPicture();
     }
     function seekTo(ratio) {
       const length = span();
@@ -334,7 +340,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       seek.addEventListener(eventName, () => { scrubbing = false; paint(); });
     }
     volume.addEventListener("input", () => setVolume(Number(volume.value) / 100));
-    for (const eventName of ["loadedmetadata", "play", "playing", "waiting", "pause", "ended", "seeking", "seeked", "durationchange", "timeupdate", "progress", "volumechange", "ratechange"]) {
+    for (const eventName of ["loadedmetadata", "emptied", "play", "playing", "waiting", "pause", "ended", "seeking", "seeked", "durationchange", "timeupdate", "progress", "volumechange", "ratechange"]) {
       media.addEventListener(eventName, () => {
         if (eventName === "waiting") waiting = true;
         else if (["playing", "pause", "ended"].includes(eventName)) waiting = false;
@@ -348,10 +354,17 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       const fill = document.getElementById("video-fit");
       const screen = document.getElementById("video-screen");
       const dock = document.getElementById("video-dock");
+      const pip = document.getElementById("video-pip");
+      const settings = document.getElementById("video-settings");
+      const settingsToggle = document.getElementById("video-settings-toggle");
+      const settingsPanel = document.getElementById("video-settings-panel");
       let idleTimer = null, idle = false, disposed = false, pointerOnControls = false, pointerHeld = false;
       let keyboardModality = true, keyboardFocus = false, revealOnly = false;
+      let settingsOpen = false, pictureInPictureBusy = false, pictureInPictureRequest = 0;
+      settingsPanel.hidden = true;
       const canHideControls = () => !disposed && !suspended && !document.hidden && !media.paused && !media.ended
-        && !waiting && !media.seeking && media.readyState >= 2 && !scrubbing && !pointerOnControls && !pointerHeld && !keyboardFocus;
+        && !waiting && !media.seeking && media.readyState >= 2 && !scrubbing && !pointerOnControls && !pointerHeld && !keyboardFocus
+        && !settingsOpen && !pictureInPictureBusy;
       function clearIdleTimer() { clearTimeout(idleTimer); idleTimer = null; }
       syncVideoControls = () => {
         if (!canHideControls()) {
@@ -421,20 +434,103 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       };
       function requestFullscreen(value) {
         requestedFullscreen = value;
+        if (value) void exitPictureInPicture();
         send("fullscreen", { value });
         revealControls();
       }
       player.mediaKeys.toggleFullscreen = () => requestFullscreen(!requestedFullscreen);
       player.mediaKeys.leaveFullscreen = () => { if (!fullscreen && !requestedFullscreen) return false; requestFullscreen(false); return true; };
       focus.addEventListener("click", player.mediaKeys.toggleFullscreen);
+      function setSettingsOpen(value, restoreFocus = false) {
+        settingsOpen = value;
+        settingsPanel.hidden = !value;
+        settingsToggle.setAttribute("aria-expanded", value ? "true" : "false");
+        if (value) fill.focus();
+        else if (restoreFocus) settingsToggle.focus();
+        revealControls();
+      }
+      player.mediaKeys.closeSettings = () => {
+        if (!settingsOpen) return false;
+        setSettingsOpen(false, true);
+        return true;
+      };
+      settingsToggle.addEventListener("click", () => setSettingsOpen(!settingsOpen));
+      document.addEventListener("pointerdown", (event) => {
+        if (settingsOpen && !settings.contains(event.target)) setSettingsOpen(false);
+      }, true);
+      document.addEventListener("focusin", (event) => {
+        if (settingsOpen && !settings.contains(event.target)) setSettingsOpen(false);
+      });
       fill.addEventListener("click", () => {
         filled = !filled;
         screen.classList.toggle("is-fill", filled);
         fill.setAttribute("aria-pressed", filled ? "true" : "false");
-        fill.setAttribute("aria-label", filled ? "Fit entire video" : "Fill viewing area");
-        fill.setAttribute("title", filled ? "Fit entire video" : "Fill viewing area (crops edges)");
+      });
+      const supportsPictureInPicture = Boolean(document.pictureInPictureEnabled
+        && typeof media.requestPictureInPicture === "function" && typeof document.exitPictureInPicture === "function");
+      syncVideoPictureInPicture = () => {
+        const active = document.pictureInPictureElement === media;
+        pip.hidden = !supportsPictureInPicture;
+        pip.disabled = !supportsPictureInPicture || pictureInPictureBusy || disposed || suspended || (!active && (failed || media.readyState < 1
+          || !media.videoWidth || Boolean(media.error) || Boolean(media.disablePictureInPicture)));
+        pip.setAttribute("aria-pressed", active ? "true" : "false");
+        pip.setAttribute("aria-label", active ? "Exit picture-in-picture" : "Enter picture-in-picture");
+        pip.setAttribute("title", active ? "Exit Picture-in-Picture" : "Picture-in-Picture");
+      };
+      player.mediaKeys.syncPictureInPicture = syncVideoPictureInPicture;
+      async function exitPictureInPicture() {
+        if (document.pictureInPictureElement !== media) return;
+        try { await document.exitPictureInPicture(); } catch {
+          if (document.pictureInPictureElement === media) {
+            // The parent discards hidden previews on error rather than retaining
+            // a private frame whose floating window could not be closed.
+            media.pause();
+            fail();
+          }
+        }
+        syncVideoPictureInPicture();
+      }
+      pip.addEventListener("click", async () => {
+        if (pip.hidden || pip.disabled) return;
+        const request = ++pictureInPictureRequest;
+        pictureInPictureBusy = true;
+        syncVideoPictureInPicture();
+        revealControls();
+        try {
+          if (document.pictureInPictureElement === media) await document.exitPictureInPicture();
+          else {
+            // Request directly in the click handler to preserve user activation.
+            await media.requestPictureInPicture();
+            if (disposed || suspended || request !== pictureInPictureRequest) await exitPictureInPicture();
+          }
+        } catch {
+          if (!disposed && !suspended && request === pictureInPictureRequest && status) status.textContent = "Could not change picture-in-picture. Try again.";
+        } finally {
+          pictureInPictureBusy = false;
+          syncVideoPictureInPicture();
+          revealControls();
+        }
+      });
+      media.addEventListener("enterpictureinpicture", () => {
+        if (disposed || suspended) { media.pause(); void exitPictureInPicture(); }
+        else if (fullscreen || requestedFullscreen) requestFullscreen(false);
+        syncVideoPictureInPicture();
+        revealControls();
+      });
+      media.addEventListener("leavepictureinpicture", () => {
+        syncVideoPictureInPicture();
+        revealControls();
       });
       let surfaceClick = null;
+      player.mediaKeys.suspend = () => {
+        pictureInPictureRequest++;
+        playbackRequest++;
+        clearTimeout(surfaceClick);
+        surfaceClick = null;
+        setSettingsOpen(false);
+        void exitPictureInPicture();
+        syncVideoPictureInPicture();
+      };
       const scheduleSurfaceToggle = (event) => {
         if (revealOnly) { revealOnly = false; return; }
         if ((event?.detail || 1) > 1) return;
@@ -453,9 +549,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       window.addEventListener("pagehide", () => {
         disposed = true;
         clearIdleTimer();
-        clearTimeout(surfaceClick);
-        surfaceClick = null;
-        playbackRequest++;
+        player.mediaKeys.suspend();
         media.pause();
       });
     }
@@ -481,6 +575,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     }
     if (event.key === "Escape") {
       event.preventDefault();
+      if (kind === "video" && document.getElementById("player")?.mediaKeys?.closeSettings()) return;
       if (kind === "video" && document.getElementById("player")?.mediaKeys?.leaveFullscreen()) return;
       send("close");
     }

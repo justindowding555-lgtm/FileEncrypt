@@ -128,7 +128,14 @@ const SANDBOX_STYLE = "html{color-scheme:light dark;font-size:87.5%;font-optical
   .video-volume .range-rail{height:3px}
   .video-view-tools{gap:5px;padding-left:12px;border-left:1px solid var(--video-line)}
   .video-player .video-rate{width:44px;height:30px;border-radius:999px;background:#ffffff12;font-size:.8rem;font-weight:600;font-variant-numeric:tabular-nums;color:var(--video-ink)}
-  .video-player button[aria-pressed="true"].video-focus,.video-player button[aria-pressed="true"].video-fit{background:#ffffff26;color:#fff}
+  .video-player button[aria-pressed="true"].video-focus,.video-player button[aria-pressed="true"].video-pip,.video-player button[aria-expanded="true"].video-settings-toggle{background:#ffffff26;color:#fff}
+  .video-settings{display:flex}
+  .video-settings-panel{position:absolute;right:12px;bottom:calc(100% + 10px);box-sizing:border-box;width:min(250px,calc(100vw - 64px));padding:6px;border:1px solid #ffffff30;border-radius:12px;background:#202127;color:var(--video-ink);box-shadow:0 8px 28px #0005;text-shadow:none}
+  .video-player .video-fit{display:flex;align-items:center;gap:12px;width:100%;height:auto;min-height:58px;padding:10px;border-radius:8px;text-align:left}
+  .video-fit-copy{flex:1;font-size:.85rem;font-weight:500}
+  .video-fit-copy small{display:block;margin-top:3px;color:var(--video-muted);font-size:.75rem;font-weight:400;line-height:1.4}
+  .video-fit-check{opacity:0}
+  .video-fit[aria-pressed="true"] .video-fit-check{opacity:1}
   .video-sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .video-player.is-idle .video-dock{opacity:0;pointer-events:none}
   .video-player.is-idle .video-screen-meta,.video-player.is-idle .video-screen::after{opacity:0}
@@ -219,7 +226,7 @@ function sandboxVideoBody(url, name, mime) {
     <h1 class="video-sr">${label}</h1>
     <section class="video-viewer" aria-label="Video and playback controls">
       <div class="video-screen" id="video-screen">
-        <video id="preview-media" src="${url}" preload="metadata" playsinline controlslist="nodownload noremoteplayback" disablepictureinpicture disableremoteplayback aria-label="${label}" tabindex="-1"></video>
+        <video id="preview-media" src="${url}" preload="metadata" playsinline controlslist="nodownload noremoteplayback" disableremoteplayback aria-label="${label}" tabindex="-1"></video>
         <div class="video-screen-meta" aria-hidden="true"><span>${format}</span><span id="video-resolution" hidden></span></div>
         <button type="button" class="video-overlay-play" id="video-overlay-play" aria-label="Play video" title="Play video (Space)"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4.8a1.8 1.8 0 0 1 2.7-1.56l12 6.93a2.1 2.1 0 0 1 0 3.66l-12 6.93A1.8 1.8 0 0 1 6 19.2z"/></svg><span class="video-overlay-caption" id="video-overlay-label">Play video</span></button>
         <div class="video-waiting" id="video-waiting" hidden aria-hidden="true"><span class="video-spinner"></span>Buffering</div>
@@ -239,7 +246,13 @@ function sandboxVideoBody(url, name, mime) {
           </div>
           <div class="video-view-tools" role="group" aria-label="Viewing options">
             <button type="button" class="video-rate" id="player-rate" aria-label="Playback speed 1×" title="Playback speed. Click to change.">1×</button>
-            <button type="button" class="video-fit" id="video-fit" aria-label="Fill viewing area" aria-pressed="false" title="Fill viewing area (crops edges)"><svg ${stroke}><path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5M8 8h8v8H8z"/></svg></button>
+            <div class="video-settings" id="video-settings">
+              <button type="button" class="video-settings-toggle" id="video-settings-toggle" aria-label="Video settings" aria-expanded="false" aria-controls="video-settings-panel" title="Video settings"><svg ${stroke}><path d="M3 7h6m4 0h8M3 17h10m4 0h4"/><circle cx="11" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg></button>
+              <div class="video-settings-panel" id="video-settings-panel" role="group" aria-label="Video settings" hidden>
+                <button type="button" class="video-fit" id="video-fit" aria-label="Fill viewing area" aria-describedby="video-fit-description" aria-pressed="false"><span class="video-fit-copy">Fill viewing area<small id="video-fit-description">Crops edges to remove black bars</small></span><svg class="video-fit-check" ${stroke}><path d="m5 12 4 4L19 6"/></svg></button>
+              </div>
+            </div>
+            <button type="button" class="video-pip" id="video-pip" aria-label="Enter picture-in-picture" aria-pressed="false" title="Picture-in-Picture" hidden disabled><svg ${stroke}><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="11" y="11" width="7" height="6" rx="1" fill="currentColor" stroke="none"/></svg></button>
             <button type="button" class="video-focus" id="video-focus" aria-label="Enter fullscreen" aria-pressed="false" aria-keyshortcuts="F" title="Fullscreen (F)"><svg id="video-fullscreen-enter" ${stroke}><path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5"/></svg><svg id="video-fullscreen-exit" ${stroke} hidden><path d="M3 8h5V3M16 3v5h5M8 21v-5H3M21 16h-5v5"/></svg></button>
           </div>
         </div>
@@ -323,7 +336,7 @@ function createSandboxFrame(content, name, translucent = false, pdfAssets = null
   const frame = document.createElement("iframe");
   frame.setAttribute("sandbox", "allow-scripts");
   frame.setAttribute("referrerpolicy", "no-referrer");
-  frame.setAttribute("allow", "camera 'none'; microphone 'none'; geolocation 'none'; clipboard-write 'none'");
+  frame.setAttribute("allow", "camera 'none'; microphone 'none'; geolocation 'none'; clipboard-write 'none'; picture-in-picture " + (content.kind === "video" ? "*" : "'none'"));
   frame.title = `Read-only preview: ${name}`;
   frame.srcdoc = sandboxDocument(content, name, translucent, pdfAssets);
   return frame;
