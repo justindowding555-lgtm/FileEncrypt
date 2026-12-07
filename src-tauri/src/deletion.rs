@@ -414,7 +414,7 @@ pub(crate) fn pending_fixture(root: &Path) -> (PathBuf, PathBuf, File, RetryTick
         outputs: vec![output.receipt(None).unwrap()],
         pending: true,
     };
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: explicitly exercise the legacy fallback on modern Windows.
     assert_ne!(
         unsafe {

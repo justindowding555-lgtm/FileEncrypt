@@ -22,20 +22,7 @@ bench = false
 
 # Cargo patches must also be declared at this independent workspace root.
 [patch.crates-io]
-brotli = { path = "../.dependency-cache/brotli-9.0.0" }
-tauri-codegen = { path = "../.dependency-cache/tauri-codegen-2.7.3" }
-tauri = { path = "../.dependency-cache/tauri-2.12.4" }
-tauri-runtime = { path = "../.dependency-cache/tauri-runtime-2.12.2" }
-tauri-runtime-wry = { path = "../.dependency-cache/tauri-runtime-wry-2.12.2" }
-tao = { path = "../.dependency-cache/tao-0.37.1" }
-wry = { path = "../.dependency-cache/wry-0.57.0" }
-muda = { path = "../.dependency-cache/muda-0.20.0" }
-libappindicator = { path = "../.dependency-cache/libappindicator-0.9.0" }
-libappindicator-sys = { path = "../.dependency-cache/libappindicator-sys-0.9.0" }
-webkit2gtk = { path = "../.dependency-cache/webkit2gtk-2.0.2" }
-webkit2gtk-sys = { path = "../.dependency-cache/webkit2gtk-sys-2.0.2" }
 soup3-sys = { path = "../.dependency-cache/soup3-sys-0.9.0" }
-rfd = { path = "../.dependency-cache/rfd-0.16.0" }
 
 [[bin]]
 name = "encrypted_formats"

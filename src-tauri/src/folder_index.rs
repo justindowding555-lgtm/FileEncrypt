@@ -315,6 +315,15 @@ impl FolderIndex {
                 watch.epoch = epoch;
             }
         }
+        // Unwatching a deleted directory can deliver its final error synchronously.
+        // Establish the new registration against the epoch after that callback.
+        let registration_epoch = lock(&self.index).watch_epoch;
+        if registration_epoch != epoch {
+            *watch = DirectoryWatchState {
+                epoch: registration_epoch,
+                ..Default::default()
+            };
+        }
         if watch.watcher.is_none() {
             watch.watcher = new_watcher(Arc::downgrade(&self.index), Some(sender.clone())).ok();
         }
@@ -352,7 +361,7 @@ impl FolderIndex {
             }
             Ok(())
         })();
-        if applied.is_err() || lock(&self.index).watch_epoch != epoch {
+        if applied.is_err() || lock(&self.index).watch_epoch != registration_epoch {
             *watch = DirectoryWatchState::default();
             sender.push(Changes {
                 folders: Vec::new(),

@@ -40,7 +40,7 @@ test("both lockfiles resolve the verified compatibility patches and omit abandon
   for (const directory of ["src-tauri", "fuzz"]) {
     const lock = read(`${directory}/Cargo.lock`), cargo = read(`${directory}/Cargo.toml`);
     validatePatchedLock(lock, cargo, patches);
-    assert.throws(() => validatePatchedLock(lock.replace('name = "tauri"', 'source = "registry+https://github.com/rust-lang/crates.io-index"\nname = "tauri"'), cargo, patches), /verified local patch/);
+    assert.throws(() => validatePatchedLock(lock.replace('name = "soup3-sys"', 'source = "registry+https://github.com/rust-lang/crates.io-index"\nname = "soup3-sys"'), cargo, patches), /verified local patch/);
     assert.throws(() => validatePatchedLock(`${lock}\n[[package]]\nname = "proc-macro-error2"\nversion = "2.0.1"\n`, cargo, patches), /Unmaintained/);
   }
 });
@@ -53,7 +53,7 @@ test("the complete advisory scan restores all patched upstream identities and ch
     for (const patch of patches) {
       assert.ok(audited.includes(`name = "${patch.name}"\nversion = "${patch.version}"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "${patch.archiveSha256}"`));
     }
-    assert.throws(() => registryAuditLock(lock.replace('name = "tauri"', 'name = "missing"'), patches), /omitted/);
+    assert.throws(() => registryAuditLock(lock.replace('name = "soup3-sys"', 'name = "missing"'), patches), /omitted/);
     assert.throws(() => registryAuditLock(lock, patches.map((p) => ({ ...p, archiveSha256: "invalid" }))), /match/);
     assert.equal((audited.match(/^\[\[package\]\]$/gm) ?? []).length, (lock.match(/^\[\[package\]\]\r?$/gm) ?? []).length);
   }

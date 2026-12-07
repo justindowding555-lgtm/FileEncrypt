@@ -58,7 +58,3 @@ glib::wrapper! {
 fn current_gtk_template_derives_compile_without_a_display() {
     let _ = std::any::TypeId::of::<DependencyTemplate>();
 }
-
-// Exercise the exact channel helper copied into the verified Tao patch.
-#[path = "../../scripts/patches/tao-glib-channel.rs"]
-mod tao_channel;

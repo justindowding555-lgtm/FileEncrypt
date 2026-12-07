@@ -273,7 +273,7 @@ pub fn rename(file: &File, from: &Path, to: &Path, overwrite: bool) -> io::Resul
         // SAFETY: the u64 backing allocation is aligned for FILE_RENAME_INFO and includes
         // the full trailing UTF-16 name plus a terminator; only the initialized length is sent.
         unsafe {
-            (*info).Anonymous.ReplaceIfExists = overwrite;
+            (*info).Anonymous.ReplaceIfExists = u8::from(overwrite);
             (*info).FileNameLength = (name.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(
                 name.as_ptr(),
@@ -358,7 +358,7 @@ pub fn request_delete(file: &File, path: &Path) -> io::Result<()> {
             return Err(error);
         }
         // Older Windows/filesystems may support only deferred namespace removal.
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         if unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle(),

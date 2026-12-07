@@ -20,13 +20,13 @@
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "@tauri-apps/cli": "^2.12.3",
-    "eslint": "10.13.0",
-    "globals": "17.13.0",
-    "lucide-static": "^1.58.0",
-    "parse5": "8.0.1"
+    "@tauri-apps/cli": "^2.13.0",
+    "eslint": "10.16.0",
+    "globals": "17.15.0",
+    "lucide-static": "^1.88.0",
+    "parse5": "8.1.1"
   },
   "dependencies": {
-    "pdfjs-dist": "6.4.299"
+    "pdfjs-dist": "6.5.438"
   }
 }

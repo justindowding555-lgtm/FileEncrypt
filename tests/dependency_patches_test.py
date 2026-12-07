@@ -61,30 +61,41 @@ class PatchTests(unittest.TestCase):
 
     def test_patch_additions_cannot_escape_or_replace_sources(self):
         with tempfile.TemporaryDirectory() as scratch:
-            destination = Path(scratch)
+            root = Path(scratch)
+            resources = root / "scripts/patches"
+            resources.mkdir(parents=True)
+            (resources / "fixture.rs").write_bytes(b"fn fixture() {}\n")
+            destination = root / "package"
+            destination.mkdir()
             for path in ["../escape.rs", "src/../escape.rs", "/escape.rs", "src\\escape.rs", "src/file:stream.rs"]:
-                package = {"files": [{"source": "tao-glib-channel.rs", "path": path}]}
-                with self.subTest(path=path), self.assertRaises(ValueError):
+                package = {"files": [{"source": "fixture.rs", "path": path}]}
+                with patch.object(deps, "ROOT", root), self.subTest(path=path), self.assertRaises(ValueError):
                     deps.add_patch_files(destination, package)
             existing = destination / "src/existing.rs"
             existing.parent.mkdir()
             existing.write_bytes(b"original")
-            package = {"files": [{"source": "tao-glib-channel.rs", "path": "src/existing.rs"}]}
-            with self.assertRaises(ValueError):
+            package = {"files": [{"source": "fixture.rs", "path": "src/existing.rs"}]}
+            with patch.object(deps, "ROOT", root), self.assertRaises(ValueError):
                 deps.add_patch_files(destination, package)
             self.assertEqual(existing.read_bytes(), b"original")
 
     def test_patch_additions_use_only_scoped_resources_and_affect_the_tree_hash(self):
         with tempfile.TemporaryDirectory() as scratch:
-            destination = Path(scratch)
+            root = Path(scratch)
+            resources = root / "scripts/patches"
+            resources.mkdir(parents=True)
+            contents = b"fn fixture() {}\n"
+            (resources / "fixture.rs").write_bytes(contents)
+            destination = root / "package"
+            destination.mkdir()
             original = deps.tree_digest(destination)
             package = {"files": [{"source": "../outside.rs", "path": "src/added.rs"}]}
-            with self.assertRaises(ValueError):
+            with patch.object(deps, "ROOT", root), self.assertRaises(ValueError):
                 deps.add_patch_files(destination, package)
-            package["files"][0]["source"] = "tao-glib-channel.rs"
-            deps.add_patch_files(destination, package)
-            self.assertEqual((destination / "src/added.rs").read_bytes(),
-                             (ROOT / "scripts/patches/tao-glib-channel.rs").read_text(encoding="utf-8").encode("utf-8"))
+            package["files"][0]["source"] = "fixture.rs"
+            with patch.object(deps, "ROOT", root):
+                deps.add_patch_files(destination, package)
+            self.assertEqual((destination / "src/added.rs").read_bytes(), contents)
             self.assertNotEqual(original, deps.tree_digest(destination))
 
     def test_fresh_patch_trees_match_for_lf_and_crlf_checkout_resources(self):
@@ -119,12 +130,8 @@ class PatchTests(unittest.TestCase):
     def test_official_archive_checksums_and_complete_patched_trees_are_pinned(self):
         policy = deps.manifest()
         packages = {p["name"]: p for p in policy["packages"]}
-        self.assertEqual(set(packages), {"brotli", "tauri-codegen", "tauri", "tauri-runtime",
-                                        "tauri-runtime-wry", "tao", "wry", "muda", "libappindicator",
-                                        "libappindicator-sys", "webkit2gtk", "webkit2gtk-sys", "soup3-sys", "rfd"})
+        self.assertEqual(set(packages), {"soup3-sys"})
         self.assertEqual(json.loads((ROOT / "scripts/dependency-exceptions.json").read_text())["exceptions"], [])
-        self.assertEqual(packages["tao"]["files"], [{"source": "tao-glib-channel.rs",
-                                                   "path": "src/platform_impl/linux/channel.rs"}])
         self.assertTrue(all("macroEntries" not in p for p in packages.values()))
 
 
