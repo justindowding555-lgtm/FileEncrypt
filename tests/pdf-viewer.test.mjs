@@ -172,6 +172,19 @@ test("PDF navigation clamps pages, fits rotated pages and bounds high-DPI backin
   assert.equal(ui.workerAttempts(), 0);
 });
 
+test("PDF zoom out shrinks pages fitted below 25 percent", async () => {
+  const ui = viewerFixture();
+  ui.element("pdf-stage").clientWidth = 90;
+  ui.element("pdf-stage").clientHeight = 90;
+  await ui.opening;
+  await settle();
+  const fitted = ui.state().scale;
+  assert.ok(fitted < 0.25);
+  ui.key("-");
+  await settle();
+  assert.ok(ui.state().scale < fitted);
+});
+
 test("PDF arrows turn pages while Ctrl arrows request file switching and preserve field navigation", async () => {
   const ui = viewerFixture();
   await ui.opening; await settle();

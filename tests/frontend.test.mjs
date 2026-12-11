@@ -55,6 +55,7 @@ function fixture(invoke, script = "main", automaticVerification = false, automat
   const context = vm.createContext({ document, atob, TextDecoder, Error, window: { addEventListener(name, callback) { windowHandlers.set(name, callback); }, __TAURI__: {
     core: { invoke(command, args) {
       if (command === "begin_selection_session") return context.testBeginSelectionSession?.() ?? 1;
+      if (command === "begin_inline_pinch_session") return 1;
       if (command === "classify_file_picker_archives" && script === "main" && !explicitArchiveClassification && !refs.get("picker-dialog")?.open) {
         return Promise.resolve(args.paths.map((input) => ({ input, state: "recognized", encrypted: true })));
       }
@@ -4174,6 +4175,23 @@ test("audio preview uses the selected app theme without adding unchecked attribu
   assert.doesNotMatch(ui.evaluate("sandboxDocument(content)"), /onload=|<html data-theme=/);
 });
 
+test("video zoom changes only the picture and preserves playback and controls", () => {
+  const viewer = viewerFixture("video", { readyState: 4, videoWidth: 1920 });
+  const key = (value) => viewer.handlers.get("keydown")({ key: value, ctrlKey: true, target: { tagName: "INPUT" }, preventDefault() {} });
+  key("+");
+  assert.equal(viewer.media.style.transform, "scale(1.25)");
+  viewer.handlers.get("wheel")({ ctrlKey: true, deltaY: -100, preventDefault() {} });
+  assert.ok(parseFloat(viewer.media.style.transform.slice(6)) > 1.25);
+  const send = (data) => viewer.handlers.get("message")({ source: viewer.parent, data: { channel: "fileencrypt-preview", ...data } });
+  send({ type: "size", value: 2 });
+  send({ type: "zoom", factor: 100 });
+  assert.equal(viewer.media.style.transform, "scale(4)");
+  assert.equal(viewer.context.document.body.style.zoom, undefined);
+  assert.equal(viewer.sent.some(({ type }) => type === "size"), false);
+  key("0");
+  assert.equal(viewer.media.style.transform, "");
+});
+
 test("pinch zoom changes image scale, clamps extreme gestures, and preserves normal scrolling", () => {
   const viewer = viewerFixture();
   const wheel = viewer.stageHandlers.get("wheel");
@@ -4375,7 +4393,7 @@ test("image navigation reuses the window and clears the previous image before lo
   assert.equal(ui.refs.get("preview-previous-image").disabled, false);
   assert.ok(calls.includes("cancel_sandbox_preview_read"));
   assert.ok(!calls.includes("open_sandbox_preview"));
-  assert.ok(!calls.includes("set_inline_image_pinch"));
+  assert.ok(!calls.includes("set_inline_preview_pinch"));
 });
 
 test("only the active opaque frame can report decoder failures or request closing", async () => {
@@ -4862,7 +4880,7 @@ test("inline image preview enables trackpad pinch only while that image is visib
   const pinch = [];
   let image = false;
   const ui = fixture(async (command, args) => {
-    if (command === "set_inline_image_pinch") pinch.push(args);
+    if (command === "set_inline_preview_pinch") pinch.push(args);
     if (command === "open_inline_sandbox_preview") {
       image = args.itemId === 0;
       return { sessionId: "1", item: { id: args.itemId, name: image ? "photo.png" : "notes.txt", kind: image ? "image" : "text" }, navigation: { index: 1, total: 1 } };
@@ -4873,11 +4891,11 @@ test("inline image preview enables trackpad pinch only while that image is visib
   });
   ui.evaluate('sandbox.sessionId="1"; sandbox.items=[{id:0,name:"photo.png",kind:"image"},{id:1,name:"notes.txt",kind:"text"}]; indexSandboxFiles(); renderSandboxExplorer()');
   const initialRequest = ui.evaluate("previewWindow.pinchRequest");
-  assert.ok(initialRequest > 1000, "Requests must not restart at zero after a frontend reload");
+  assert.equal(initialRequest, 0, "Request numbering starts within the backend session");
   await ui.evaluate("viewSandboxFile(sandbox.items[0])");
   assert.deepEqual(pinch.map((args) => args.enabled), [true]);
   const frame = ui.refs.get("preview-content").children[0];
-  const pinchEvent = ui.events.get("sandbox-image-pinch");
+  const pinchEvent = ui.events.get("sandbox-preview-pinch");
   await pinchEvent({ payload: 2 });
   assert.equal(frame.contentWindow.messages.at(-1).type, "zoom");
   assert.equal(frame.contentWindow.messages.at(-1).factor, 2);
@@ -4899,6 +4917,7 @@ test("inline image preview enables trackpad pinch only while that image is visib
   await ui.evaluate("viewSandboxFile(sandbox.items[1])");
   assert.deepEqual(pinch.map((args) => args.enabled), [true, false, true, false]);
   assert.deepEqual(pinch.map((args) => args.request), [1, 2, 3, 4].map((value) => initialRequest + value));
+  assert.deepEqual(pinch.map((args) => args.generation), [1, 1, 1, 1]);
   const textFrame = ui.refs.get("preview-content").children[0];
   const before = textFrame.contentWindow.messages.length;
   await pinchEvent({ payload: 1.5 });
@@ -4909,7 +4928,7 @@ test("inline image preview enables trackpad pinch only while that image is visib
 test("inline pinch stays disabled until decoding completes and after a preview error", async () => {
   const pinch = [];
   const ui = fixture(async (command, args) => {
-    if (command === "set_inline_image_pinch") pinch.push(args.enabled);
+    if (command === "set_inline_preview_pinch") pinch.push(args.enabled);
     if (command === "open_inline_sandbox_preview") return { sessionId: "1", item: { id: 0, name: "photo.png", kind: "image" } };
     if (command === "read_sandbox_preview") return { kind: "image", mime: "image/png", data: "cHJpdmF0ZQ==" };
   }, "main", false, false);
@@ -6425,7 +6444,7 @@ test("private viewer validates theme and sizing messages without resetting playb
     message({ type: "theme", theme: "invalid" });
     message({ type: "theme", theme: "dark" }, {});
     assert.equal(vm.runInContext("document.documentElement.dataset.theme", viewer.context), "light");
-    if (kind !== "image") {
+    if (kind !== "image" && kind !== "video") {
       message({ type: "size", value: 2 });
       assert.equal(vm.runInContext("document.body.style.zoom", viewer.context), "2");
       message({ type: "size", value: 8 });

@@ -259,7 +259,7 @@ function sandboxVideoBody(url, name, mime) {
       </div>
     </section>
     <p class="video-sr" id="player-state" role="status" aria-live="polite">Ready to play</p>
-    <p class="video-sr" id="video-help">Space or K plays and pauses. Left and right arrows seek by 5 seconds; J and L seek by 10 seconds. Up and down arrows change volume. M mutes. F toggles fullscreen. Escape exits fullscreen or closes the preview.</p>
+    <p class="video-sr" id="video-help">Space or K plays and pauses. Left and right arrows seek by 5 seconds; J and L seek by 10 seconds. Up and down arrows change volume. M mutes. F toggles fullscreen. Plus and minus zoom the video, and zero resets zoom. Escape exits fullscreen or closes the preview.</p>
   </main>`;
 }
 

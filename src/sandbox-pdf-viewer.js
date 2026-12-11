@@ -89,7 +89,7 @@ async function startSandboxPdf(pdfjs, binaries) {
   }
   function zoom(direction) {
     if (!pdf) return;
-    scale = Math.max(0.25, Math.min(4, scale * (direction > 0 ? 1.25 : 0.8)));
+    scale = Math.max(0.01, Math.min(4, scale * (direction > 0 ? 1.25 : 0.8)));
     zoomMode = "custom";
     controls();
     render();
@@ -131,7 +131,7 @@ async function startSandboxPdf(pdfjs, binaries) {
       } else if (data.action === "zoom") {
         if (data.direction === -1 || data.direction === 1) zoom(data.direction);
         else if (data.value === "page" || data.value === "width") { zoomMode = data.value; render(); }
-        else if (Number.isFinite(data.value) && data.value >= 0.25 && data.value <= 4) { zoomMode = "custom"; scale = data.value; render(); }
+        else if (Number.isFinite(data.value) && data.value >= 0.01 && data.value <= 4) { zoomMode = "custom"; scale = data.value; render(); }
       } else if (data.action === "rotate") { rotation = (rotation + 90) % 360; render(true); }
     }
     if (data.type === "theme" && ["light", "dark"].includes(data.theme)) document.documentElement.dataset.theme = data.theme;

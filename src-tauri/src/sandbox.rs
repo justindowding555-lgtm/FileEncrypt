@@ -860,9 +860,9 @@ pub(crate) fn close_invalid_previews(app: &tauri::AppHandle) {
         }
     }
     if removed_main {
-        // The page may still be asking for pinch. A revoked inline image must
+        // The page may still be asking for pinch. A revoked inline preview must
         // leave the main window unable to scale itself.
-        publish_main_window_image_pinch(None, false);
+        lock_main_pinch().enabled = false;
     }
 }
 
@@ -975,12 +975,11 @@ pub async fn open_sandbox_preview(
             url.path() == "/sandbox-preview.html"
                 || matches!(url.as_str(), "about:blank" | "about:srcdoc")
         });
-        // Image windows accept the trackpad spread. The zoom-factor handler
-        // below puts the page back to 1x and zooms only the picture.
+        // Forward native pinch to the media and return the webview to 1x.
         #[cfg(windows)]
-        let image_preview = format(&item.name).0 == "image";
+        let zoomable = matches!(format(&item.name).0, "image" | "video");
         #[cfg(windows)]
-        let builder = builder.zoom_hotkeys_enabled(image_preview);
+        let builder = builder.zoom_hotkeys_enabled(zoomable);
         // Owned windows on Windows have no taskbar entry and minimize to a
         // small floating title bar. Keep previews as regular top-level windows;
         // the sandbox monitor still closes them when the main window exits.
@@ -1004,8 +1003,8 @@ pub async fn open_sandbox_preview(
             return Err(error);
         }
         #[cfg(windows)]
-        if image_preview {
-            attach_preview_image_pinch(&preview);
+        if zoomable {
+            attach_preview_pinch(&preview);
         }
         Ok(())
     })
@@ -1198,7 +1197,7 @@ pub async fn navigate_sandbox_preview(
     .map_err(|error| error.to_string())?
 }
 
-fn inline_image_pinch_allowed(state: &AppState) -> bool {
+fn inline_preview_pinch_allowed(state: &AppState) -> bool {
     let registry = lock(&state.sandbox);
     let Some(target) = registry.previews.get("main") else {
         return false;
@@ -1214,18 +1213,39 @@ fn inline_image_pinch_allowed(state: &AppState) -> bool {
         && session
             .items
             .get(target.item_id)
-            .is_some_and(|item| format(&item.name).0 == "image")
+            .is_some_and(|item| matches!(format(&item.name).0, "image" | "video"))
 }
 
 struct MainPinch {
+    generation: u32,
     request: u64,
     enabled: bool,
+}
+
+impl MainPinch {
+    fn begin(&mut self) -> Result<u32, String> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or("Restart FileEncrypt to reset preview controls.")?;
+        self.request = 0;
+        self.enabled = false;
+        Ok(self.generation)
+    }
+
+    fn set(&mut self, generation: u32, request: u64, enabled: bool) {
+        if generation == self.generation && generation != 0 && request > self.request {
+            self.request = request;
+            self.enabled = enabled;
+        }
+    }
 }
 
 fn main_pinch() -> &'static Mutex<MainPinch> {
     static PINCH: std::sync::OnceLock<Mutex<MainPinch>> = std::sync::OnceLock::new();
     PINCH.get_or_init(|| {
         Mutex::new(MainPinch {
+            generation: 0,
             request: 0,
             enabled: false,
         })
@@ -1238,20 +1258,7 @@ fn lock_main_pinch() -> std::sync::MutexGuard<'static, MainPinch> {
         .unwrap_or_else(|poison| poison.into_inner())
 }
 
-fn publish_main_window_image_pinch(request: Option<u64>, enabled: bool) {
-    let mut pinch = lock_main_pinch();
-    // Frontend requests carry an increasing id. An older open must not
-    // turn pinch back on after a newer close has been recorded.
-    if let Some(request) = request {
-        if request <= pinch.request {
-            return;
-        }
-        pinch.request = request;
-    }
-    pinch.enabled = enabled;
-}
-
-fn install_main_window_image_pinch(app: &tauri::AppHandle) {
+fn install_main_window_preview_pinch(app: &tauri::AppHandle) {
     #[cfg(not(windows))]
     {
         let _ = app;
@@ -1285,7 +1292,7 @@ fn sandbox_pinch_multiplier(factor: f64, forward: bool) -> Option<f64> {
 }
 
 #[cfg(windows)]
-fn attach_preview_image_pinch(window: &tauri::WebviewWindow) {
+fn attach_preview_pinch(window: &tauri::WebviewWindow) {
     let app = window.app_handle().clone();
     let label = window.label().to_string();
     let _ = window.with_webview(move |webview| {
@@ -1298,9 +1305,9 @@ fn install_zoom_factor_forwarder(
     controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
     app: tauri::AppHandle,
     label: String,
-    gate_on_inline_image: bool,
+    gate_on_inline_preview: bool,
 ) -> bool {
-    if gate_on_inline_image {
+    if gate_on_inline_preview {
         static INSTALLED: AtomicBool = AtomicBool::new(false);
         if INSTALLED.swap(true, Ordering::AcqRel) {
             return true;
@@ -1319,7 +1326,7 @@ fn add_zoom_factor_forwarder(
     controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
     app: tauri::AppHandle,
     label: String,
-    gate_on_inline_image: bool,
+    gate_on_inline_preview: bool,
 ) -> bool {
     use webview2_com::ZoomFactorChangedEventHandler;
     // SetZoomFactor(1) raises this event again. Ignore that re-entry.
@@ -1344,15 +1351,15 @@ fn add_zoom_factor_forwarder(
         if reset.is_err() {
             return Ok(());
         }
-        let requested = if gate_on_inline_image {
+        let requested = if gate_on_inline_preview {
             lock_main_pinch().enabled
         } else {
             true
         };
         let forward = requested
-            && (!gate_on_inline_image || inline_image_pinch_allowed(&app.state::<AppState>()));
+            && (!gate_on_inline_preview || inline_preview_pinch_allowed(&app.state::<AppState>()));
         if let Some(factor) = sandbox_pinch_multiplier(factor, forward) {
-            let _ = app.emit_to(&label, "sandbox-image-pinch", factor);
+            let _ = app.emit_to(&label, "sandbox-preview-pinch", factor);
         }
         Ok(())
     }));
@@ -1361,17 +1368,26 @@ fn add_zoom_factor_forwarder(
 }
 
 #[tauri::command]
-pub fn set_inline_image_pinch(
+pub fn begin_inline_pinch_session(window: tauri::WebviewWindow) -> Result<u32, String> {
+    if window.label() != "main" {
+        return Err("Open previews from the sandbox explorer.".into());
+    }
+    lock_main_pinch().begin()
+}
+
+#[tauri::command]
+pub fn set_inline_preview_pinch(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     enabled: bool,
+    generation: u32,
     request: u64,
 ) -> Result<(), String> {
     if window.label() != "main" {
         return Err("Open previews from the sandbox explorer.".into());
     }
-    let enabled = enabled && inline_image_pinch_allowed(&app.state::<AppState>());
-    publish_main_window_image_pinch(Some(request), enabled);
+    let enabled = enabled && inline_preview_pinch_allowed(&app.state::<AppState>());
+    lock_main_pinch().set(generation, request, enabled);
     Ok(())
 }
 
@@ -1384,7 +1400,7 @@ pub fn close_sandbox_preview(
     preview_target(&app.state::<AppState>(), window.label())?;
     notify_preview_closed(&app, window.label(), locked.unwrap_or(false));
     if window.label() == "main" {
-        publish_main_window_image_pinch(None, false);
+        lock_main_pinch().enabled = false;
         return Ok(());
     }
     let _ = window.set_title("Private preview - FileEncrypt");
@@ -1393,7 +1409,7 @@ pub fn close_sandbox_preview(
 
 pub(crate) fn start_monitor(app: tauri::AppHandle) {
     // Install the zoom-factor handler before a preview asks for the gesture.
-    install_main_window_image_pinch(&app);
+    install_main_window_preview_pinch(&app);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(500));
         if app.get_webview_window("main").is_none() {
@@ -1665,30 +1681,34 @@ mod tests {
     }
 
     #[test]
-    fn inline_image_pinch_is_allowed_only_for_an_active_inline_image() {
+    fn pinch_is_allowed_only_for_an_active_inline_image_or_video() {
         let (dir, state, _, key) = fixture();
         let notes = encrypted(&dir, "notes.txt", b"private notes", &key);
         let photo = encrypted(&dir, "photo.png", &png_bytes(2, 2), &key);
-        let catalog = open(&state, vec![notes, photo]).unwrap();
+        let video = encrypted(&dir, "clip.mp4", b"fixture", &key);
+        let catalog = open(&state, vec![notes, photo, video]).unwrap();
         assert_eq!(catalog.items[0].kind, "text");
         assert_eq!(catalog.items[1].kind, "image");
-        assert!(!inline_image_pinch_allowed(&state));
-        register_inline_preview(&state, &catalog.session_id, 0, vec![0, 1]).unwrap();
-        assert!(!inline_image_pinch_allowed(&state));
+        assert_eq!(catalog.items[2].kind, "video");
+        assert!(!inline_preview_pinch_allowed(&state));
+        register_inline_preview(&state, &catalog.session_id, 0, vec![0, 1, 2]).unwrap();
+        assert!(!inline_preview_pinch_allowed(&state));
+        register_inline_preview(&state, &catalog.session_id, 2, vec![0, 1, 2]).unwrap();
+        assert!(inline_preview_pinch_allowed(&state));
         register_inline_preview(&state, &catalog.session_id, 1, vec![0, 1]).unwrap();
-        assert!(inline_image_pinch_allowed(&state));
+        assert!(inline_preview_pinch_allowed(&state));
         let separate = register_preview(&state, catalog.session_id.clone(), 1).unwrap();
         assert!(separate.starts_with("sandbox-preview-"));
-        assert!(inline_image_pinch_allowed(&state));
+        assert!(inline_preview_pinch_allowed(&state));
         let target = preview_target(&state, "main").unwrap();
         target.cancelled.store(true, Ordering::Release);
-        assert!(!inline_image_pinch_allowed(&state));
+        assert!(!inline_preview_pinch_allowed(&state));
         target.cancelled.store(false, Ordering::Release);
-        assert!(inline_image_pinch_allowed(&state));
+        assert!(inline_preview_pinch_allowed(&state));
         forget_preview(&state, "main");
-        assert!(!inline_image_pinch_allowed(&state));
+        assert!(!inline_preview_pinch_allowed(&state));
         revoke(&state);
-        assert!(!inline_image_pinch_allowed(&state));
+        assert!(!inline_preview_pinch_allowed(&state));
     }
 
     #[test]
@@ -1700,6 +1720,26 @@ mod tests {
         assert_eq!(sandbox_pinch_multiplier(0.1, true), None);
         assert_eq!(sandbox_pinch_multiplier(1.25, true), Some(1.25));
         assert_eq!(sandbox_pinch_multiplier(0.8, true), Some(0.8));
+    }
+
+    #[test]
+    fn pinch_sessions_discard_requests_from_previous_pages() {
+        let mut pinch = MainPinch {
+            generation: 0,
+            request: 0,
+            enabled: false,
+        };
+        let old_page = pinch.begin().unwrap();
+        pinch.set(old_page, 100, true);
+        assert!(pinch.enabled);
+        let new_page = pinch.begin().unwrap();
+        assert!(!pinch.enabled);
+        pinch.set(new_page, 1, true);
+        pinch.set(old_page, 101, false);
+        assert!(pinch.enabled);
+        pinch.set(new_page, 2, false);
+        pinch.set(new_page, 1, true);
+        assert!(!pinch.enabled);
     }
 
     #[test]

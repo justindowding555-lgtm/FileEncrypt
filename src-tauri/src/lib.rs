@@ -49,7 +49,7 @@ pub fn run() {
         let mut context = context;
         // WebView2 applies zoom settings at the next top-level navigation.
         // Enable input before the first navigation; the sandbox bridge keeps
-        // the page at 1x and forwards zoom only to a visible image preview.
+        // the page at 1x and forwards zoom only to a visible image or video.
         if let Some(window) = context
             .config_mut()
             .app
@@ -156,7 +156,8 @@ pub fn run() {
             sandbox::cancel_sandbox_preview_read,
             sandbox::navigate_sandbox_preview,
             sandbox::close_sandbox_preview,
-            sandbox::set_inline_image_pinch,
+            sandbox::begin_inline_pinch_session,
+            sandbox::set_inline_preview_pinch,
             ]);
             move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
                 if !command_allowed(invoke.message.webview_ref().label(), invoke.message.command()) {
@@ -240,10 +241,10 @@ mod authorization_tests {
             "read_sandbox_preview"
         ));
         assert!(!command_allowed("unknown", "read_sandbox_preview"));
-        assert!(command_allowed("main", "set_inline_image_pinch"));
+        assert!(command_allowed("main", "set_inline_preview_pinch"));
         assert!(!command_allowed(
             "sandbox-preview-1-1-1",
-            "set_inline_image_pinch"
+            "set_inline_preview_pinch"
         ));
     }
 

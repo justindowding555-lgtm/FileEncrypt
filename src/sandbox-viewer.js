@@ -7,6 +7,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
   const media = document.getElementById("preview-media");
   const stage = document.getElementById("preview-stage");
   let ready = false, failed = false, suspended = false, fit = true, scale = 1, gestureScale = null, controlSize = 1;
+  let videoScale = 1;
   const send = (type, detail = {}) => parent.postMessage({ channel, type, ...detail }, "*");
   function clearImageSelection() {
     if (kind !== "image") return;
@@ -35,6 +36,14 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     }
     send("zoom", { scale, fit });
   }
+  function zoomVideo({ value, direction, factor }) {
+    if (!ready || failed || suspended) return;
+    if (value === "fit") videoScale = 1;
+    else if (Number.isFinite(factor) && factor > 0) videoScale = Math.max(1, Math.min(4, videoScale * factor));
+    else if (direction === -1 || direction === 1) videoScale = Math.max(1, Math.min(4, videoScale * (direction === 1 ? 1.25 : 0.8)));
+    else return;
+    media.style.transform = videoScale === 1 ? "" : "scale(" + videoScale + ")";
+  }
   function loaded() {
     if (ready || failed) return;
     if (kind === "image" && (!media.naturalWidth || media.naturalWidth > 16384 || media.naturalHeight > 16384 || media.naturalWidth * media.naturalHeight > 40000000)) { fail(); return; }
@@ -59,12 +68,13 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     if (data.type === "fullscreen" && kind === "video" && typeof data.value === "boolean") {
       document.getElementById("player")?.mediaKeys?.syncFullscreen(data.value, data.error === true);
     }
-    if (data.type === "size" && kind !== "image" && Number.isFinite(data.value) && data.value >= 1 && data.value <= 2) {
+    if (data.type === "size" && kind !== "image" && kind !== "video" && Number.isFinite(data.value) && data.value >= 1 && data.value <= 2) {
       controlSize = data.value;
       document.body.style.zoom = String(controlSize);
       // Enlarged controls must remain reachable even in fixed-height players.
       document.body.style.overflow = controlSize > 1 ? "auto" : "";
     }
+    if (data.type === "zoom" && kind === "video") zoomVideo(data);
     if (data.type === "zoom" && kind === "image") {
       if (data.value === "fit") zoom("fit");
       else if (Number.isFinite(data.value)) zoom(data.value);
@@ -568,7 +578,14 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       clearImageSelection();
       return;
     }
-    if (kind !== "image" && !event.altKey && (event.ctrlKey || event.metaKey) && ["+", "=", "-", "0"].includes(event.key)) {
+    const editing = ["INPUT", "SELECT", "TEXTAREA"].includes(event.target?.tagName) || event.target?.isContentEditable;
+    if (kind === "video" && !event.altKey && ["+", "=", "-", "0"].includes(event.key)
+        && (event.ctrlKey || event.metaKey || !editing)) {
+      event.preventDefault();
+      zoomVideo(event.key === "0" ? { value: "fit" } : { direction: event.key === "-" ? -1 : 1 });
+      return;
+    }
+    if (kind !== "image" && kind !== "video" && !event.altKey && (event.ctrlKey || event.metaKey) && ["+", "=", "-", "0"].includes(event.key)) {
       event.preventDefault();
       send("size", { value: event.key === "0" ? 1 : Math.max(1, Math.min(2, controlSize + (event.key === "-" ? -0.25 : 0.25))) });
       return;
@@ -606,7 +623,11 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
   if (kind !== "image") window.addEventListener("wheel", (event) => {
     if (!event.ctrlKey) return;
     event.preventDefault();
-    send("size", { value: Math.max(1, Math.min(2, controlSize + (event.deltaY > 0 ? -0.25 : 0.25))) });
+    if (kind === "video") {
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1;
+      const delta = Math.max(-100, Math.min(100, event.deltaY * unit));
+      zoomVideo({ factor: Math.exp(-delta * 0.01) });
+    } else send("size", { value: Math.max(1, Math.min(2, controlSize + (event.deltaY > 0 ? -0.25 : 0.25))) });
   }, { passive: false });
   if (media) {
     media.addEventListener("error", fail);
