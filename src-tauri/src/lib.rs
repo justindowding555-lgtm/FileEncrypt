@@ -253,9 +253,15 @@ mod authorization_tests {
         let source = include_str!("../../src/sandbox-preview.js");
         for tail in source.split("previewInvoke(\"").skip(1) {
             let command = tail.split('"').next().unwrap();
-            assert!(
+            let inline_only = matches!(
+                command,
+                "begin_inline_pinch_session" | "set_inline_preview_pinch"
+            );
+            assert!(command_allowed("main", command));
+            assert_eq!(
                 command_allowed("sandbox-preview-1-1-1", command),
-                "Preview invokes a denied command: {command}"
+                !inline_only,
+                "Unexpected separate-preview authorization for {command}"
             );
             assert!(!command_allowed("unknown", command));
         }
