@@ -4192,6 +4192,47 @@ test("video zoom changes only the picture and preserves playback and controls", 
   assert.equal(viewer.media.style.transform, "");
 });
 
+test("video zoom keeps the point under the pointer fixed and never reveals empty edges", () => {
+  const viewer = viewerFixture("video", { readyState: 4, videoWidth: 1920 });
+  viewer.context.document.getElementById("video-screen").getBoundingClientRect = () => ({ left: 10, top: 20, width: 640, height: 360 });
+  const wheel = (x, y, deltaY = -50) => viewer.handlers.get("wheel")({ ctrlKey: true, deltaY, deltaMode: 0, clientX: x, clientY: y, preventDefault() {} });
+  const placement = () => {
+    const match = /^(?:translate\((\S+)px, (\S+)px\) )?scale\((\S+)\)$/.exec(viewer.media.style.transform);
+    assert.ok(match, viewer.media.style.transform);
+    return { x: Number(match[1] ?? 0), y: Number(match[2] ?? 0), scale: Number(match[3]) };
+  };
+  // A screen point maps to centre + offset + scale * (its unzoomed offset from centre).
+  const shown = ({ x, y, scale }, from) => [330 + x + scale * (from[0] - 330), 200 + y + scale * (from[1] - 200)];
+  wheel(490, 110);
+  let place = placement();
+  assert.ok(place.scale > 1);
+  assert.deepEqual(shown(place, [490, 110]).map(Math.round), [490, 110]);
+  // A second zoom at another point keeps the picture content under that point.
+  const before = place;
+  const content = [(400 - 330 - before.x) / before.scale + 330, (250 - 200 - before.y) / before.scale + 200];
+  wheel(400, 250);
+  place = placement();
+  assert.deepEqual(shown(place, content).map((value) => Math.round(value * 1000) / 1000), [400, 250]);
+  // Zooming at a corner stops at the screen edge instead of exposing the background.
+  for (let i = 0; i < 10; i++) wheel(10, 20, 30);
+  for (let i = 0; i < 3; i++) wheel(10, 20);
+  place = placement();
+  assert.ok(Math.abs(place.x) <= (place.scale - 1) * 320 + 1e-9);
+  assert.ok(Math.abs(place.y) <= (place.scale - 1) * 180 + 1e-9);
+  assert.deepEqual(shown(place, [10, 20]).map(Math.round), [10, 20]);
+  // Native pinches anchor at the last pointer position inside the frame.
+  const send = (data) => viewer.handlers.get("message")({ source: viewer.parent, data: { channel: "fileencrypt-preview", type: "zoom", ...data } });
+  send({ value: "fit" });
+  assert.equal(viewer.media.style.transform, "");
+  viewer.handlers.get("pointermove")({ clientX: 170, clientY: 290 });
+  send({ factor: 2, anchor: "pointer" });
+  assert.deepEqual(shown(placement(), [170, 290]), [170, 290]);
+  send({ value: "fit" });
+  viewer.handlers.get("pointerout")({ relatedTarget: null });
+  send({ factor: 2, anchor: "pointer" });
+  assert.equal(viewer.media.style.transform, "scale(2)");
+});
+
 test("pinch zoom changes image scale, clamps extreme gestures, and preserves normal scrolling", () => {
   const viewer = viewerFixture();
   const wheel = viewer.stageHandlers.get("wheel");
@@ -4899,6 +4940,7 @@ test("inline image preview enables trackpad pinch only while that image is visib
   await pinchEvent({ payload: 2 });
   assert.equal(frame.contentWindow.messages.at(-1).type, "zoom");
   assert.equal(frame.contentWindow.messages.at(-1).factor, 2);
+  assert.equal(frame.contentWindow.messages.at(-1).anchor, "pointer");
   await pinchEvent({ payload: 1.5 });
   assert.equal(frame.contentWindow.messages.at(-1).factor, 1.5);
   const zoomMessages = frame.contentWindow.messages.filter((message) => message.type === "zoom").length;

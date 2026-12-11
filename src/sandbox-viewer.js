@@ -7,7 +7,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
   const media = document.getElementById("preview-media");
   const stage = document.getElementById("preview-stage");
   let ready = false, failed = false, suspended = false, fit = true, scale = 1, gestureScale = null, controlSize = 1;
-  let videoScale = 1;
+  let videoScale = 1, videoX = 0, videoY = 0, pointer = null;
   const send = (type, detail = {}) => parent.postMessage({ channel, type, ...detail }, "*");
   function clearImageSelection() {
     if (kind !== "image") return;
@@ -36,13 +36,31 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     }
     send("zoom", { scale, fit });
   }
-  function zoomVideo({ value, direction, factor }) {
+  const videoBox = () => document.getElementById("video-screen")?.getBoundingClientRect?.() ?? null;
+  function placeVideo(box = videoBox()) {
+    const maxX = box ? (videoScale - 1) * box.width / 2 : 0;
+    const maxY = box ? (videoScale - 1) * box.height / 2 : 0;
+    videoX = Math.max(-maxX, Math.min(maxX, videoX)) || 0;
+    videoY = Math.max(-maxY, Math.min(maxY, videoY)) || 0;
+    const shift = videoX || videoY ? "translate(" + videoX + "px, " + videoY + "px) " : "";
+    media.style.transform = videoScale === 1 ? "" : shift + "scale(" + videoScale + ")";
+  }
+  function zoomVideo({ value, direction, factor }, point) {
     if (!ready || failed || suspended) return;
-    if (value === "fit") videoScale = 1;
-    else if (Number.isFinite(factor) && factor > 0) videoScale = Math.max(1, Math.min(4, videoScale * factor));
-    else if (direction === -1 || direction === 1) videoScale = Math.max(1, Math.min(4, videoScale * (direction === 1 ? 1.25 : 0.8)));
+    let next;
+    if (value === "fit") next = 1;
+    else if (Number.isFinite(factor) && factor > 0) next = Math.max(1, Math.min(4, videoScale * factor));
+    else if (direction === -1 || direction === 1) next = Math.max(1, Math.min(4, videoScale * (direction === 1 ? 1.25 : 0.8)));
     else return;
-    media.style.transform = videoScale === 1 ? "" : "scale(" + videoScale + ")";
+    const box = videoBox();
+    const anchored = box && Number.isFinite(point?.x) && Number.isFinite(point?.y);
+    const x = anchored ? point.x - box.left - box.width / 2 : 0;
+    const y = anchored ? point.y - box.top - box.height / 2 : 0;
+    const ratio = next / videoScale;
+    videoX = x - (x - videoX) * ratio;
+    videoY = y - (y - videoY) * ratio;
+    videoScale = next;
+    placeVideo(box);
   }
   function loaded() {
     if (ready || failed) return;
@@ -74,11 +92,12 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       // Enlarged controls must remain reachable even in fixed-height players.
       document.body.style.overflow = controlSize > 1 ? "auto" : "";
     }
-    if (data.type === "zoom" && kind === "video") zoomVideo(data);
+    const anchor = data.anchor === "pointer" ? pointer : null;
+    if (data.type === "zoom" && kind === "video") zoomVideo(data, anchor);
     if (data.type === "zoom" && kind === "image") {
       if (data.value === "fit") zoom("fit");
       else if (Number.isFinite(data.value)) zoom(data.value);
-      else if (Number.isFinite(data.factor) && data.factor > 0) zoom(scale * data.factor);
+      else if (Number.isFinite(data.factor) && data.factor > 0) zoom(scale * data.factor, anchor);
       else if (data.direction === -1 || data.direction === 1) zoom(scale * (data.direction === 1 ? 1.25 : 0.8));
     }
   });
@@ -372,6 +391,7 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
       let keyboardModality = true, keyboardFocus = false, revealOnly = false;
       let settingsOpen = false, pictureInPictureBusy = false, pictureInPictureRequest = 0;
       settingsPanel.hidden = true;
+      new ResizeObserver(() => { if (videoScale > 1) placeVideo(); }).observe(screen);
       const canHideControls = () => !disposed && !suspended && !document.hidden && !media.paused && !media.ended
         && !waiting && !media.seeking && media.readyState >= 2 && !scrubbing && !pointerOnControls && !pointerHeld && !keyboardFocus
         && !settingsOpen && !pictureInPictureBusy;
@@ -626,9 +646,13 @@ const SANDBOX_VIEWER_SCRIPT = String.raw`(() => {
     if (kind === "video") {
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1;
       const delta = Math.max(-100, Math.min(100, event.deltaY * unit));
-      zoomVideo({ factor: Math.exp(-delta * 0.01) });
+      zoomVideo({ factor: Math.exp(-delta * 0.01) }, { x: event.clientX, y: event.clientY });
     } else send("size", { value: Math.max(1, Math.min(2, controlSize + (event.deltaY > 0 ? -0.25 : 0.25))) });
   }, { passive: false });
+  if (kind === "image" || kind === "video") {
+    window.addEventListener("pointermove", (event) => { pointer = { x: event.clientX, y: event.clientY }; }, { passive: true });
+    window.addEventListener("pointerout", (event) => { if (!event.relatedTarget) pointer = null; });
+  }
   if (media) {
     media.addEventListener("error", fail);
     if (kind === "image") {

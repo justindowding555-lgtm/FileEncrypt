@@ -227,17 +227,17 @@ function sendPrivatePreviewZoom(detail) {
   previewWindow.frame?.contentWindow?.postMessage({ channel: "fileencrypt-preview", type: "zoom", ...detail }, "*");
 }
 
-function zoomSandboxPreviewBy(factor) {
+function zoomSandboxPreviewBy(factor, anchor) {
   if (!Number.isFinite(factor) || factor <= 0) return;
   // The frame owns the current scale. Relative commands cannot overwrite a
   // newer wheel update while its zoom report is still crossing the frame boundary.
-  sendPrivatePreviewZoom({ factor });
+  sendPrivatePreviewZoom(anchor ? { factor, anchor } : { factor });
 }
 
 function applySandboxPreviewPinch(factor) {
   if (previewWindow.closed || previewWindow.loading || !previewCanZoom()) return;
   if (!Number.isFinite(factor) || factor < 0.2 || factor > 5 || Math.abs(factor - 1) < 0.001) return;
-  zoomSandboxPreviewBy(factor);
+  zoomSandboxPreviewBy(factor, "pointer");
 }
 
 // Register before the first preview opens so enabling WebView2's input support
