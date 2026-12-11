@@ -31,6 +31,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use crate::source::Source;
 use crate::{
     deletion::{self, Removal},
+    file_guard,
     publication::{self, PublishedFile},
 };
 use aead_stream::DecryptorBE32;
@@ -60,6 +61,11 @@ const AEGIS_TAG_LEN: usize = 32;
 const STREAM_PREFIX_LEN: usize = 24;
 const AEGIS_HEADER_LEN: usize = 4 + 1 + 4 + 32 + 32 + AEGIS_TAG_LEN + STREAM_PREFIX_LEN;
 const NAME_SLOT: usize = 512;
+/// Longest single file name, in UTF-8 bytes, a standalone encrypted file stores.
+/// Windows allows 255 UTF-16 units, which can need up to 765 UTF-8 bytes.
+pub(crate) const MAX_FILE_NAME_BYTES: usize = NAME_SLOT - 2;
+/// Longest relative path, in UTF-8 bytes, a bundle entry stores.
+pub(crate) const MAX_RELATIVE_NAME_BYTES: usize = NAME_SLOT - 10;
 const NAME_FRAME_LEN: usize = NAME_SLOT + AEGIS_TAG_LEN;
 const NONCE_PREFIX_LEN: usize = 7;
 const TAG_LEN: usize = 16;
@@ -94,11 +100,23 @@ pub enum CryptoError {
     EncryptFailed,
     #[error("{0}")]
     InvalidKeyFile(String),
+    #[error("this key file needs its passphrase")]
+    KeyPassphraseRequired,
     #[error("the key must be 32 bytes, written as 64 hex characters or standard base64")]
     InvalidKeyMaterial,
     #[error("the stored file name is not a single file name")]
     BadEncryptedName,
-    #[error("output published at {output}, but durability could not be confirmed; original retained: {source}")]
+    #[error(
+        "{name} is {bytes} bytes long in UTF-8; encrypted names are limited to {limit} bytes. Shorten the name and try again"
+    )]
+    NameTooLong {
+        name: String,
+        bytes: usize,
+        limit: usize,
+    },
+    #[error(
+        "output published at {output}, but durability could not be confirmed; original retained: {source}"
+    )]
     PublicationUncertain { output: String, source: io::Error },
     #[error("{cause}; temporary cleanup failed at {path}: {source}")]
     CleanupFailed {
@@ -144,7 +162,7 @@ pub fn encrypt_file(
     input: &Path,
     options: &JobOptions,
 ) -> Result<PathBuf, CryptoError> {
-    transform(Direction::Encrypt, key, input, options, None).map(|result| result.path)
+    transform(Direction::Encrypt, key, input, options, None, None).map(|result| result.path)
 }
 
 #[cfg(test)]
@@ -153,7 +171,7 @@ pub fn decrypt_file(
     input: &Path,
     options: &JobOptions,
 ) -> Result<PathBuf, CryptoError> {
-    transform(Direction::Decrypt, key, input, options, None).map(|result| result.path)
+    transform(Direction::Decrypt, key, input, options, None, None).map(|result| result.path)
 }
 
 #[derive(Debug)]
@@ -185,12 +203,24 @@ impl<R: Read> Read for CountingReader<'_, R> {
 
 impl<R: Read> Read for ProgressReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        (self.callback)(0)?;
+        (self.callback)(0).map_err(not_retried)?;
         let count = self.inner.read(buffer)?;
         if count > 0 {
-            (self.callback)(count as u64)?;
+            (self.callback)(count as u64).map_err(not_retried)?;
         }
         Ok(count)
+    }
+}
+
+/// A progress callback may fail after its reader already consumed bytes.
+/// `Interrupted` tells callers such as `read_exact` and `fill_buffer` to retry,
+/// which would silently skip those bytes (and would loop on a persistent
+/// cancellation), so a callback's error is never surfaced with that kind.
+pub(crate) fn not_retried(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::Interrupted {
+        io::Error::new(io::ErrorKind::WouldBlock, error)
+    } else {
+        error
     }
 }
 
@@ -200,7 +230,14 @@ pub fn encrypt_file_with_progress(
     options: &JobOptions,
     callback: &ProgressCallback<'_>,
 ) -> Result<TransformOutcome, CryptoError> {
-    transform(Direction::Encrypt, key, input, options, Some(callback))
+    transform(
+        Direction::Encrypt,
+        key,
+        input,
+        options,
+        Some(callback),
+        None,
+    )
 }
 
 pub(crate) fn encrypt_bundle_reader(
@@ -362,11 +399,13 @@ pub(crate) fn sandbox_decrypt_entry(
 
 pub(crate) fn decrypt_named_reader(
     key: &[u8; 32],
-    input: &Path,
+    source: &Source,
     reader: &mut dyn Read,
     options: &JobOptions,
     callback: Option<&ProgressCallback<'_>>,
+    approved: Option<&file_guard::RestoreOutput>,
 ) -> Result<PublishedFile, CryptoError> {
+    let input = source.path.as_path();
     let opened = open_named(reader, key)?;
     let output = place(
         input,
@@ -380,14 +419,17 @@ pub(crate) fn decrypt_named_reader(
         .ok_or(CryptoError::BadEncryptedName)?;
     ensure_no_linked_parent(root, &output)?;
     ensure_distinct(input, &output, options.key_file.as_deref())?;
-    publication::write_with_receipt(
+    publication::write_checked(
         &output,
         options.overwrite,
         callback,
         options.remove_original,
+        approved,
         |writer| {
             decrypt_named_body(reader, writer, &opened)?;
-            check_progress(callback)
+            check_progress(callback)?;
+            source.check()?;
+            Ok(())
         },
     )
 }
@@ -400,6 +442,8 @@ enum PipeMessage {
 
 struct PipeWriter(SyncSender<PipeMessage>, Receiver<SecretBytes>);
 
+const ROTATION_STOPPED: &str = "rotation stopped";
+
 impl Write for PipeWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let mut buffer = self
@@ -410,7 +454,7 @@ impl Write for PipeWriter {
         buffer.0.extend_from_slice(bytes);
         self.0
             .send(PipeMessage::Data(buffer))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "rotation stopped"))?;
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, ROTATION_STOPPED))?;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -453,15 +497,32 @@ impl Read for PipeReader {
                     return Ok(0);
                 }
                 Ok(PipeMessage::Failed(message)) => {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, message))
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, message));
                 }
-                Err(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "rotation stopped",
-                    ))
-                }
+                Err(_) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, ROTATION_STOPPED)),
             }
+        }
+    }
+}
+
+/// Combine both halves of a rotation pipe. When re-encryption fails first (for
+/// example, a full disk or an unstorable name), it stops reading and the
+/// decrypting worker only sees the closed pipe. Report the actual cause then;
+/// otherwise the decrypting side's error is the root cause.
+fn rotation_outcome(
+    decrypted: Result<(), CryptoError>,
+    encrypted: Result<(), CryptoError>,
+) -> Result<(), CryptoError> {
+    match (decrypted, encrypted) {
+        (Err(CryptoError::Io(error)), Err(encrypted))
+            if error.kind() == io::ErrorKind::BrokenPipe
+                && error.to_string() == ROTATION_STOPPED =>
+        {
+            Err(encrypted)
+        }
+        (decrypted, encrypted) => {
+            decrypted?;
+            encrypted
         }
     }
 }
@@ -576,8 +637,7 @@ pub fn rotate_file_with_deletion(
                     );
                     drop(reader);
                     let decrypted = worker.join().map_err(|_| CryptoError::EncryptFailed)?;
-                    decrypted?;
-                    encrypted?;
+                    rotation_outcome(decrypted, encrypted)?;
                     check_progress(callback)
                 })
             },
@@ -633,19 +693,45 @@ pub(crate) fn rotate_named_reader(
         let encrypted =
             encrypt_aegis_bound(new_key, &name, &mut reader, writer, version, size, binding);
         drop(reader);
-        worker.join().map_err(|_| CryptoError::EncryptFailed)??;
-        encrypted?;
+        let decrypted = worker.join().map_err(|_| CryptoError::EncryptFailed)?;
+        rotation_outcome(decrypted, encrypted)?;
         check_progress(callback)
     })
 }
 
+#[cfg(test)]
 pub fn decrypt_file_with_progress(
     key: &[u8; 32],
     input: &Path,
     options: &JobOptions,
     callback: &ProgressCallback<'_>,
 ) -> Result<TransformOutcome, CryptoError> {
-    transform(Direction::Decrypt, key, input, options, Some(callback))
+    transform(
+        Direction::Decrypt,
+        key,
+        input,
+        options,
+        Some(callback),
+        None,
+    )
+}
+
+pub(crate) fn decrypt_approved(
+    key: &[u8; 32],
+    input: &Path,
+    options: &JobOptions,
+    callback: &ProgressCallback<'_>,
+    stamp: &file_guard::FileStamp,
+    output: &file_guard::RestoreOutput,
+) -> Result<TransformOutcome, CryptoError> {
+    transform(
+        Direction::Decrypt,
+        key,
+        input,
+        options,
+        Some(callback),
+        Some((stamp, output)),
+    )
 }
 
 #[cfg(test)]
@@ -736,6 +822,7 @@ fn transform(
     input: &Path,
     options: &JobOptions,
     callback: Option<&ProgressCallback<'_>>,
+    approval: Option<(&file_guard::FileStamp, &file_guard::RestoreOutput)>,
 ) -> Result<TransformOutcome, CryptoError> {
     if !input.exists() {
         return Err(CryptoError::NotAFile(format!(
@@ -795,73 +882,7 @@ fn transform(
                 )
             })
         }
-        Direction::Decrypt => match legacy_version(input)? {
-            Some(LEGACY_VERSION) => {
-                let output = output_path(input, options.output_dir.as_deref(), Direction::Decrypt)?;
-                finish_job(input, output, options, callback, |destination, source| {
-                    let input_file = source.reader()?;
-                    let mut reader = BufReader::new(input_file);
-                    publication::write_with_receipt(
-                        destination,
-                        options.overwrite,
-                        callback,
-                        options.remove_original,
-                        |writer| {
-                            let result = if let Some(callback) = callback {
-                                let mut reader = ProgressReader {
-                                    inner: reader,
-                                    callback,
-                                };
-                                decrypt_stream(key, &mut reader, writer)
-                            } else {
-                                decrypt_stream(key, &mut reader, writer)
-                            };
-                            result?;
-                            check_progress(callback)?;
-                            source.check()?;
-                            Ok(())
-                        },
-                    )
-                })
-            }
-            Some(AEGIS_VERSION) => {
-                let output = output_path(input, options.output_dir.as_deref(), Direction::Decrypt)?;
-                finish_job(input, output, options, callback, |destination, source| {
-                    let input_file = source.reader()?;
-                    let mut reader = BufReader::new(input_file);
-                    publication::write_with_receipt(
-                        destination,
-                        options.overwrite,
-                        callback,
-                        options.remove_original,
-                        |writer| {
-                            let result = if let Some(callback) = callback {
-                                let mut reader = ProgressReader {
-                                    inner: reader,
-                                    callback,
-                                };
-                                decrypt_aegis(key, &mut reader, writer)
-                            } else {
-                                decrypt_aegis(key, &mut reader, writer)
-                            };
-                            result?;
-                            check_progress(callback)?;
-                            source.check()?;
-                            Ok(())
-                        },
-                    )
-                })
-            }
-            Some(
-                NAMED_VERSION
-                | BUNDLE_VERSION
-                | COMPRESSED_BUNDLE_VERSION
-                | AUTH_BUNDLE_VERSION
-                | AUTH_COMPRESSED_BUNDLE_VERSION,
-            ) => decrypt_named(key, input, options, callback),
-            Some(version) => Err(CryptoError::UnsupportedVersion(version)),
-            None => Err(CryptoError::NotEncrypted),
-        },
+        Direction::Decrypt => decrypt_opened(key, input, options, callback, approval),
     }
 }
 
@@ -894,13 +915,13 @@ fn finish_opened_job(
     ensure_distinct(input, &output, options.key_file.as_deref())?;
     match fs::symlink_metadata(&output) {
         Ok(_) if !options.overwrite => {
-            return Err(CryptoError::OutputExists(output.display().to_string()))
+            return Err(CryptoError::OutputExists(output.display().to_string()));
         }
         Ok(metadata) if !metadata.is_file() => {
             return Err(CryptoError::NotAFile(format!(
                 "existing output is not a regular file: {}",
                 output.display()
-            )))
+            )));
         }
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
         _ => {}
@@ -918,13 +939,19 @@ fn finish_opened_job(
     })
 }
 
-fn decrypt_named(
+fn decrypt_opened(
     key: &[u8; 32],
     input: &Path,
     options: &JobOptions,
     callback: Option<&ProgressCallback<'_>>,
+    approval: Option<(&file_guard::FileStamp, &file_guard::RestoreOutput)>,
 ) -> Result<TransformOutcome, CryptoError> {
     let source = Source::open(input, options.remove_original)?;
+    if let Some((stamp, _)) = approval {
+        stamp.check(&source.file)?;
+    }
+    check_progress(callback)?;
+    let version = sandbox_version(&mut &source.file)?;
     let reader = BufReader::new(source.reader()?);
     let mut reader: Box<dyn Read + '_> = if let Some(callback) = callback {
         Box::new(ProgressReader {
@@ -934,13 +961,27 @@ fn decrypt_named(
     } else {
         Box::new(reader)
     };
-    let opened = open_named(&mut reader, key)?;
-    let output = place(
-        input,
-        options.output_dir.as_deref(),
-        std::ffi::OsStr::new(&opened.name),
-    )?;
-    if opened.version != NAMED_VERSION {
+    let opened = match version {
+        LEGACY_VERSION | AEGIS_VERSION => None,
+        NAMED_VERSION
+        | BUNDLE_VERSION
+        | COMPRESSED_BUNDLE_VERSION
+        | AUTH_BUNDLE_VERSION
+        | AUTH_COMPRESSED_BUNDLE_VERSION => Some(open_named(&mut reader, key)?),
+        version => return Err(CryptoError::UnsupportedVersion(version)),
+    };
+    let output = match &opened {
+        Some(opened) => place(
+            input,
+            options.output_dir.as_deref(),
+            std::ffi::OsStr::new(&opened.name),
+        )?,
+        None => output_path(input, options.output_dir.as_deref(), Direction::Decrypt)?,
+    };
+    if opened
+        .as_ref()
+        .is_some_and(|opened| opened.version != NAMED_VERSION)
+    {
         let root = options
             .output_dir
             .as_deref()
@@ -955,13 +996,20 @@ fn decrypt_named(
         source,
         callback,
         move |destination, source| {
-            publication::write_with_receipt(
+            publication::write_checked(
                 destination,
                 options.overwrite,
                 callback,
                 options.remove_original,
+                approval.map(|(_, output)| output),
                 |writer| {
-                    decrypt_named_body(&mut reader, writer, &opened)?;
+                    match &opened {
+                        Some(opened) => decrypt_named_body(&mut reader, writer, opened)?,
+                        None if version == AEGIS_VERSION => {
+                            decrypt_aegis(key, &mut reader, writer)?
+                        }
+                        None => decrypt_stream(key, &mut reader, writer)?,
+                    }
                     check_progress(callback)?;
                     source.check()?;
                     Ok(())
@@ -1057,6 +1105,9 @@ fn encrypt_aegis_bound(
     original_size: Option<u64>,
     binding: Option<BundleBinding>,
 ) -> Result<(), CryptoError> {
+    if version == NAMED_VERSION {
+        ensure_storable_name(original_name)?;
+    }
     let wrap_key = wrap_key(master)?;
     let file_key = random_key();
     let wrap_nonce = random_key();
@@ -1252,11 +1303,12 @@ fn pack_name(
 ) -> Result<Zeroizing<[u8; NAME_SLOT]>, CryptoError> {
     let bytes = name.as_bytes();
     let trailing = if original_size.is_some() { 8 } else { 0 };
-    if bytes.is_empty() || bytes.len() > NAME_SLOT - 2 - trailing {
+    if bytes.is_empty() {
         return Err(CryptoError::NotAFile(format!(
             "cannot encrypt this file name: {name}"
         )));
     }
+    name_fits(name, NAME_SLOT - 2 - trailing)?;
     let mut slot = Zeroizing::new([0u8; NAME_SLOT]);
     let len = u16::try_from(bytes.len()).map_err(|_| CryptoError::EncryptFailed)?;
     slot[0..2].copy_from_slice(&len.to_be_bytes());
@@ -1304,11 +1356,16 @@ fn unpack_name(slot: &[u8], version: u8) -> Result<(String, Option<u64>), Crypto
         return Err(CryptoError::AuthenticationFailed);
     }
     let name = std::str::from_utf8(&slot[2..2 + len]).map_err(|_| CryptoError::BadEncryptedName)?;
-    if version == NAMED_VERSION {
-        validate_file_name(name)?;
+    let name = if version == NAMED_VERSION {
+        // Earlier writers accepted these Unix names. Recover to a portable
+        // single filename without interpreting either character as syntax.
+        let name = name.replace(['\\', ':'], "_");
+        validate_file_name(&name)?;
+        name
     } else {
         validate_relative_name(name)?;
-    }
+        name.to_owned()
+    };
     let size = if trailing == 8 {
         Some(u64::from_be_bytes(
             slot[2 + len..2 + len + 8].try_into().unwrap(),
@@ -1316,12 +1373,29 @@ fn unpack_name(slot: &[u8], version: u8) -> Result<(String, Option<u64>), Crypto
     } else {
         None
     };
-    Ok((name.to_string(), size))
+    Ok((name, size))
+}
+
+fn name_fits(name: &str, limit: usize) -> Result<(), CryptoError> {
+    if name.len() > limit {
+        return Err(CryptoError::NameTooLong {
+            name: name.to_string(),
+            bytes: name.len(),
+            limit,
+        });
+    }
+    Ok(())
+}
+
+/// Check, before any work starts, that a file name fits the encrypted name slot.
+pub(crate) fn ensure_storable_name(name: &str) -> Result<(), CryptoError> {
+    validate_file_name(name)?;
+    name_fits(name, MAX_FILE_NAME_BYTES)
 }
 
 pub(crate) fn validate_relative_name(name: &str) -> Result<(), CryptoError> {
+    name_fits(name, MAX_RELATIVE_NAME_BYTES)?;
     if name.is_empty()
-        || name.len() > NAME_SLOT - 10
         || name.starts_with('/')
         || name.split('/').any(|part| {
             part.is_empty()
@@ -1351,7 +1425,7 @@ fn ensure_no_linked_parent(root: &Path, output: &Path) -> Result<(), CryptoError
                 return Err(CryptoError::NotAFile(format!(
                     "unsafe output folder: {}",
                     parent.display()
-                )))
+                )));
             }
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -1716,6 +1790,9 @@ fn fill_buffer(reader: &mut dyn Read, buf: &mut Vec<u8>, max: usize) -> Result<(
         match reader.read(&mut buf[filled..]) {
             Ok(0) => break,
             Ok(n) => filled += n,
+            // A plain interrupted read consumed nothing; retry like read_exact.
+            // Progress callbacks never surface this kind (see `not_retried`).
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => {
                 buf.as_mut_slice().zeroize();
                 return Err(err.into());
@@ -2624,5 +2701,232 @@ mod tests {
             assert_eq!(encrypted.exists(), !cfg!(windows));
             assert_eq!(fs::read(&input).unwrap(), b"original data");
         }
+    }
+
+    #[test]
+    fn rotation_reports_the_output_failure_instead_of_the_closed_pipe() {
+        // Large enough that the decrypting worker cannot finish into the
+        // bounded pipe once the encrypting side stops reading.
+        let body = vec![9u8; CHUNK_SIZE as usize * 16];
+        let mut encrypted = Vec::new();
+        encrypt_aegis(
+            &test_key(1),
+            "large.bin",
+            &mut io::Cursor::new(&body),
+            &mut encrypted,
+            NAMED_VERSION,
+            None,
+        )
+        .unwrap();
+        struct FullDisk(usize);
+        impl Write for FullDisk {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 + bytes.len() > 4096 {
+                    return Err(io::Error::other("simulated full disk"));
+                }
+                self.0 += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let error = rotate_named_reader(
+            &test_key(1),
+            &test_key(2),
+            &mut io::Cursor::new(encrypted),
+            &mut FullDisk(0),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("simulated full disk"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn interrupted_reads_are_retried_without_losing_bytes() {
+        struct Flaky<'a> {
+            bytes: &'a [u8],
+            interrupt: bool,
+        }
+        impl Read for Flaky<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let n = out.len().min(1000).min(self.bytes.len());
+                out[..n].copy_from_slice(&self.bytes[..n]);
+                self.bytes = &self.bytes[n..];
+                Ok(n)
+            }
+        }
+        let body: Vec<u8> = (0..CHUNK_SIZE as usize * 2 + 77).map(|n| n as u8).collect();
+        let mut encrypted = Vec::new();
+        encrypt_aegis(
+            &test_key(3),
+            "flaky.bin",
+            &mut Flaky {
+                bytes: &body,
+                interrupt: false,
+            },
+            &mut encrypted,
+            NAMED_VERSION,
+            None,
+        )
+        .unwrap();
+        let mut restored = Vec::new();
+        let name = verify_named_reader_with_sink(
+            &test_key(3),
+            &mut Flaky {
+                bytes: &encrypted,
+                interrupt: false,
+            },
+            &mut restored,
+        )
+        .unwrap();
+        assert_eq!(name, "flaky.bin");
+        assert_eq!(restored, body);
+    }
+
+    #[test]
+    fn interrupted_progress_callbacks_fail_instead_of_dropping_bytes() {
+        let dir = TempDir::new();
+        let input = dir.path().join("large.bin");
+        fs::write(&input, vec![4u8; CHUNK_SIZE as usize * 3]).unwrap();
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        // Fails once after bytes were consumed; a retry would skip that data.
+        let callback = |bytes: u64| -> io::Result<()> {
+            if bytes > 0 && !failed.swap(true, Ordering::Relaxed) {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+            } else {
+                Ok(())
+            }
+        };
+        let error =
+            encrypt_file_with_progress(&test_key(4), &input, &options(false, false), &callback)
+                .unwrap_err();
+        assert!(
+            matches!(&error, CryptoError::Io(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn long_utf8_file_names_report_the_name_slot_limit() {
+        // 168 three-byte characters plus ".txt" are 508 bytes, within the limit.
+        let fits = format!("{}.txt", "文".repeat(168));
+        ensure_storable_name(&fits).unwrap();
+
+        // 175 UTF-16 units fit on Windows, but the name needs 517 UTF-8 bytes.
+        let long = format!("{}.txt", "文".repeat(171));
+        let error = ensure_storable_name(&long).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CryptoError::NameTooLong {
+                    bytes: 517,
+                    limit: MAX_FILE_NAME_BYTES,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("limited to 510 bytes"));
+
+        let nested = format!("{}/{}", "a".repeat(250), "b".repeat(253));
+        assert!(matches!(
+            validate_relative_name(&nested),
+            Err(CryptoError::NameTooLong {
+                limit: MAX_RELATIVE_NAME_BYTES,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_new_unsafe_names_and_recovers_the_same_stored_legacy_names() {
+        for (raw, restored) in [
+            ("meeting:notes.txt", "meeting_notes.txt"),
+            ("notes\\draft.txt", "notes_draft.txt"),
+        ] {
+            let mut encrypted = Vec::new();
+            assert!(matches!(
+                encrypt_aegis(
+                    &test_key(5),
+                    raw,
+                    &mut io::Cursor::new(b"notes"),
+                    &mut encrypted,
+                    NAMED_VERSION,
+                    None
+                ),
+                Err(CryptoError::BadEncryptedName)
+            ));
+            assert!(encrypted.is_empty());
+            let legacy = pack_name(raw, None).unwrap();
+            assert_eq!(
+                unpack_name(legacy.as_slice(), NAMED_VERSION).unwrap().0,
+                restored
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_file_names_use_the_encrypted_name_limit() {
+        let dir = TempDir::new();
+        let key = test_key(5);
+        let fits = format!("{}.txt", "文".repeat(168));
+        let input = dir.path().join(&fits);
+        fs::write(&input, b"fits").unwrap();
+        let encrypted = encrypt_file(&key, &input, &options(false, false)).unwrap();
+        assert_eq!(
+            inspect_output_name(&key, &encrypted).unwrap(),
+            std::ffi::OsString::from(&fits)
+        );
+
+        let long = format!("{}.txt", "文".repeat(171));
+        let input = dir.path().join(&long);
+        fs::write(&input, b"too long").unwrap();
+        assert!(matches!(
+            encrypt_file(&key, &input, &options(false, false)),
+            Err(CryptoError::NameTooLong {
+                limit: MAX_FILE_NAME_BYTES,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rotation_still_reports_decryption_failures_first() {
+        let mut encrypted = Vec::new();
+        encrypt_aegis(
+            &test_key(1),
+            "small.bin",
+            &mut io::Cursor::new(vec![1u8; CHUNK_SIZE as usize * 4]),
+            &mut encrypted,
+            NAMED_VERSION,
+            None,
+        )
+        .unwrap();
+        let last = encrypted.len() - 1;
+        encrypted[last] ^= 1;
+        let error = rotate_named_reader(
+            &test_key(1),
+            &test_key(2),
+            &mut io::Cursor::new(encrypted),
+            &mut io::sink(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, CryptoError::AuthenticationFailed),
+            "{error}"
+        );
     }
 }

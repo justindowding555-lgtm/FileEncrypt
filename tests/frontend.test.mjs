@@ -54,6 +54,7 @@ function fixture(invoke, script = "main", automaticVerification = false, automat
   };
   const context = vm.createContext({ document, atob, TextDecoder, Error, window: { addEventListener(name, callback) { windowHandlers.set(name, callback); }, __TAURI__: {
     core: { invoke(command, args) {
+      if (command === "begin_selection_session") return context.testBeginSelectionSession?.() ?? 1;
       if (command === "classify_file_picker_archives" && script === "main" && !explicitArchiveClassification && !refs.get("picker-dialog")?.open) {
         return Promise.resolve(args.paths.map((input) => ({ input, state: "recognized", encrypted: true })));
       }
@@ -1528,11 +1529,15 @@ test("the encrypted-only filter hides ordinary ZIPs and recognizes encrypted ZIP
   ui.refs.get("picker-encrypted-only").checked = true;
   ui.refs.get("picker-encrypted-only").handlers.get("change")();
   assert.equal(ui.refs.get("picker-list").children.length, 4, "Unknown archives remain visible until inspected");
+  assert.equal(pickerButton(ui, "C:/vault/ordinary.zip").disabled, true);
+  ui.refs.get("picker-select-visible").handlers.get("click")();
+  assert.equal(ui.refs.get("picker-selection").textContent, "1 file and 1 folder selected");
   classify([{ input: "C:/vault/ordinary.zip", encrypted: false }, { input: "C:/vault/bundle.zip", encrypted: true }]);
   await settle();
   assert.equal(ui.refs.get("picker-list").children.length, 3);
   assert.equal(pickerButton(ui, "C:/vault/ordinary.zip"), undefined);
   assert.equal(pickerButton(ui, "C:/vault/link.zip"), undefined);
+  assert.equal(pickerButton(ui, "C:/vault/bundle.zip").disabled, false);
   assert.match(pickerButton(ui, "C:/vault/bundle.zip").className, /is-encrypted/);
   assert.equal(pickerButton(ui, "C:/vault/bundle.zip").children[3].textContent, "Encrypted ZIP");
   ui.refs.get("picker-encrypted-only").checked = false;
@@ -2438,6 +2443,7 @@ test("optional job review summarizes the effective destructive policies and opti
   ui.evaluate('addSelectedFiles(["C:/one.fenc"])');
   await ui.evaluate('prepareJob("verify")');
   assert.deepEqual([...requests.at(-1).paths], ["C:/one.fenc"]);
+  assert.equal(requests.at(-1).outputDir, "");
   assert.equal(requests.at(-1).removeOriginal, false);
   assert.equal(requests.at(-1).overwrite, false);
   assert.doesNotMatch(ui.refs.get("preview-summary").textContent, /Existing outputs|Originals/);
@@ -2466,6 +2472,46 @@ test("reloading the same key discards reviewed work and requires a fresh plan be
   await ui.evaluate('prepareJob("verify")');
   await ui.evaluate("startJob()");
   assert.deepEqual(calls, ["preview_job", "preview_job", "run_job", "get_status"]);
+});
+
+test("filesystem changes discard approved restore plans and a fresh run sends the new approval", async () => {
+  const path = "C:/private.fenc";
+  const input = { input: path, output: "C:/restored/private.txt", bytes: 10 };
+  const approvals = [];
+  let plan = 0;
+  const ui = fixture(async (command, args) => {
+    if (command === "preview_job") return { canRun: true, items: [input], warnings: [], totalBytes: 10, approval: String(++plan) };
+    if (command === "run_job") { approvals.push(args.approval); return []; }
+    if (command === "get_status") return savedKeyStatus;
+  });
+  ui.evaluate('state.keyLoaded=true; addSelectedFiles(["C:/private.fenc"]); $("review-first").checked=true');
+  await ui.evaluate('prepareJob("decrypt")');
+  ui.evaluate('invalidateSelectedFiles({paths:["C:/private.fenc"]})');
+  await ui.evaluate("startJob()");
+  assert.deepEqual(approvals, []);
+  await ui.evaluate('prepareJob("decrypt")');
+  await ui.evaluate("startJob()");
+  assert.deepEqual(approvals, ["2"]);
+});
+
+test("emergency lock redacts verified filenames and late verification results", async () => {
+  let finish;
+  const result = { input: "C:/private.fenc", originalName: "private.txt", ok: true, message: "Verified" };
+  const locked = { ...savedKeyStatus, keyLoaded: false, emergencyLocked: true, keyRevision: 2 };
+  const ui = fixture(async (command) => {
+    if (command === "get_status") return locked;
+    if (command === "run_job") return new Promise((resolve) => { finish = resolve; });
+  });
+  ui.context.locked = locked;
+  ui.context.result = result;
+  ui.evaluate('state.keyLoaded=true; state.keyRevision=1; renderResults([result], "verify"); state.pendingJob={request:{operation:"verify"},preview:{canRun:true},revision:state.planRevision}');
+  const checking = ui.evaluate("startJob()");
+  await settle();
+  ui.evaluate("applyStatus(locked, false)");
+  assert.equal(ui.evaluate("state.results[0].originalName"), undefined);
+  finish([result]);
+  await checking;
+  assert.equal(ui.evaluate("state.results[0].originalName"), undefined);
 });
 
 async function recoveryFixture(newWindow = true) {
@@ -5657,6 +5703,40 @@ test("ordinary key actions never use the emergency reference to protect or load 
   }
 });
 
+test("a protected backup prompts for its own passphrase and retries the chosen path", async () => {
+  const calls = [];
+  const backup = "C:/vault/protected.key";
+  const ui = fixture(async (command, args) => {
+    if (command === "get_status") return savedKeyStatus;
+    if (command === "restore_selected_files") return { paths: [], roots: {} };
+    if (command === "browse_key") return { passphrasePath: backup };
+    if (command === "load_key") {
+      calls.push({ ...args });
+      if (!args.passphrase) return { passphrasePath: backup };
+      if (args.passphrase !== "backup-credential") throw new Error("Incorrect key file passphrase");
+      return { ...savedKeyStatus, keyPath: backup };
+    }
+  });
+  await ui.evaluate("init()");
+  await ui.refs.get("browse-load").handlers.get("click")();
+  assert.equal(ui.refs.get("key-dialog").open, true);
+  assert.equal(ui.refs.get("key-path").value, backup);
+  assert.equal(ui.refs.get("key-file-passphrase-field").hidden, false);
+  const field = ui.refs.get("key-file-passphrase");
+  field.value = "mistyped";
+  await ui.refs.get("load").handlers.get("click")();
+  assert.equal(field.value, "");
+  assert.equal(ui.refs.get("key-file-passphrase-field").hidden, false);
+  field.value = "backup-credential";
+  await ui.refs.get("load").handlers.get("click")();
+  assert.deepEqual(calls, [
+    { path: backup, passphrase: "mistyped" },
+    { path: backup, passphrase: "backup-credential" },
+  ]);
+  assert.equal(ui.refs.get("key-file-passphrase-field").hidden, true);
+  assert.equal(field.value, "");
+});
+
 test("legacy recovery while locked uses first setup without a second password", async () => {
   let prepared;
   const locked = { ...savedKeyStatus, keyLoaded: false, emergencyLocked: true, accessSetupRequired: true, accessSetupRequiresCurrentReference: true };
@@ -5725,21 +5805,27 @@ test("selection identity merges Windows aliases while preserving distinct Unix c
   assert.equal(ui.evaluate('state.fileSet.has(pathIdentity(aliases[2]))'), false);
 });
 
-test("complete rotation selects and persists outputs under the newly active key", async () => {
+test("complete rotation selects and persists outputs while keeping plaintext out of rotation", async () => {
   const saves = [];
+  let rotated;
   const ui = fixture(async (command, args) => {
     if (command === "get_status") return { ...savedKeyStatus, keyRevision: 1 };
     if (command === "restore_selected_files") return { paths: [], roots: {} };
     if (command === "remember_selected_files") saves.push(JSON.parse(JSON.stringify(args.selection)));
-    if (command === "rotate_key") return { results: [{ input: "c:/old/ONE.fenc", output: "D:/new/one.fenc", ok: true }, { input: "C:/old/two.fenc", output: "D:/new/two.fenc", ok: true }], status: { ...savedKeyStatus, keyRevision: 2, fingerprint: "new-key" } };
+    if (command === "rotate_key") {
+      rotated = [...args.paths];
+      return { results: [{ input: "c:/old/ONE.fenc", output: "D:/new/one.fenc", ok: true }, { input: "C:/old/two.fenc", output: "D:/new/two.fenc", ok: true }], status: { ...savedKeyStatus, keyRevision: 2, fingerprint: "new-key" } };
+    }
   });
   await ui.evaluate("init()");
-  ui.evaluate('addSelectedFiles({paths:["C:/old/one.fenc","C:/old/two.fenc"],roots:{"C:/old/one.fenc":"C:/old"}})');
+  ui.evaluate('addSelectedFiles({paths:["C:/old/one.fenc","C:/old/two.fenc","C:/old/plain.txt"],roots:{"C:/old/one.fenc":"C:/old"}})');
   await ui.refs.get("rotate-key").handlers.get("click")();
   await ui.evaluate("flushSelectedFiles()");
-  assert.equal(ui.evaluate("JSON.stringify(state.files)"), '["D:/new/one.fenc","D:/new/two.fenc"]');
+  assert.deepEqual(rotated, ["C:/old/one.fenc", "C:/old/two.fenc"]);
+  assert.deepEqual(JSON.parse(ui.evaluate("JSON.stringify(state.files)")).sort(), ["C:/old/plain.txt", "D:/new/one.fenc", "D:/new/two.fenc"]);
   assert.equal(ui.evaluate("state.folderRoots.size"), 0);
-  assert.deepEqual(saves.at(-1), { paths: ["D:/new/one.fenc", "D:/new/two.fenc"], roots: {} });
+  assert.deepEqual(saves.at(-1).paths.sort(), ["C:/old/plain.txt", "D:/new/one.fenc", "D:/new/two.fenc"]);
+  assert.deepEqual(saves.at(-1).roots, {});
 });
 
 test("cancelled or unactivated rotation keeps old-key inputs even if every returned output succeeded", async () => {
@@ -5818,6 +5904,30 @@ test("failed selection persistence stays dirty and retries with a fresh revision
   assert.equal(second.ok, true);
   assert.ok(revisions[1] > revisions[0]);
   assert.equal(ui.evaluate("savedSelection.dirty"), false);
+});
+
+test("selection saves after a frontend reload stay newer than earlier saves", async () => {
+  const saves = [];
+  let generation = 0;
+  const invoke = async (command, { generation: page, revision, selection } = {}) => {
+    if (command !== "remember_selected_files") return;
+    if (page !== generation) throw new Error("The file selection session has changed.");
+    saves.push([page, revision, [...selection.paths]]);
+  };
+  const before = fixture(invoke);
+  before.context.testBeginSelectionSession = () => ++generation;
+  before.evaluate('addSelectedFiles(["C:/one.txt"]); addSelectedFiles(["C:/two.txt"])');
+  assert.equal((await before.evaluate("flushSelectedFiles()")).ok, true);
+
+  const reloaded = fixture(invoke);
+  reloaded.context.testBeginSelectionSession = () => ++generation;
+  await reloaded.evaluate("init()");
+  reloaded.evaluate('addSelectedFiles(["C:/new.txt"])');
+  assert.equal((await reloaded.evaluate("flushSelectedFiles()")).ok, true);
+
+  before.evaluate('addSelectedFiles(["C:/late.txt"])');
+  assert.equal((await before.evaluate("flushSelectedFiles()")).ok, false);
+  assert.deepEqual(saves, [[1, 2, ["C:/one.txt", "C:/two.txt"]], [2, 1, ["C:/new.txt"]]]);
 });
 
 test("close-time save failure preserves the window, and retry waits for worker cleanup", async () => {
@@ -6055,6 +6165,18 @@ test("update installation waits for pending selection saving and stops if saving
     assert.equal(ui.evaluate("state.busy"), false);
     if (fail) assert.equal(ui.refs.get("install-update").textContent, "Install downloaded update");
   }
+});
+
+test("a failed update check reports the error inside Settings", async () => {
+  const ui = fixture(async (command) => {
+    if (command === "get_status") return { ...savedKeyStatus, updatesConfigured: true };
+    if (command === "check_for_updates") throw new Error("Connection timed out.");
+  });
+  await ui.evaluate("init()");
+  ui.refs.get("open-settings").handlers.get("click")();
+  await ui.refs.get("check-update").handlers.get("click")();
+  assert.equal(ui.refs.get("settings-dialog").open, true);
+  assert.equal(ui.refs.get("update-status").textContent, "Connection timed out.");
 });
 
 test("a failed installer retains a downloaded update for retry", async () => {

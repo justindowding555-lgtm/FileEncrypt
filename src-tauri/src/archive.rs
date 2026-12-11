@@ -120,7 +120,7 @@ fn destination(input: &Path, options: &JobOptions) -> Result<PathBuf, CryptoErro
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf()
     });
-    fs::create_dir_all(&dir)?;
+    // Publication creates the folder when it opens its temporary output.
     for _ in 0..8 {
         let mut name = PathBuf::from(crypto::opaque_file_name());
         name.set_extension("zip");
@@ -228,7 +228,7 @@ pub fn encrypt_to_zip_with_progress(
             for source in &held {
                 source.check()?;
             }
-            zip.finish(key, bundle, Some(&display_name))?;
+            zip.finish(key, Some((bundle, Some(&display_name))))?;
             check(progress)
         })?;
     let removals = if delete_supported {
@@ -266,15 +266,20 @@ pub fn rotate_zip_with_deletion(
     progress: Option<&crypto::ProgressCallback<'_>>,
 ) -> Result<crypto::TransformOutcome, CryptoError> {
     let source = Source::open(input, options.remove_original)?;
-    let mut file = source.file.try_clone()?;
-    let entries = archive_read::entries_from_reader(&mut file)?;
-    let info = archive_read::inspect_bundle_from_reader(&mut file, old_key, &entries)?;
+    let mut metadata = crate::operation::CheckedReader {
+        inner: &source.file,
+        checkpoint: || progress.map_or(Ok(()), |callback| callback(0).map_err(crypto::not_retried)),
+    };
+    let entries = archive_read::entries_from_reader(&mut metadata)?;
+    let info = archive_read::inspect_bundle_from_reader(&mut metadata, old_key, &entries)?;
     let authenticated = info.complete;
-    drop(file);
     let mut file = std::io::BufReader::new(source.reader()?);
     let output = destination(input, options)?;
     crypto::ensure_distinct(input, &output, options.key_file.as_deref())?;
-    let bundle = binding(entries.len());
+    // Only a bundle whose complete file list was authenticated gets a new
+    // membership manifest. Rotating an older bundle must not turn an unchecked
+    // file list (possibly with entries removed) into one that verifies as complete.
+    let bundle = authenticated.then(|| binding(entries.len()));
     let published = publication::write_with_receipt(
         &output,
         false,
@@ -292,13 +297,13 @@ pub fn rotate_zip_with_deletion(
                         new_key,
                         &mut reader,
                         sink,
-                        Some(bundle),
+                        bundle,
                         progress,
                     )
                 })?;
             }
             source.check()?;
-            zip.finish(new_key, bundle, info.name.as_deref())?;
+            zip.finish(new_key, bundle.map(|bundle| (bundle, info.name.as_deref())))?;
             check(progress)
         },
     )?;
@@ -495,11 +500,13 @@ impl<'a> ZipWriter<'a> {
         });
         Ok(())
     }
+    /// Write the directory. `manifest` authenticates the complete file list;
+    /// `None` keeps an older bundle's unauthenticated status instead of vouching
+    /// for a file list that was never checked.
     fn finish(
         &mut self,
         key: &[u8; 32],
-        bundle: BundleBinding,
-        name: Option<&str>,
+        manifest: Option<(BundleBinding, Option<&str>)>,
     ) -> Result<(), CryptoError> {
         let central_offset = self.writer.position;
         let w = &mut self.writer;
@@ -538,35 +545,10 @@ impl<'a> ZipWriter<'a> {
         w.write_all(&0u32.to_le_bytes())?;
         w.write_all(&zip64_offset.to_le_bytes())?;
         w.write_all(&1u32.to_le_bytes())?;
-        let mut comment = Vec::with_capacity(if name.is_some() {
-            NAMED_MANIFEST_LEN
-        } else {
-            88
-        });
-        comment.extend_from_slice(if name.is_some() {
-            NAMED_MANIFEST_MAGIC
-        } else {
-            MANIFEST_MAGIC
-        });
-        comment.extend_from_slice(&bundle.id);
-        comment.extend_from_slice(&bundle.count.to_be_bytes());
-        comment.extend_from_slice(&membership(
-            self.entries.iter().map(|e| (e.name.clone(), e.size, e.crc)),
-        ));
-        if let Some(name) = name {
-            validate_bundle_name(name)?;
-            let mut slot = Zeroizing::new([0; BUNDLE_NAME_SLOT]);
-            slot[..2].copy_from_slice(&(name.len() as u16).to_be_bytes());
-            slot[2..2 + name.len()].copy_from_slice(name.as_bytes());
-            let nonce = crypto::random_key();
-            let sealed = crypto::seal(&bundle_name_key(key), &nonce, &comment, slot.as_slice());
-            comment.extend_from_slice(nonce.as_slice());
-            comment.extend_from_slice(&sealed);
-        }
-        let derived = manifest_key(key);
-        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(derived.as_slice()).unwrap();
-        mac.update(&comment);
-        comment.extend_from_slice(&mac.finalize().into_bytes());
+        let comment = match manifest {
+            Some((bundle, name)) => manifest_comment(key, &self.entries, bundle, name)?,
+            None => Vec::new(),
+        };
         w.write_all(&0x0605_4b50u32.to_le_bytes())?;
         w.write_all(&[0; 4])?;
         w.write_all(&u16::MAX.to_le_bytes())?;
@@ -577,6 +559,44 @@ impl<'a> ZipWriter<'a> {
         w.write_all(&comment)?;
         Ok(())
     }
+}
+
+fn manifest_comment(
+    key: &[u8; 32],
+    entries: &[Entry],
+    bundle: BundleBinding,
+    name: Option<&str>,
+) -> Result<Vec<u8>, CryptoError> {
+    let mut comment = Vec::with_capacity(if name.is_some() {
+        NAMED_MANIFEST_LEN
+    } else {
+        88
+    });
+    comment.extend_from_slice(if name.is_some() {
+        NAMED_MANIFEST_MAGIC
+    } else {
+        MANIFEST_MAGIC
+    });
+    comment.extend_from_slice(&bundle.id);
+    comment.extend_from_slice(&bundle.count.to_be_bytes());
+    comment.extend_from_slice(&membership(
+        entries.iter().map(|e| (e.name.clone(), e.size, e.crc)),
+    ));
+    if let Some(name) = name {
+        validate_bundle_name(name)?;
+        let mut slot = Zeroizing::new([0; BUNDLE_NAME_SLOT]);
+        slot[..2].copy_from_slice(&(name.len() as u16).to_be_bytes());
+        slot[2..2 + name.len()].copy_from_slice(name.as_bytes());
+        let nonce = crypto::random_key();
+        let sealed = crypto::seal(&bundle_name_key(key), &nonce, &comment, slot.as_slice());
+        comment.extend_from_slice(nonce.as_slice());
+        comment.extend_from_slice(&sealed);
+    }
+    let derived = manifest_key(key);
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(derived.as_slice()).unwrap();
+    mac.update(&comment);
+    comment.extend_from_slice(&mac.finalize().into_bytes());
+    Ok(comment)
 }
 
 #[cfg(test)]
@@ -669,12 +689,8 @@ mod tests {
         let missing = dir.0.join("missing.txt");
         assert!(encrypt_to_zip(&key, &[first.clone(), missing], &options).is_err());
         assert!(first.exists());
-        assert_eq!(
-            fs::read_dir(options.output_dir.as_ref().unwrap())
-                .unwrap()
-                .count(),
-            0
-        );
+        // Input validation fails before the bundle opens a temporary output.
+        assert!(!options.output_dir.as_ref().unwrap().exists());
 
         let result = encrypt_to_zip(&key, &[first.clone(), second.clone()], &options).unwrap();
         let expected = if cfg!(windows) {
@@ -1050,7 +1066,7 @@ mod tests {
                 sink.write_all(ciphertext)?;
                 Ok(())
             })?;
-            zip.finish(&key, binding(1), Some("subset.zip"))
+            zip.finish(&key, Some((binding(1), Some("subset.zip"))))
         })
         .unwrap();
         let mut rebuilt_bytes = fs::read(&rebuilt).unwrap();
@@ -1082,10 +1098,9 @@ mod tests {
                 sink.write_all(&bytes)?;
                 Ok(())
             })?;
-            zip.finish(&key, binding(1), None)
+            zip.finish(&key, None)
         })
         .unwrap();
-        strip_manifest(&legacy);
         let entries = archive_read::entries(&legacy).unwrap();
         assert_eq!(
             archive_read::inspect_names(&legacy, &key, &entries).unwrap(),
@@ -1104,10 +1119,18 @@ mod tests {
         .unwrap();
         assert!(legacy.exists());
         let entries = archive_read::entries(&rotated).unwrap();
-        assert_eq!(
-            archive_read::inspect_names(&rotated, &[2; 32], &entries).unwrap(),
-            ["secret.txt"]
-        );
+        let (names, complete) = archive_read::inspect_names_from_reader(
+            &mut fs::File::open(&rotated).unwrap(),
+            &[2; 32],
+            &entries,
+        )
+        .unwrap();
+        assert_eq!(names, ["secret.txt"]);
+        // The original file list was never authenticated, so the rotated copy
+        // must not claim completeness either.
+        assert!(!complete);
+        let rotated_bytes = fs::read(&rotated).unwrap();
+        assert_eq!(&rotated_bytes[rotated_bytes.len() - 2..], &[0, 0]);
     }
     #[test]
     fn changes_after_entry_encryption_cannot_delete_the_changed_original() {

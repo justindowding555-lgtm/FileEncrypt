@@ -116,6 +116,7 @@ pub fn run() {
             file_picker::warm_file_picker_folders,
             file_picker::refresh_file_picker_index,
             file_picker::read_file_picker_names,
+            file_selection::begin_selection_session,
             file_selection::remember_selected_files,
             file_selection::restore_selected_files,
             file_selection::get_selected_file_metadata,
@@ -169,7 +170,7 @@ pub fn run() {
                     return true;
                 }
                 if state.shutting_down.load(std::sync::atomic::Ordering::Acquire)
-                    && !matches!(invoke.message.command(), "prepare_shutdown" | "get_status" | "cancel_job" | "cancel_update" | "remember_selected_files") {
+                    && !matches!(invoke.message.command(), "prepare_shutdown" | "get_status" | "cancel_job" | "cancel_update" | "begin_selection_session" | "remember_selected_files") {
                     invoke.resolver.reject("Shutdown is waiting for file cleanup. Close the window again when cleanup finishes.");
                     return true;
                 }
@@ -228,6 +229,7 @@ mod authorization_tests {
             "install_update",
             "download_update",
             "get_downloaded_update",
+            "begin_selection_session",
         ] {
             assert!(command_allowed("main", command));
             assert!(!command_allowed("sandbox-preview-1-1-1", command));

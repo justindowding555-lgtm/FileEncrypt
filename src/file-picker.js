@@ -153,13 +153,17 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     readNames(); classifyArchives(); checkFolders();
   }
 
+  function canSelect(entry) {
+    return entry.selectable && (!picker.encryptedOnly || !entry.archive || entry.encryptedArchive === true);
+  }
+
   function selectEntries(entries) {
     if (selectionBlocked()) return;
     const identities = new Set(getState().files.map(pathKey));
     for (const key of picker.selected.keys()) identities.add(key);
     let limited = false;
     for (const entry of entries) {
-      if (!entry.selectable || alreadyAdded(entry) || selectedParent(entry)) continue;
+      if (!canSelect(entry) || alreadyAdded(entry) || selectedParent(entry)) continue;
       const key = pathKey(entry.path);
       const descendants = entry.folder ? [...picker.selected.keys()].filter((path) => path !== key && within(path, key)) : [];
       if (!identities.has(key) && identities.size - descendants.length >= selectionLimit) { limited = true; continue; }
@@ -196,7 +200,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
   }
 
   function toggleSelection(entry, event = {}) {
-    if (selectionBlocked() || !entry.selectable || alreadyAdded(entry) || selectedParent(entry)) return;
+    if (selectionBlocked() || !canSelect(entry) || alreadyAdded(entry) || selectedParent(entry)) return;
     if (event.shiftKey) selectRange(entry);
     else {
       picker.anchor = pathKey(entry.path);
@@ -391,7 +395,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       button.pickerIconKind = iconKind;
     }
     const parent = selectedParent(entry), added = alreadyAdded(entry);
-    const blocked = selectionBlocked() || !entry.selectable || added || Boolean(parent);
+    const blocked = selectionBlocked() || !canSelect(entry) || added || Boolean(parent);
     const checked = chosen(entry) && !blocked;
     const reason = added ? "Already added" : parent ? `Included with ${baseName(parent)}` : !entry.selectable ? "Unavailable" : "";
     button.classList.toggle("is-encrypted", Boolean(encrypted(entry)));
@@ -401,7 +405,8 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       : entry.nameError ? "Name unavailable with this key" : entry.folder ? entry.folderError ? "Could not fully check this folder"
         : picker.encryptedOnly && entry.containsEncrypted === undefined ? "Checking for encrypted files…" : "Includes files and subfolders"
         : entry.encrypted ? "Encrypted filename" : entry.archiveError ? "Archive unavailable. Refresh to retry."
-          : entry.archive ? entry.encryptedArchive ? "Encrypted ZIP contents" : "ZIP archive" : typeOf(entry));
+          : entry.archive ? entry.encryptedArchive ? "Encrypted ZIP contents"
+            : picker.encryptedOnly ? "Checking whether this ZIP is encrypted…" : "ZIP archive" : typeOf(entry));
     button.children[2].hidden = Boolean(entry.originalName) && !reason;
     button.children[3].textContent = typeOf(entry);
     button.title = `${nameOf(entry)}\n${entry.path}${entry.nameError || entry.folderError || entry.archiveError ? `\n${entry.nameError || entry.folderError || entry.archiveError}` : ""}${reason ? `\n${reason}` : entry.folder ? "\nOpen folder. Use its checkbox to include the folder." : ""}`;
@@ -440,7 +445,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
     $("accept").textContent = !count || files && folders ? "Add selection" : folders ? `Add ${folders === 1 ? "folder" : "folders"}` : `Add ${files === 1 ? "file" : "files"}`;
     $("accept").disabled = selectionBlocked() || !count;
     $("clear").disabled = selectionBlocked() || !count;
-    $("select-visible").disabled = selectionBlocked() || !catalog.visible?.entries.some((entry) => entry.selectable && !alreadyAdded(entry) && !selectedParent(entry));
+    $("select-visible").disabled = selectionBlocked() || !catalog.visible?.entries.some((entry) => canSelect(entry) && !alreadyAdded(entry) && !selectedParent(entry));
     $("system").disabled = picker.accepting;
     $("go").disabled = picker.accepting;
     $("refresh").disabled = picker.accepting || picker.loading || picker.refreshing || !picker.path;
@@ -646,6 +651,7 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
           const state = result?.state || (typeof result?.encrypted === "boolean" ? result.encrypted ? "recognized" : "unrecognized" : "unavailable");
           entry.encryptedArchive = state === "unavailable" ? null : state === "recognized";
           entry.archiveError = state === "unavailable" ? result?.error || "The archive could not be inspected." : null;
+          if (!canSelect(entry)) deselect(pathKey(entry.path));
           updateCompletion(entry);
         }
         scheduleRender(picker.sort === "type", picker.encryptedOnly && batch.some((entry) => entry.encryptedArchive === false));
@@ -1043,7 +1049,9 @@ function createFilePicker({ invoke, getState, isBlocked, icon, baseName, documen
       picker.encryptedOnly = $("encrypted-only").checked;
       if (!picker.encryptedOnly) { picker.folderGeneration++; picker.checkingFolders = false; }
       if (picker.encryptedOnly) {
-        for (const entry of picker.entries) if (entry.folder && entry.containsEncrypted === false) deselect(pathKey(entry.path));
+        for (const entry of picker.entries) {
+          if (!canSelect(entry) || entry.folder && entry.containsEncrypted === false) deselect(pathKey(entry.path));
+        }
         // Finish an ongoing browse pass without duplicating its requests.
         // Completed results are revalidated on enabling the filter so native
         // expiry and missed-event recovery still apply.

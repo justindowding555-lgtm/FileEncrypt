@@ -370,7 +370,7 @@ impl<R: Read> Read for EntryReader<'_, R> {
             return Ok(0);
         }
         if let Some(callback) = self.callback {
-            callback(0)?;
+            callback(0).map_err(crypto::not_retried)?;
         }
         if self.remaining == 0 {
             if self.hash.clone().finalize() != self.expected_crc {
@@ -394,7 +394,7 @@ impl<R: Read> Read for EntryReader<'_, R> {
         self.remaining -= n as u64;
         self.hash.update(&buffer[..n]);
         if let Some(callback) = self.callback {
-            callback(n as u64)?;
+            callback(n as u64).map_err(crypto::not_retried)?;
         }
         Ok(n)
     }

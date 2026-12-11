@@ -423,6 +423,10 @@
           <div id="key-location-field" class="dialog-field">
             <label class="field-label" for="key-path">Key file path</label>
             <input id="key-path" type="text" spellcheck="false" autocomplete="off" placeholder="Choose or enter a path" />
+            <div id="key-file-passphrase-field" class="dialog-field" hidden>
+              <label for="key-file-passphrase">Key file passphrase</label>
+              <input id="key-file-passphrase" type="password" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" />
+            </div>
             <div class="row path-actions">
               <button type="button" id="set-path">Set path</button>
               <button type="button" id="load">Load</button>

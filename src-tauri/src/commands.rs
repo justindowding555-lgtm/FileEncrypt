@@ -130,6 +130,16 @@ pub struct AppStatus {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+pub enum KeyLoad {
+    Status(Box<AppStatus>),
+    PassphraseRequired {
+        #[serde(rename = "passphrasePath")]
+        path: String,
+    },
+}
+
+#[derive(Serialize)]
 pub struct FileOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     deletion: Option<DeletionInfo>,
@@ -287,45 +297,46 @@ async fn download_package(
     expected_version: &str,
 ) -> Result<crate::update_cache::CachedUpdate, String> {
     let updater = update_builder(app)?;
-    let mut update = await_update(state, updater.check())
+    let update = await_update(state, updater.check())
         .await?
         .ok_or("No newer signed update is available.")?;
     if update.version != expected_version {
         return Err(format!("The available update changed to {}. Check updates again and review the new version before installing.", update.version));
     }
-    // The locked plugin initializes Update.timeout separately from the builder.
-    update.timeout = Some(UPDATE_DOWNLOAD_TIMEOUT);
-    let downloaded = AtomicU64::new(0);
-    let last = Mutex::new(Instant::now() - Duration::from_secs(1));
-    let bytes = await_update(
+    let path = update_cache_path(app)?;
+    let staged = crate::operation::spawn_blocking(app.clone(), {
+        let path = path.clone();
+        move || crate::update_cache::temporary_package(&path)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    ensure_update_not_cancelled(state)?;
+    let mut last = Instant::now() - Duration::from_secs(1);
+    let staged = await_update(
         state,
-        update.download(
-            |chunk, total| {
-                let done = downloaded
-                    .fetch_add(chunk as u64, Ordering::Relaxed)
-                    .saturating_add(chunk as u64);
-                let mut last = lock(&last);
+        crate::update_cache::download(
+            &update,
+            staged,
+            UPDATE_DOWNLOAD_TIMEOUT,
+            |downloaded, total| {
                 if last.elapsed() >= Duration::from_millis(100) {
                     let _ = app.emit(
                         "update-progress",
                         UpdateProgress {
                             stage: UpdateStage::Downloading,
-                            downloaded: done,
+                            downloaded,
                             total,
                         },
                     );
-                    *last = Instant::now();
+                    last = Instant::now();
                 }
             },
-            || {},
         ),
     )
     .await?;
     ensure_update_not_cancelled(state)?;
-    let path = update_cache_path(app)?;
     let cached = crate::operation::spawn_blocking(app.clone(), move || {
-        crate::update_cache::save(&path, &updater, &update, &bytes)?;
-        Ok::<_, String>(crate::update_cache::CachedUpdate { update, bytes })
+        crate::update_cache::save_download(&path, &updater, update, staged)
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -412,12 +423,17 @@ pub async fn install_update(
     let state = app.state::<AppState>();
     let _running = crate::operation::Running::begin(&state)?;
     state.update_cancelled.store(false, Ordering::Release);
-    let cached = match downloaded_update(&app).await? {
-        Some(cached) if cached.update.version == expected_version => cached,
-        _ => download_package(&app, &state, &expected_version).await?,
+    // Release a stale Windows cache handle before downloading its replacement.
+    let matching = downloaded_update(&app)
+        .await?
+        .filter(|cached| cached.update.version == expected_version);
+    let cached = match matching {
+        Some(cached) => cached,
+        None => download_package(&app, &state, &expected_version).await?,
     };
-    let crate::update_cache::CachedUpdate { update, bytes } = cached;
+    let crate::update_cache::CachedUpdate { update, package } = cached;
     let version = update.version.clone();
+    let size = package.as_ref().len() as u64;
     let install_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = install_app.state::<AppState>();
@@ -429,15 +445,19 @@ pub async fn install_update(
                 "update-progress",
                 UpdateProgress {
                     stage,
-                    downloaded: bytes.len() as u64,
-                    total: Some(bytes.len() as u64),
+                    downloaded: size,
+                    total: Some(size),
                 },
             );
         };
         progress(UpdateStage::Preparing);
         let result = prepare_update_state(&state, Instant::now() + Duration::from_secs(10));
         crate::sandbox::close_invalid_previews(&install_app);
-        let _ = install_app.emit("key-status-changed", status(&state));
+        // An emergency action could take the mutex again after cleanup.
+        // Skip the advisory status event if storage would block it.
+        if let Ok(change) = state.key_change.try_lock() {
+            let _ = install_app.emit("key-status-changed", status_locked(&state, change));
+        }
         result?;
         if state.shutting_down.load(Ordering::Acquire) {
             return Err(
@@ -445,7 +465,7 @@ pub async fn install_update(
             );
         }
         progress(UpdateStage::Installing);
-        update.install(bytes).map_err(|error| error.to_string())?;
+        update.install(package).map_err(|error| error.to_string())?;
         // Windows exits inside install(); startup discards the now-obsolete cache.
         // A cache cleanup failure must not report an already installed update
         // as a failed installation. Obsolete packages are rejected on startup.
@@ -575,6 +595,17 @@ pub struct JobPreview {
     warnings: Vec<String>,
     can_run: bool,
     total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval: Option<String>,
+    #[serde(skip)]
+    restore: Vec<RestoreInput>,
+}
+
+#[derive(Serialize)]
+struct RestoreInput {
+    path: PathBuf,
+    stamp: file_guard::FileStamp,
+    outputs: Vec<file_guard::RestoreOutput>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1277,14 +1308,15 @@ pub async fn pick_save_path(app: tauri::AppHandle) -> Result<Option<String>, Str
 }
 
 #[tauri::command]
-pub fn set_output_dir(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-    path: String,
-) -> Result<AppStatus, String> {
-    let dir = output_directory(&path)?;
-    store_output_dir(&app, &state, dir);
-    Ok(status(&state))
+pub async fn set_output_dir(app: tauri::AppHandle, path: String) -> Result<AppStatus, String> {
+    crate::operation::spawn_blocking(app.clone(), move || {
+        let state = app.state::<AppState>();
+        let dir = output_directory(&path)?;
+        store_output_dir(&app, &state, dir);
+        Ok(status(&state))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1446,15 +1478,14 @@ pub async fn load_key(
     app: tauri::AppHandle,
     path: String,
     passphrase: Option<String>,
-) -> Result<AppStatus, String> {
+) -> Result<KeyLoad, String> {
     crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         let _operation = crate::key_protection::KeyOperation::begin(&state)?;
 
         crate::emergency::ensure_unlocked(&state)?;
         let passphrase = passphrase.map(Zeroizing::new);
-        let path = path.trim().to_string();
-        if path.is_empty() {
+        if path.trim().is_empty() {
             return Err("Enter a key file path, or use Browse and load.".into());
         }
         finish_load(
@@ -1473,15 +1504,14 @@ pub async fn load_key(
 pub async fn browse_key(
     app: tauri::AppHandle,
     passphrase: Option<String>,
-) -> Result<AppStatus, String> {
+) -> Result<Option<KeyLoad>, String> {
     crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
         let _operation = crate::key_protection::KeyOperation::begin(&state)?;
 
         let passphrase = passphrase.map(Zeroizing::new);
         let Some(path) = pick_key_for_load(&state, || pick_open(&app))? else {
-            set_message(&state, "No key file was opened.");
-            return Ok(status(&state));
+            return Ok(None);
         };
         finish_load(
             &app,
@@ -1490,6 +1520,7 @@ pub async fn browse_key(
             passphrase.as_deref().map(String::as_str),
             _operation.revision(),
         )
+        .map(Some)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1747,6 +1778,7 @@ pub async fn preview_job(app: tauri::AppHandle, request: JobRequest) -> Result<J
 pub async fn run_job(
     app: tauri::AppHandle,
     request: JobRequest,
+    approval: Option<String>,
 ) -> Result<Vec<FileOutcome>, String> {
     crate::operation::spawn_blocking(app.clone(), move || {
         let state = app.state::<AppState>();
@@ -1765,6 +1797,9 @@ pub async fn run_job(
             },
         );
         let preview = plan_job(&state, &request)?;
+        if request.operation == "decrypt" && (approval.is_none() || approval != preview.approval) {
+            return Err("The decryption plan changed. Review it again before starting.".into());
+        }
         if !preview.can_run {
             return Err("Resolve the issues shown in the preview before starting.".into());
         }
@@ -1869,8 +1904,13 @@ pub async fn rotate_key(
             } else {
                 plan_budget.members(1)?;
                 plan_budget.metadata(path.len() * 2 + 64)?;
-                inspect_planned_name(&state, revision, &old_key, input)
+                let name = inspect_planned_name(&state, revision, &old_key, input)
                     .map_err(|err| err.to_string())?;
+                // Files from the first two versions kept their name on disk, and a
+                // long one may not fit the encrypted name slot. Find that before a
+                // new key file is created.
+                crypto::ensure_storable_name(&name.to_string_lossy())
+                    .map_err(|err| format!("{}: {err}", input.display()))?;
                 total = total.saturating_add(meta.len());
             }
         }
@@ -2140,7 +2180,11 @@ fn plan_job_with_member_limit(
             return Err("Two selected files would restore to the same bundle path.".into());
         }
     }
-    let dir = output_directory(&request.output_dir)?;
+    let dir = if request.operation == "verify" {
+        None
+    } else {
+        output_directory(&request.output_dir)?
+    };
     let zip_destination = dir.clone().unwrap_or_else(|| {
         Path::new(&request.paths[0])
             .parent()
@@ -2149,6 +2193,7 @@ fn plan_job_with_member_limit(
     });
     let key_path = lock(&state.key_path).clone();
     let mut items = Vec::new();
+    let mut restore = Vec::new();
     let mut seen_inputs = HashSet::new();
     let mut seen_outputs = PlannedOutputs::default();
     let mut all_inputs = HashSet::new();
@@ -2174,13 +2219,28 @@ fn plan_job_with_member_limit(
         let meta =
             fs::symlink_metadata(&input).map_err(|err| format!("{}: {err}", input.display()))?;
         file_guard::regular(&meta).map_err(|err| format!("{}: {err}", input.display()))?;
+        let source = if request.operation == "decrypt" {
+            Some(Source::open(&input, false).map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        let input_stamp = source
+            .as_ref()
+            .map(|source| file_guard::FileStamp::capture(&source.file))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let mut outputs = Vec::new();
         let duplicate = !seen_inputs.insert(seen_outputs.comparison(&input));
         let is_zip = input
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
         if is_zip && request.operation != "encrypt" {
             let mut source = crate::operation::CheckedReader {
-                inner: fs::File::open(&input).map_err(|err| err.to_string())?,
+                inner: match &source {
+                    Some(source) => source.file.try_clone(),
+                    None => fs::File::open(&input),
+                }
+                .map_err(|err| err.to_string())?,
                 checkpoint,
             };
             let entries =
@@ -2215,6 +2275,12 @@ fn plan_job_with_member_limit(
                     &all_inputs,
                     &mut seen_outputs,
                 );
+                if let (Some(output), None) = (&output, &issue) {
+                    outputs.push(
+                        file_guard::RestoreOutput::capture(output.clone())
+                            .map_err(|error| error.to_string())?,
+                    );
+                }
                 total_bytes = total_bytes.saturating_add(entry.size);
                 budget.metadata(
                     path.len()
@@ -2243,12 +2309,19 @@ fn plan_job_with_member_limit(
                     dir.as_deref(),
                     std::ffi::OsStr::new("<random>.fenc"),
                 )),
-                _ => Some(planned_output(
-                    &input,
-                    dir.as_deref(),
-                    &inspect_planned_name(state, revision, &key, &input)
-                        .map_err(|err| err.to_string())?,
-                )),
+                _ => {
+                    let mut reader = crate::operation::CheckedReader {
+                        inner: &source.as_ref().expect("decrypt plan source").file,
+                        checkpoint,
+                    };
+                    let name = crypto::sandbox_name(&key, &input, &mut reader)
+                        .map_err(|error| error.to_string())?;
+                    Some(planned_output(
+                        &input,
+                        dir.as_deref(),
+                        std::ffi::OsStr::new(&name),
+                    ))
+                }
             };
             let issue = preview_issue(
                 &input,
@@ -2262,7 +2335,22 @@ fn plan_job_with_member_limit(
                 duplicate,
                 &all_inputs,
                 &mut seen_outputs,
-            );
+            )
+            .or_else(|| {
+                // Bundles check their relative paths above; a standalone file
+                // stores its own name and must fit the encrypted name slot.
+                (request.operation == "encrypt" && !request.zip)
+                    .then(|| storable_name_issue(&input))
+                    .flatten()
+            });
+            if request.operation == "decrypt" {
+                if let (Some(output), None) = (&output, &issue) {
+                    outputs.push(
+                        file_guard::RestoreOutput::capture(output.clone())
+                            .map_err(|error| error.to_string())?,
+                    );
+                }
+            }
             total_bytes = total_bytes.saturating_add(meta.len());
             let output_text = if request.operation == "verify" {
                 "Verify only".into()
@@ -2283,17 +2371,52 @@ fn plan_job_with_member_limit(
                 issue,
             });
         }
+        if let (Some(source), Some(stamp)) = (source, input_stamp) {
+            source
+                .check()
+                .and_then(|()| stamp.check(&source.file))
+                .map_err(|error| error.to_string())?;
+            restore.push(RestoreInput {
+                path: input,
+                stamp,
+                outputs,
+            });
+        }
     }
     if request.overwrite && request.operation == "decrypt" {
         warnings.push("Existing output files shown in the preview will be replaced.".into());
     }
     checkpoint().map_err(|error| error.to_string())?;
+    let can_run = items.iter().all(|item| item.issue.is_none());
+    let approval = if request.operation == "decrypt" && can_run {
+        use base64::Engine;
+        use sha2::Digest;
+        let bytes = serde_json::to_vec(&(
+            revision,
+            request.overwrite,
+            request.remove_original,
+            &restore,
+        ))
+        .map_err(|error| error.to_string())?;
+        Some(base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(bytes)))
+    } else {
+        None
+    };
     Ok(JobPreview {
-        can_run: items.iter().all(|item| item.issue.is_none()),
+        can_run,
         items,
         warnings,
         total_bytes,
+        approval,
+        restore,
     })
+}
+
+fn storable_name_issue(input: &Path) -> Option<String> {
+    let name = input.file_name()?.to_str()?;
+    crypto::ensure_storable_name(name)
+        .err()
+        .map(|error| error.to_string())
 }
 
 #[derive(Default)]
@@ -2399,21 +2522,42 @@ fn preview_issue(
     None
 }
 
+enum ZipAction<'a> {
+    Verify,
+    Restore(Option<&'a RestoreInput>),
+}
+
 fn zip_outcomes(
     key: &[u8; 32],
     input: &Path,
     options: &JobOptions,
-    verify: bool,
+    action: ZipAction<'_>,
     progress: &crypto::ProgressCallback<'_>,
     on_entry: &dyn Fn(usize, &archive_read::Entry),
     state: &AppState,
 ) -> Vec<FileOutcome> {
+    let (verify, approval) = match action {
+        ZipAction::Verify => (true, None),
+        ZipAction::Restore(approval) => (false, approval),
+    };
     let setup = (|| -> Result<_, CryptoError> {
         let source = Source::open(input, options.remove_original && !verify)?;
-        let mut file = source.file.try_clone()?;
-        let entries = archive_read::entries_from_reader(&mut file)?;
-        let authenticated = archive_read::inspect_names_from_reader(&mut file, key, &entries)?.1;
-        drop(file);
+        if let Some(approval) = approval {
+            approval.stamp.check(&source.file)?;
+        }
+        let mut metadata = crate::operation::CheckedReader {
+            inner: &source.file,
+            checkpoint: || progress(0).map_err(crypto::not_retried),
+        };
+        let entries = archive_read::entries_from_reader(&mut metadata)?;
+        if approval.is_some_and(|approval| approval.outputs.len() != entries.len()) {
+            return Err(
+                io::Error::other("The ZIP changed. Review the decryption plan again.").into(),
+            );
+        }
+        let authenticated =
+            archive_read::inspect_names_from_reader(&mut metadata, key, &entries)?.1;
+        source.check()?;
         let file = std::io::BufReader::new(source.reader()?);
         Ok((source, file, entries, authenticated))
     })();
@@ -2432,7 +2576,8 @@ fn zip_outcomes(
     };
     let mut outcomes = Vec::with_capacity(entries.len());
     let mut all_ok = true;
-    let mut protected = Vec::with_capacity(entries.len());
+    let protect_outputs = cfg!(windows) && options.remove_original && !verify && authenticated;
+    let mut protected = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         let result = if state.cancelled.load(Ordering::Acquire)
             || state.emergency_locked.load(Ordering::Acquire)
@@ -2453,17 +2598,21 @@ fn zip_outcomes(
                 } else {
                     crypto::decrypt_named_reader(
                         key,
-                        input,
+                        &source,
                         &mut reader,
                         &entry_options,
                         Some(progress),
+                        approval.map(|approval| &approval.outputs[index]),
                     )
                     .map(|published| (Some(published), None))
                 }
             })
         };
         let ok = result.is_ok();
-        all_ok &= ok;
+        if !ok && all_ok {
+            all_ok = false;
+            protected.clear();
+        }
         let output = match &result {
             Ok((Some(published), _)) => Some(published.path.display().to_string()),
             Err(CryptoError::PublicationUncertain { output, .. }) => Some(output.clone()),
@@ -2491,8 +2640,10 @@ fn zip_outcomes(
             }
             Err(err) => err.to_string(),
         };
-        if let Ok((Some(published), _)) = result {
-            protected.push(published);
+        if protect_outputs && all_ok {
+            if let Ok((Some(published), _)) = result {
+                protected.push(published);
+            }
         }
         outcomes.push(FileOutcome {
             deletion: None,
@@ -2533,8 +2684,13 @@ fn execute_job(
 ) -> Result<Vec<FileOutcome>, String> {
     crate::emergency::ensure_unlocked(state)?;
     let key = lock(&state.key).clone().ok_or("Load a key first.")?;
-    let output_dir = output_directory(&request.output_dir)?;
-    store_output_dir(app, state, output_dir.clone());
+    let output_dir = if request.operation == "verify" {
+        None
+    } else {
+        let dir = output_directory(&request.output_dir)?;
+        store_output_dir(app, state, dir.clone());
+        dir
+    };
     let options = JobOptions {
         overwrite: request.overwrite,
         remove_original: request.remove_original,
@@ -2613,7 +2769,7 @@ fn execute_job(
         report(true);
         return Ok(outcomes);
     }
-    for path in request.paths {
+    for (input_index, path) in request.paths.into_iter().enumerate() {
         if state.cancelled.load(Ordering::Acquire) || state.emergency_locked.load(Ordering::Acquire)
         {
             break;
@@ -2646,7 +2802,11 @@ fn execute_job(
                 &key,
                 &input,
                 &options,
-                request.operation == "verify",
+                if request.operation == "verify" {
+                    ZipAction::Verify
+                } else {
+                    ZipAction::Restore(Some(&preview.restore[input_index]))
+                },
                 &progress,
                 &on_entry,
                 state,
@@ -2667,8 +2827,18 @@ fn execute_job(
             let result = match request.operation.as_str() {
                 "encrypt" => crypto::encrypt_file_with_progress(&key, &input, &options, &progress)
                     .map(|result| (Some(result), None)),
-                "decrypt" => crypto::decrypt_file_with_progress(&key, &input, &options, &progress)
-                    .map(|result| (Some(result), None)),
+                "decrypt" => {
+                    let approved = &preview.restore[input_index];
+                    crypto::decrypt_approved(
+                        &key,
+                        &input,
+                        &options,
+                        &progress,
+                        &approved.stamp,
+                        &approved.outputs[0],
+                    )
+                    .map(|result| (Some(result), None))
+                }
                 _ => crypto::verify_file(&key, &input, Some(&progress))
                     .map(|name| (None, Some(name))),
             };
@@ -2718,20 +2888,29 @@ fn finish_load(
     path: PathBuf,
     passphrase: Option<&str>,
     expected_revision: u64,
-) -> Result<AppStatus, String> {
+) -> Result<KeyLoad, String> {
     crate::emergency::ensure_unlocked(state)?;
     let bytes = key_file::read_key_snapshot(&path).map_err(|err| err.to_string())?;
-    let key =
-        key_file::parse_key_snapshot(&path, &bytes, passphrase).map_err(|err| err.to_string())?;
+    let key = match key_file::parse_key_snapshot(&path, &bytes, passphrase) {
+        Err(CryptoError::KeyPassphraseRequired) => {
+            return Ok(KeyLoad::PassphraseRequired {
+                path: representable_path(&path)?,
+            });
+        }
+        result => result.map_err(|err| err.to_string())?,
+    };
     use sha2::Digest;
     let hash = sha2::Sha256::digest(bytes.as_slice()).into();
     let extra = remember_key(app, state, path, key, Some(hash), expected_revision, false)?;
     set_message(state, format!("Key loaded.{extra}"));
-    Ok(status(state))
+    Ok(KeyLoad::Status(Box::new(status(state))))
 }
 
 pub(crate) fn status(state: &AppState) -> AppStatus {
-    let _key_change = lock(&state.key_change);
+    status_locked(state, lock(&state.key_change))
+}
+
+fn status_locked(state: &AppState, _key_change: std::sync::MutexGuard<'_, ()>) -> AppStatus {
     let (key_loaded, fingerprint) = {
         let key = lock(&state.key);
         (
@@ -2787,11 +2966,18 @@ pub(crate) fn status(state: &AppState) -> AppStatus {
 }
 
 fn output_directory(path: &str) -> Result<Option<PathBuf>, String> {
-    let path = path.trim();
-    if path.is_empty() {
+    if path.trim().is_empty() {
         return Ok(None);
     }
     let dir = PathBuf::from(path);
+    // A relative path would resolve against the app's working folder (often its
+    // install folder), not beside the selected files.
+    if !dir.is_absolute() {
+        return Err(format!(
+            "{} is not a full folder path. Enter a complete path or use Choose folder.",
+            dir.display()
+        ));
+    }
     if dir.exists() && !dir.is_dir() {
         return Err(format!("{} is a file. Choose a folder.", dir.display()));
     }
@@ -3082,6 +3268,137 @@ mod tests {
         fs::write(&path, br#"{"key_path":null,"output_dir":null}"#).unwrap();
         assert!(read_settings_file(&path).unwrap().is_some());
         assert!(read_settings_file(&dir.0).is_err());
+    }
+
+    #[test]
+    fn output_folders_must_be_full_paths() {
+        assert_eq!(output_directory("  ").unwrap(), None);
+        for relative in ["encrypted", "./encrypted", "nested/encrypted"] {
+            assert!(output_directory(relative)
+                .unwrap_err()
+                .contains("not a full folder path"));
+        }
+        let dir = crate::test_support::TestDir::new();
+        let absolute = dir.0.join("encrypted ");
+        assert_eq!(
+            output_directory(absolute.to_str().unwrap()).unwrap(),
+            Some(absolute)
+        );
+    }
+
+    #[test]
+    fn decryption_approval_changes_with_input_and_output() {
+        let dir = crate::test_support::TestDir::new();
+        let state = AppState::default();
+        let key = [7; 32];
+        *lock(&state.key) = Some(Zeroizing::new(key));
+        let original = dir.0.join("private.txt");
+        fs::write(&original, b"original").unwrap();
+        let options = JobOptions {
+            overwrite: false,
+            remove_original: false,
+            key_file: None,
+            output_dir: None,
+        };
+        let input = crypto::encrypt_file(&key, &original, &options).unwrap();
+        let destination = dir.0.join("restore");
+        fs::create_dir(&destination).unwrap();
+        let request = JobRequest {
+            paths: vec![input.display().to_string()],
+            folder_roots: HashMap::new(),
+            output_dir: destination.display().to_string(),
+            overwrite: true,
+            remove_original: false,
+            zip: false,
+            compress: false,
+            operation: "decrypt".into(),
+        };
+        let plan = plan_job(&state, &request).unwrap();
+        assert!(plan.approval.is_some());
+        assert_eq!(plan.approval, plan_job(&state, &request).unwrap().approval);
+
+        let output = destination.join("private.txt");
+        fs::write(&output, b"new destination").unwrap();
+        assert_ne!(plan.approval, plan_job(&state, &request).unwrap().approval);
+        let approved = &plan.restore[0];
+        let restore = JobOptions {
+            overwrite: true,
+            output_dir: Some(destination),
+            ..options
+        };
+        assert!(crypto::decrypt_approved(
+            &key,
+            &input,
+            &restore,
+            &|_| Ok(()),
+            &approved.stamp,
+            &approved.outputs[0]
+        )
+        .is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"new destination");
+
+        let refreshed = plan_job(&state, &request).unwrap();
+        let approved = &refreshed.restore[0];
+        crypto::decrypt_approved(
+            &key,
+            &input,
+            &restore,
+            &|_| Ok(()),
+            &approved.stamp,
+            &approved.outputs[0],
+        )
+        .unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"original");
+        let old_approval = plan_job(&state, &request).unwrap().approval;
+        fs::write(&original, b"longer input contents").unwrap();
+        let replacement = crypto::encrypt_file(&key, &original, &restore).unwrap();
+        fs::copy(&replacement, &input).unwrap();
+        assert_ne!(old_approval, plan_job(&state, &request).unwrap().approval);
+
+        let verify = JobRequest {
+            operation: "verify".into(),
+            output_dir: output.display().to_string(),
+            ..request
+        };
+        assert!(plan_job(&state, &verify).unwrap().can_run);
+    }
+
+    #[test]
+    fn zip_metadata_stops_before_opening_an_entry_when_cancelled() {
+        let dir = crate::test_support::TestDir::new();
+        let key = [7; 32];
+        let plain = dir.0.join("private.txt");
+        fs::write(&plain, b"original").unwrap();
+        let options = JobOptions {
+            overwrite: false,
+            remove_original: false,
+            key_file: None,
+            output_dir: None,
+        };
+        let bundle = archive::encrypt_to_zip(&key, &[plain], &options).unwrap();
+        let progress = |_| Err(crate::operation::cancelled("job cancelled"));
+        let on_entry =
+            |_, _: &archive_read::Entry| panic!("cancelled metadata scan opened an entry");
+        let results = zip_outcomes(
+            &key,
+            &bundle.path,
+            &options,
+            ZipAction::Verify,
+            &progress,
+            &on_entry,
+            &AppState::default(),
+        );
+        assert_eq!(results.len(), 1);
+        assert!(results[0].message.contains("job cancelled"));
+        let error = archive::rotate_zip_with_deletion(
+            &key,
+            &[8; 32],
+            &bundle.path,
+            &options,
+            Some(&progress),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("job cancelled"));
     }
 
     #[test]
@@ -3987,7 +4304,7 @@ mod tests {
             &key,
             &missing,
             &options,
-            false,
+            ZipAction::Restore(None),
             &|_| Ok(()),
             &|_, _| {},
             &AppState::default(),
@@ -4033,7 +4350,7 @@ mod tests {
                 &key,
                 &archive,
                 &restore,
-                true,
+                ZipAction::Verify,
                 &|_| Ok(()),
                 &|_, _| {},
                 &AppState::default(),
@@ -4060,7 +4377,7 @@ mod tests {
                 &key,
                 &damaged,
                 &restore,
-                false,
+                ZipAction::Restore(None),
                 &|_| Ok(()),
                 &|_, _| {},
                 &AppState::default(),
@@ -4074,7 +4391,7 @@ mod tests {
                 &key,
                 &archive,
                 &restore,
-                false,
+                ZipAction::Restore(None),
                 &|_| Ok(()),
                 &|_, _| {},
                 &AppState::default(),
@@ -4135,7 +4452,7 @@ mod tests {
             &key,
             &archive,
             &restore,
-            false,
+            ZipAction::Restore(None),
             &|_| Ok(()),
             &on_entry,
             &AppState::default(),
@@ -4204,7 +4521,7 @@ mod tests {
             &key,
             &bundle.path,
             &restore,
-            false,
+            ZipAction::Restore(None),
             &|_| Ok(()),
             &|_, _| {},
             &AppState::default(),

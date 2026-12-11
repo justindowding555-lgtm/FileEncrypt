@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -58,7 +59,19 @@ pub async fn get_selected_file_metadata(
 
 #[derive(Default)]
 pub struct SelectionStore {
-    revision: Mutex<u64>,
+    generation: AtomicU32,
+    latest: Mutex<(u32, u64)>,
+}
+
+impl SelectionStore {
+    fn begin_session(&self) -> Result<u32, String> {
+        self.generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
+                generation.checked_add(1)
+            })
+            .map(|previous| previous + 1)
+            .map_err(|_| "Too many file selection sessions. Restart FileEncrypt.".into())
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -132,11 +145,17 @@ fn read_selection(path: &Path) -> Result<FileSelection, String> {
 fn write_selection(
     store: &SelectionStore,
     path: &Path,
+    generation: u32,
     revision: u64,
     selection: FileSelection,
 ) -> Result<(), String> {
-    let mut latest = lock(&store.revision);
-    if revision <= *latest {
+    let mut latest = lock(&store.latest);
+    if generation == 0 || generation != store.generation.load(Ordering::Acquire) {
+        return Err(
+            "The file selection session has changed. Reload the main window to save it.".into(),
+        );
+    }
+    if (generation, revision) <= *latest {
         return Ok(());
     }
     let selection = selection.normalize()?;
@@ -146,7 +165,7 @@ fn write_selection(
     }
     // Async IPC calls can arrive out of order. Never let an older selection
     // undo a newer Remove or Clear list, even if its write fails.
-    *latest = revision;
+    *latest = (generation, revision);
     crate::crypto::atomic_write(path, &bytes).map_err(|error| error.to_string())
 }
 
@@ -158,9 +177,21 @@ fn restore_selection(state: &AppState, path: &Path) -> Result<Option<FileSelecti
 }
 
 #[tauri::command]
+pub fn begin_selection_session(
+    window: tauri::WebviewWindow,
+    store: tauri::State<'_, SelectionStore>,
+) -> Result<u32, String> {
+    if window.label() != "main" {
+        return Err("Begin the file selection session in the main window.".into());
+    }
+    store.begin_session()
+}
+
+#[tauri::command]
 pub async fn remember_selected_files(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
+    generation: u32,
     revision: u64,
     selection: FileSelection,
 ) -> Result<(), String> {
@@ -171,6 +202,7 @@ pub async fn remember_selected_files(
         write_selection(
             &app.state::<SelectionStore>(),
             &selection_path(&app)?,
+            generation,
             revision,
             selection,
         )
@@ -188,6 +220,9 @@ pub async fn restore_selected_files(
         return Err("Restore the file selection in the main window.".into());
     }
     crate::operation::spawn_blocking(app.clone(), move || {
+        // Finish any accepted save from the previous page before restoring.
+        let store = app.state::<SelectionStore>();
+        let _latest = lock(&store.latest);
         let state = app.state::<AppState>();
         restore_selection(&state, &selection_path(&app)?)
     })
@@ -215,7 +250,9 @@ mod tests {
     fn selection_round_trips_across_launches_after_loading_a_saved_key() {
         let dir = TestDir::new();
         let path = dir.0.join("selected-files.json");
-        write_selection(&SelectionStore::default(), &path, 1, selection()).unwrap();
+        let store = SelectionStore::default();
+        let generation = store.begin_session().unwrap();
+        write_selection(&store, &path, generation, 1, selection()).unwrap();
         let reopened = AppState::default();
         assert!(restore_selection(&reopened, &path).unwrap().is_none());
         *lock(&reopened.key) = Some(Zeroizing::new([42; 32]));
@@ -235,19 +272,24 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.0.join("selected-files.json");
         let store = SelectionStore::default();
-        write_selection(&store, &path, 1, selection()).unwrap();
+        let generation = store.begin_session().unwrap();
+        write_selection(&store, &path, generation, 1, selection()).unwrap();
         let mut removed = selection();
         removed.paths.remove(0);
-        write_selection(&store, &path, 3, removed).unwrap();
-        write_selection(&store, &path, 2, selection()).unwrap();
+        write_selection(&store, &path, generation, 3, removed).unwrap();
+        write_selection(&store, &path, generation, 2, selection()).unwrap();
         let restored = read_selection(&path).unwrap();
         assert_eq!(restored.paths, vec!["E:/encrypted/photos.zip"]);
         assert!(restored.roots.is_empty());
-        write_selection(&store, &path, 5, FileSelection::default()).unwrap();
-        write_selection(&store, &path, 4, selection()).unwrap();
+        let reloaded = store.begin_session().unwrap();
+        assert!(write_selection(&store, &path, generation, 5, selection()).is_err());
+        write_selection(&store, &path, reloaded, 1, FileSelection::default()).unwrap();
+        assert!(write_selection(&store, &path, generation, 6, selection()).is_err());
         assert!(read_selection(&path).unwrap().paths.is_empty());
         // The next app launch starts a fresh revision sequence.
-        write_selection(&SelectionStore::default(), &path, 1, selection()).unwrap();
+        let restarted = SelectionStore::default();
+        let generation = restarted.begin_session().unwrap();
+        write_selection(&restarted, &path, generation, 1, selection()).unwrap();
         assert_eq!(read_selection(&path).unwrap().paths, selection().paths);
     }
 
@@ -271,12 +313,13 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.0.join("selected-files.json");
         let store = SelectionStore::default();
-        write_selection(&store, &path, 1, selection()).unwrap();
+        let generation = store.begin_session().unwrap();
+        write_selection(&store, &path, generation, 1, selection()).unwrap();
         let oversized = FileSelection {
             paths: vec!["E:/file.fenc".into(); MAX_FILES + 1],
             roots: HashMap::new(),
         };
-        assert!(write_selection(&store, &path, 2, oversized).is_err());
+        assert!(write_selection(&store, &path, generation, 2, oversized).is_err());
         assert_eq!(read_selection(&path).unwrap().paths, selection().paths);
         fs::write(&path, b"{interrupted").unwrap();
         assert!(read_selection(&path).is_err());

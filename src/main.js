@@ -41,7 +41,7 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 const keyProtection = { token: null, generation: 0, firstRun: false, firstRunVisible: false, operation: null, expiryTimer: null, closingPresentation: null, hiddenClosures: 0 };
-const savedSelection = { revision: 0, ready: false, pending: true, restoring: false, timer: null, writing: false, dirty: false, inFlight: null, saveFailed: false };
+const savedSelection = { revision: 0, session: null, ready: false, pending: true, restoring: false, timer: null, writing: false, dirty: false, inFlight: null, saveFailed: false };
 const fileVerification = { ready: false, generation: 0, running: false, entries: new Map(), badges: new Map(), labels: new Map() };
 const archiveClassification = { running: false };
 const selectionMetadata = { ready: false, running: false, entries: new Map() };
@@ -91,7 +91,8 @@ function showAlert(message) {
     return;
   }
   const alert = $("startup-key-dialog").open ? $("key-recovery-alert")
-    : $("key-dialog").open ? $("key-dialog-alert") : $("alert");
+    : $("key-dialog").open ? $("key-dialog-alert")
+      : $("settings-dialog").open && state.updateStage ? $("update-status") : $("alert");
   alert.hidden = false;
   alert.textContent = message;
 }
@@ -226,6 +227,12 @@ function invalidateSelectedFiles({ paths = [], reset = false } = {}) {
     const identity = pathIdentity(path);
     return identity === source || identity.startsWith(source.endsWith("/") ? source : `${source}/`);
   }));
+  const job = state.pendingJob;
+  if (job?.request.operation === "decrypt" && job.request.paths.some((path) => affected.includes(path))) {
+    invalidatePreview();
+    renderControls();
+    showAlert("A selected file changed. Review the decryption plan again.");
+  }
   for (const path of affected) selectionMetadata.entries.delete(path);
   for (const path of affected) if (/\.zip$/i.test(path)) {
     state.archiveClasses.delete(pathIdentity(path));
@@ -536,6 +543,14 @@ function rememberSelectedFiles() {
   savedSelection.timer = setTimeout(flushSelectedFiles, 150);
 }
 
+function selectionSession() {
+  savedSelection.session ??= Promise.resolve().then(() => invoke("begin_selection_session")).catch((error) => {
+    savedSelection.session = null;
+    throw error;
+  });
+  return savedSelection.session;
+}
+
 function flushSelectedFiles() {
   clearTimeout(savedSelection.timer);
   savedSelection.timer = null;
@@ -546,7 +561,8 @@ function flushSelectedFiles() {
   savedSelection.dirty = false;
   const revision = savedSelection.revision;
   const selection = { paths: [...state.files], roots: Object.fromEntries(state.folderRoots) };
-  savedSelection.inFlight = Promise.resolve().then(() => invoke("remember_selected_files", {
+  savedSelection.inFlight = selectionSession().then((generation) => invoke("remember_selected_files", {
+      generation,
       revision,
       selection,
     })).then(() => { savedSelection.saveFailed = false; return { ok: true }; }, (error) => {
@@ -598,6 +614,7 @@ function applyStatus(status, updatePath) {
     state.keyRevision = status.keyRevision;
   }
   const wasDisconnected = state.keyDisconnected;
+  const hadKey = state.keyLoaded;
   const wasEmergencyLocked = state.emergencyLocked;
   const wasSetupRequired = state.accessSetupRequired;
   const previousPreferenceWarning = state.preferenceSaveWarning;
@@ -627,6 +644,10 @@ function applyStatus(status, updatePath) {
   state.keyFingerprint = status.fingerprint;
   state.keyPath = status.keyPath || null;
   state.keyLoaded = !state.emergencyLocked && Boolean(status.keyLoaded);
+  if (state.resultsOperation === "verify" && (keyRevisionChanged || (hadKey && !state.keyLoaded))
+      && state.results.some((result) => result.originalName)) {
+    renderResults(withoutOriginalNames(state.results));
+  }
   state.keyNotificationsActive = Boolean(status.keyNotificationsActive);
   state.keyDisconnected = !state.keyLoaded && (state.emergencyLocked || Boolean(status.startupKeyUnavailable));
   state.keyHasFile = state.keyLoaded && Boolean(status.keyPath);
@@ -990,7 +1011,8 @@ function renderControls() {
     ? "Session keys have no file to back up."
     : "";
   $("check-backup").disabled = busy || !state.keyLoaded;
-  $("rotate-key").disabled = blocked;
+  $("rotate-key").disabled = blocked || !state.files.some(encryptedCandidate);
+  $("key-file-passphrase").disabled = busy;
   $("save-typed").disabled = busy;
   $("use-typed").disabled = busy;
   $("open-key-options").disabled = busy;
@@ -1195,6 +1217,10 @@ function renderFiles() {
   renderControls();
 }
 
+function withoutOriginalNames(results) {
+  return results.map((result) => ({ ...result, originalName: undefined }));
+}
+
 function renderResults(results, operation = state.resultsOperation) {
   if (state.results !== results) {
     pendingDeletionCursor = 0;
@@ -1375,6 +1401,7 @@ async function run(work, updatePathOnSuccess) {
     return value;
   } catch (error) {
     showAlert(normalizeError(error));
+    if (state.updateStage) return null;
     try {
       applyStatus(await invoke("get_status"), false);
     } catch {
@@ -1394,6 +1421,39 @@ async function runKeyOption(work, updatePathOnSuccess) {
   const result = await run(work, updatePathOnSuccess);
   if (result) closeKeyOptions();
   return result;
+}
+
+function clearKeyFilePassphrase() {
+  $("key-file-passphrase").value = "";
+  $("key-file-passphrase-field").hidden = true;
+}
+
+async function loadKeyFile(browse = false) {
+  if (state.shuttingDown || state.busy || state.selectionBusy || emergencyUnlockPending) return;
+  const result = await run(async () => {
+    if (browse) {
+      clearKeyFilePassphrase();
+      return invoke("browse_key");
+    }
+
+    let passphrase = $("key-file-passphrase").value;
+    $("key-file-passphrase").value = "";
+    try {
+      const path = $("key-path").value;
+      return await invoke("load_key", passphrase ? { path, passphrase } : { path });
+    } finally {
+      // eslint-disable-next-line no-useless-assignment
+      passphrase = "";
+    }
+  }, true);
+  if (typeof result?.passphrasePath === "string" && !state.emergencyLocked && !state.shuttingDown) {
+    if (state.accessSetupRequired) return;
+    if (!$("key-dialog").open) openKeyOptions();
+    $("key-path").value = result.passphrasePath;
+    $("key-file-passphrase-field").hidden = false;
+    $("key-file-passphrase").focus();
+  } else if (result) closeKeyOptions();
+  else if (!$("key-file-passphrase-field").hidden && $("key-dialog").open) $("key-file-passphrase").focus();
 }
 
 function showAvailableUpdate(update) {
@@ -1437,6 +1497,7 @@ function finishKeyOptionsClose() {
   if ($("key-dialog").open) return;
   $("key-text").value = "";
   $("key-passphrase").value = "";
+  clearKeyFilePassphrase();
   resetKeyProtection({ preservePresentation: true });
   keyProtection.firstRunVisible = false;
   if ($("sandbox-dialog").open) $("close-sandbox").focus();
@@ -2379,6 +2440,9 @@ async function openSandbox(options = {}) {
 }
 
 async function init() {
+  // Register the page before it can edit the selection. A failed registration
+  // is retried on save so disk and IPC errors use the same retry UI.
+  void selectionSession().catch(() => {});
   filePicker.init();
   await initPrivatePreview({ inline: true, ...inlineSandboxPreviewCallbacks() });
   const currentWindow = window.__TAURI__?.window?.getCurrentWindow?.();
@@ -2529,10 +2593,8 @@ async function init() {
     }, false);
   });
 
-  $("browse-load").addEventListener("click", () => {
-    run(() => invoke("browse_key"), true);
-  });
-  $("dialog-browse-key").addEventListener("click", () => runKeyOption(() => invoke("browse_key"), true));
+  $("browse-load").addEventListener("click", () => loadKeyFile(true));
+  $("dialog-browse-key").addEventListener("click", () => loadKeyFile(true));
   $("dialog-generate-key").addEventListener("click", () => runKeyOption(() => invoke("generate_key", { path: $("key-path").value }), true));
 
   $("generate").addEventListener("click", () => {
@@ -2542,8 +2604,13 @@ async function init() {
     );
   });
 
-  $("load").addEventListener("click", () => {
-    runKeyOption(() => invoke("load_key", { path: $("key-path").value }), true);
+  $("load").addEventListener("click", () => loadKeyFile());
+  $("key-path").addEventListener("input", clearKeyFilePassphrase);
+  $("key-file-passphrase").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void loadKeyFile();
+    }
   });
 
   $("unload").addEventListener("click", () => {
@@ -2582,7 +2649,9 @@ async function init() {
     runKeyOption(() => invoke("check_key_backup"), false));
 
   $("rotate-key").addEventListener("click", async () => {
-    if (state.busy || !state.keyLoaded || !state.files.length) return;
+    if (selectionBlocked() || !state.keyLoaded) return;
+    const paths = state.files.filter(encryptedCandidate);
+    if (!paths.length) return;
     closeKeyOptions();
     state.jobRunning = true;
     invalidatePreview();
@@ -2593,7 +2662,7 @@ async function init() {
     try {
       await run(async () => {
         const report = await invoke("rotate_key", {
-          paths: [...state.files],
+          paths,
           outputDir: $("output-dir").value,
           removeOriginal: state.originalDeletionSupported && $("remove-original").checked,
         });
@@ -2829,6 +2898,8 @@ async function init() {
         state.updateAvailable = false;
         state.updateDownloaded = false;
         $("update-status").textContent = message;
+      } else if (state.updateStage === "preparing" || state.updateStage === "installing") {
+        state.updateDownloaded = true;
       } else {
         // Preparation or launching the installer may fail after a successful
         // download. Keep that package available for an offline retry.
@@ -2892,7 +2963,7 @@ async function prepareJob(operation, selectedPaths = null) {
   const request = {
       paths,
       folderRoots: Object.fromEntries(state.folderRoots),
-      outputDir: $("output-dir").value,
+      outputDir: operation === "verify" ? "" : $("output-dir").value,
       overwrite: operation !== "verify" && $("overwrite").checked,
       removeOriginal: operation !== "verify" && state.originalDeletionSupported && $("remove-original").checked,
       zip: operation === "encrypt" && $("zip").checked,
@@ -2940,6 +3011,7 @@ async function startJob() {
   const job = state.pendingJob;
   if (state.accessSetupRequired || state.busy || !state.keyLoaded || !job?.preview?.canRun || job.revision !== state.planRevision) return;
   invalidatePreview();
+  const keyRevision = state.keyRevision;
   state.jobRunning = true;
   resetFileVerification();
   $("progress-panel").hidden = false;
@@ -2947,7 +3019,15 @@ async function startJob() {
   $("progress-label").textContent = "Preparing...";
   try {
     await run(async () => {
-      const results = await invoke("run_job", { request: job.request });
+      const results = await invoke("run_job", { request: job.request, approval: job.preview.approval });
+      if (job.request.operation === "verify") {
+        const status = await invoke("get_status").catch(() => null);
+        const valid = status?.keyLoaded && !status.emergencyLocked && state.keyLoaded
+          && state.keyRevision === keyRevision
+          && (typeof status.keyRevision !== "number" || status.keyRevision === keyRevision);
+        renderResults(valid ? results : withoutOriginalNames(results), "verify");
+        return status;
+      }
       renderResults(results, job.request.operation);
       if (job.request.operation === "encrypt") replaceEncryptedInputs(results);
       return invoke("get_status");

@@ -38,7 +38,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # Updates use signed NSIS executables; archive installer support is unused.
 tauri-plugin-updater = { version = "2.14", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
-tokio = { version = "1", features = ["time", "macros"] }
+# Reuse the updater's HTTP stack for downloads with a byte limit.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+memmap2 = "0.9"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "time", "macros"] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

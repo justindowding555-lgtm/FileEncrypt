@@ -321,9 +321,7 @@ fn parse_key_file(
     if lines.len() == 5 && lines[0] == PROTECTED_HEADER {
         let passphrase = passphrase
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                CryptoError::InvalidKeyFile("this key file needs its passphrase".into())
-            })?;
+            .ok_or(CryptoError::KeyPassphraseRequired)?;
         let rounds: u32 = lines[1]
             .strip_prefix("pbkdf2-sha256:")
             .and_then(|value| value.parse().ok())

@@ -731,8 +731,9 @@ pub(crate) fn is_recoverable(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok_and(|text| {
         text.trim_start_matches('\u{feff}')
             .lines()
-            .next()
-            .is_some_and(|line| line.trim() == HEADER)
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .is_some_and(|line| line == HEADER)
     })
 }
 
@@ -856,6 +857,8 @@ pub(crate) fn open(
         .trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
+        // Match version 1 and 2 key files: editors may add blank lines.
+        .filter(|line| !line.is_empty())
         .collect();
     if lines.len() != 7 || lines[0] != HEADER {
         return Err(invalid("this key file has no recovery code"));
@@ -881,7 +884,7 @@ pub(crate) fn open(
     } else {
         let value = passphrase
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| invalid("this key file needs its key reference"))?;
+            .ok_or(CryptoError::KeyPassphraseRequired)?;
         (
             key_file::derive_passphrase_key(value, &salt, rounds)?,
             &*nonce,
@@ -1796,6 +1799,41 @@ mod tests {
         assert!(lock(&state.key).is_none());
         emergency::unlock_key(&state, Some(REPLACEMENT)).unwrap();
         assert_eq!(lock(&state.key).as_ref().unwrap().as_slice(), &[42; 32]);
+    }
+
+    #[test]
+    fn protected_key_files_open_with_blank_lines_and_windows_line_endings() {
+        let key = [7; 32];
+        let (text, code) = protected_text(&key, "reference").unwrap();
+        for edited in [
+            format!("{}\n\n", text.as_str()),
+            format!("\n{}", text.as_str()),
+            text.replace('\n', "\r\n\r\n"),
+        ] {
+            assert!(is_recoverable(edited.as_bytes()));
+            assert_eq!(
+                open(edited.as_bytes(), Some("reference"), None)
+                    .unwrap()
+                    .as_slice(),
+                key
+            );
+            assert_eq!(
+                open(edited.as_bytes(), None, Some(&code))
+                    .unwrap()
+                    .as_slice(),
+                key
+            );
+            assert_eq!(
+                key_file::parse_key_snapshot(
+                    Path::new("saved.key"),
+                    edited.as_bytes(),
+                    Some("reference")
+                )
+                .unwrap()
+                .as_slice(),
+                key
+            );
+        }
     }
 
     #[test]

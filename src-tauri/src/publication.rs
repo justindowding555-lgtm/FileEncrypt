@@ -99,6 +99,23 @@ pub fn write_with_receipt(
     receipt: bool,
     produce: impl FnOnce(&mut dyn Write) -> Result<(), CryptoError>,
 ) -> Result<PublishedFile, CryptoError> {
+    write_checked(output, overwrite, callback, receipt, None, produce)
+}
+
+pub(crate) fn write_checked(
+    output: &Path,
+    overwrite: bool,
+    callback: Option<&ProgressCallback<'_>>,
+    receipt: bool,
+    approved: Option<&file_guard::RestoreOutput>,
+    produce: impl FnOnce(&mut dyn Write) -> Result<(), CryptoError>,
+) -> Result<PublishedFile, CryptoError> {
+    if let Some(approved) = approved {
+        approved.check(output)?;
+    }
+    // Keep destination folders on failure. Directory creation does not give us
+    // an owned handle for rollback, and a path can refer to a different folder
+    // by the time cleanup runs. The partial output file is cleaned up below.
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -126,9 +143,15 @@ pub fn write_with_receipt(
         if let Some(callback) = callback {
             callback(0)?;
         }
+        // An output absent at approval is always published with atomic
+        // no-replace semantics, even with the overwrite option enabled.
+        let overwrite = match approved {
+            Some(approved) => approved.check(output)? && overwrite,
+            None => overwrite,
+        };
         match fs::symlink_metadata(output) {
             Ok(_) if !overwrite => {
-                return Err(CryptoError::OutputExists(output.display().to_string()))
+                return Err(CryptoError::OutputExists(output.display().to_string()));
             }
             Ok(metadata) => file_guard::regular(&metadata)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -231,6 +254,37 @@ mod tests {
         drop(published);
         assert_eq!(fs::read(&path).unwrap(), b"complete");
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn failed_publication_cleans_partial_output_and_leaves_destination_folders() {
+        let dir = TestDir::new();
+        let existing = dir.0.join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("keep.txt"), b"keep").unwrap();
+        let output = existing.join("new").join("deeper").join("restored.txt");
+        assert!(write(&output, false, None, |w| {
+            w.write_all(b"partial")?;
+            Err(CryptoError::AuthenticationFailed)
+        })
+        .is_err());
+        assert_eq!(fs::read_dir(output.parent().unwrap()).unwrap().count(), 0);
+        assert_eq!(fs::read(existing.join("keep.txt")).unwrap(), b"keep");
+
+        // A successful sibling keeps its folder when a later output fails.
+        let kept = existing.join("shared").join("first.txt");
+        write(&kept, false, None, |w| {
+            w.write_all(b"first")?;
+            Ok(())
+        })
+        .unwrap();
+        let failed = existing.join("shared").join("nested").join("second.txt");
+        assert!(write(&failed, false, None, |_| Err(
+            CryptoError::AuthenticationFailed
+        ))
+        .is_err());
+        assert_eq!(fs::read_dir(failed.parent().unwrap()).unwrap().count(), 0);
+        assert_eq!(fs::read(&kept).unwrap(), b"first");
     }
 
     #[test]

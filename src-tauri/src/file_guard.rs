@@ -9,6 +9,110 @@ pub struct Identity {
     pub file: u64,
 }
 
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct FileStamp {
+    identity: (u64, u64),
+    bytes: u64,
+    modified: (bool, u64, u32),
+    #[cfg(windows)]
+    change_time: i64,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    pub(crate) fn capture(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        let id = identity(file)?;
+        let (after_epoch, elapsed) =
+            match metadata.modified()?.duration_since(std::time::UNIX_EPOCH) {
+                Ok(elapsed) => (true, elapsed),
+                Err(error) => (false, error.duration()),
+            };
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            identity: (id.volume, id.file),
+            bytes: metadata.len(),
+            modified: (after_epoch, elapsed.as_secs(), elapsed.subsec_nanos()),
+            #[cfg(windows)]
+            change_time: windows_change_time(file)?,
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    pub(crate) fn check(&self, file: &File) -> io::Result<()> {
+        if Self::capture(file)? != *self {
+            return Err(io::Error::other(
+                "The input changed. Review the decryption plan again.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_change_time(file: &File) -> io::Result<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+
+    let mut info = FILE_BASIC_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.ChangeTime)
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct RestoreOutput {
+    path: std::path::PathBuf,
+    resolved: std::path::PathBuf,
+    existing: Option<FileStamp>,
+}
+
+impl RestoreOutput {
+    pub(crate) fn capture(path: std::path::PathBuf) -> io::Result<Self> {
+        let existing = Self::read(&path)?;
+        let resolved = crate::commands::comparison_path(&path);
+        Ok(Self {
+            path,
+            resolved,
+            existing,
+        })
+    }
+
+    fn read(path: &Path) -> io::Result<Option<FileStamp>> {
+        match open_read(path, false) {
+            Ok(file) => FileStamp::capture(&file).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn check(&self, output: &Path) -> io::Result<bool> {
+        if self.path != output
+            || crate::commands::comparison_path(output) != self.resolved
+            || Self::read(output)? != self.existing
+        {
+            return Err(io::Error::other(
+                "The output changed. Review the decryption plan again.",
+            ));
+        }
+        Ok(self.existing.is_some())
+    }
+}
+
 pub fn identity(file: &File) -> io::Result<Identity> {
     #[cfg(windows)]
     {

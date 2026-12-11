@@ -160,6 +160,10 @@ fn unlock_key_with_recovery(
     };
     let mut attempt = crate::key_protection::Attempt::begin(state)?;
     crate::key_protection::verify_emergency_password(state, passphrase)?;
+    // Only password guesses are throttled. A missing drive, a mistyped
+    // fingerprint or a different recovery key must not lock out the owner.
+    // The attempt is still held until this unlock finishes.
+    attempt.success();
     if let Some(path) = recovery_path {
         crate::key_protection::ensure_key_destination(state, path)?;
     }
@@ -243,7 +247,7 @@ fn unlock_key_with_recovery(
         *lock(&state.key_path) = Some(path.to_path_buf());
     }
     commands::finish_emergency_unlock(state);
-    attempt.success();
+    drop(attempt);
     Ok(())
 }
 
@@ -629,6 +633,36 @@ mod tests {
         assert!(state.emergency_locked.load(Ordering::Acquire));
         unlock_key(&state, Some("correct passphrase")).unwrap();
         assert_eq!(lock(&state.key).as_deref(), Some(&[42; 32]));
+    }
+
+    #[test]
+    fn unavailable_keys_after_a_correct_password_do_not_start_the_cooldown() {
+        let (dir, state, path) = fixture();
+        lock_key(&state).unwrap();
+        fs::remove_file(&path).unwrap();
+        for _ in 0..6 {
+            assert_eq!(
+                unlock_key(&state, Some("correct passphrase")).unwrap_err(),
+                UNAVAILABLE
+            );
+        }
+        key_file::write_key_file(&path, &[42; 32]).unwrap();
+        unlock_key(&state, Some("correct passphrase")).unwrap();
+        assert!(!state.emergency_locked.load(Ordering::Acquire));
+        assert!(!dir.0.join("emergency.lock").exists());
+    }
+
+    #[test]
+    fn wrong_passwords_still_start_the_cooldown() {
+        let (_dir, state, _path) = fixture();
+        lock_key(&state).unwrap();
+        for _ in 0..5 {
+            assert!(unlock_key(&state, Some("incorrect")).is_err());
+        }
+        assert!(unlock_key(&state, Some("correct passphrase"))
+            .unwrap_err()
+            .contains("Wait a minute"));
+        assert!(state.emergency_locked.load(Ordering::Acquire));
     }
 
     #[test]
