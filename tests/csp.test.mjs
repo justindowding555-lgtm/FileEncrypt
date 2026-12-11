@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import vm from "node:vm";
 import { buildSandboxCsp, buildSha256, watchSandboxCsp } from "../scripts/build-csp.mjs";
+import { stageFrontend } from "../scripts/build-frontend.mjs";
 
 function fixture(t) {
   const directory = fs.mkdtempSync(join(tmpdir(), "fileencrypt-csp-"));
@@ -19,14 +21,7 @@ function fixture(t) {
   write("src-tauri/tauri.conf.json", JSON.stringify({
     app: { security: { csp: "default-src 'self'; style-src 'self' 'sha256-unrelated'; script-src 'self'; object-src 'none'" } },
   }));
-  t.after(() => {
-    for (const name of ["src", "src-tauri"]) {
-      const path = new URL(name + "/", root);
-      for (const file of fs.readdirSync(path)) fs.unlinkSync(new URL(file, path));
-      fs.rmdirSync(path);
-    }
-    fs.rmdirSync(directory);
-  });
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true, maxRetries: 3 }));
   return { root, write, read };
 }
 
@@ -54,6 +49,50 @@ test("generated CSP matches browser template strings without changing tracked in
   const modified = fs.statSync(output).mtimeMs;
   buildSandboxCsp(root);
   assert.equal(fs.statSync(output).mtimeMs, modified);
+});
+
+test("build assets are minified while sandbox CSP hashes still match", async (t) => {
+  const { root, read, write } = fixture(t);
+  write("src/index.html", `<!doctype html>
+<html>
+  <head><title>Preview</title></head>
+  <body>
+    <script src="sandbox-viewer.js"></script>
+  </body>
+</html>`);
+  write("src/styles.css", "body {\n  color: red;\n}\n");
+  write("src/sandbox-pdf-assets.generated.json", JSON.stringify({ script: "/* PDF assets */" }));
+  const hashes = buildSandboxCsp(root);
+  write(".gitignore", "*.local\n*.generated.js\n*.generated.json\n");
+  write("src/settings.local", "ignored fixture");
+  write("src/untracked.txt", "untracked fixture");
+  const cwd = fileURLToPath(root);
+  execFileSync("git", ["init", "--quiet"], { cwd });
+  execFileSync("git", ["add", "--", "src/index.html", "src/styles.css", "src/sandbox-content.js", "src/sandbox-viewer.js"], { cwd });
+  const stage = await stageFrontend(root);
+  const config = JSON.parse(fs.readFileSync(stage.config, "utf8"));
+  const assets = resolve(fileURLToPath(new URL("src-tauri/", root)), config.build.frontendDist);
+  const built = (name) => fs.readFileSync(join(assets, name), "utf8");
+
+  assert.ok(built("index.html").length < read("src/index.html").length);
+  assert.match(built("index.html"), /src="sandbox-viewer\.js"/);
+  assert.equal(built("styles.css").trim(), "body{color:red}");
+  assert.ok(!fs.existsSync(join(assets, "settings.local")));
+  assert.ok(!fs.existsSync(join(assets, "untracked.txt")));
+  assert.equal(built("sandbox-pdf-assets.generated.json"), read("src/sandbox-pdf-assets.generated.json"));
+
+  const context = vm.createContext({});
+  for (const name of ["sandbox-content.js", "sandbox-viewer.js", "sandbox-hashes.generated.js"]) {
+    const output = built(name);
+    assert.ok(output.length < read(`src/${name}`).length);
+    vm.runInContext(output, context);
+  }
+  assert.equal(buildSha256(vm.runInContext("SANDBOX_STYLE", context)), hashes.styleHash);
+  assert.equal(buildSha256(vm.runInContext("SANDBOX_VIEWER_SCRIPT", context)), hashes.scriptHash);
+  assert.equal(vm.runInContext("SANDBOX_STYLE_HASH", context), hashes.styleHash);
+  assert.equal(vm.runInContext("SANDBOX_VIEWER_SCRIPT_HASH", context), hashes.scriptHash);
+  stage.cleanup();
+  assert.ok(!fs.existsSync(stage.config));
 });
 
 test("dev watcher refreshes hashes after CSS and script edits", async (t) => {
