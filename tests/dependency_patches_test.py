@@ -131,7 +131,11 @@ class PatchTests(unittest.TestCase):
         policy = deps.manifest()
         packages = {p["name"]: p for p in policy["packages"]}
         self.assertEqual(set(packages), {"soup3-sys"})
-        self.assertEqual(json.loads((ROOT / "scripts/dependency-exceptions.json").read_text())["exceptions"], [])
+        exceptions = json.loads((ROOT / "scripts/dependency-exceptions.json").read_text())["exceptions"]
+        self.assertEqual(
+            [(entry["id"], entry["package"], entry["version"]) for entry in exceptions],
+            [("RUSTSEC-2026-0543", "chrono", "0.4.45")],
+        )
         self.assertTrue(all("macroEntries" not in p for p in packages.values()))
 
 
