@@ -40,7 +40,7 @@ tauri-plugin-updater = { version = "2.14", default-features = false, features = 
 
 # Reuse the updater's HTTP stack for downloads with a byte limit.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
-memmap2 = "0.9"
+memmap2 = "0.9.11"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "time", "macros"] }
 

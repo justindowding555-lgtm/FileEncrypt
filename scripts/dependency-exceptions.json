@@ -1,4 +1,14 @@
 {
   "schema": 1,
-  "exceptions": []
+  "exceptions": [
+    {
+      "id": "RUSTSEC-2026-0543",
+      "package": "chrono",
+      "version": "0.4.45",
+      "scope": "Optional serde_with dependency in the app and fuzz lockfiles",
+      "reason": "RustSec marks chrono as unmaintained. Neither Cargo graph activates the optional serde_with chrono feature on any supported target.",
+      "tracking": "https://rustsec.org/advisories/RUSTSEC-2026-0543.html",
+      "expires": "2027-03-11"
+    }
+  ]
 }
