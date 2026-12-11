@@ -24,8 +24,10 @@ export async function stageFrontend(projectRoot = root) {
     inputs.add("src/sandbox-hashes.generated.js");
     inputs.add("src/sandbox-pdf-assets.generated.json");
     for (const input of inputs) {
-      const sourcePath = join(cwd, input);
-      const path = join(assets, relative(join(cwd, "src"), sourcePath));
+      // Package the installed PDF.js notices under the usual filename.
+      const sourceName = input === "src/pdfjs.LICENSE.txt" ? "src/pdfjs.LICENSE.generated.txt" : input;
+      const sourcePath = join(cwd, sourceName);
+      const path = join(assets, input.slice("src/".length));
       if (!lstatSync(sourcePath).isFile()) throw new Error("Expected a regular frontend asset: " + input);
       mkdirSync(dirname(path), { recursive: true });
       const extension = extname(input);

@@ -36,7 +36,7 @@ export function preparePdfjs(root = new URL("../", import.meta.url)) {
   const hash = `sha256-${createHash("sha256").update(script).digest("base64")}`;
   for (const [path, content] of [
     ["src/sandbox-pdf-assets.generated.json", JSON.stringify({ script, hash })],
-    ["src/pdfjs.LICENSE.txt", licenses.join("\n\n")],
+    ["src/pdfjs.LICENSE.generated.txt", licenses.join("\n\n").replace(/\r\n?/g, "\n")],
   ]) {
     const target = new URL(path, root);
     if (!existsSync(target) || readFileSync(target, "utf8") !== content) writeFileSync(target, content);

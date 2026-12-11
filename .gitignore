@@ -22,6 +22,7 @@ __pycache__/
 # Sandbox CSP hashes are regenerated before dev/build and frontend tests.
 src/sandbox-hashes.generated.js
 src/sandbox-pdf-assets.generated.json
+src/pdfjs.LICENSE.generated.txt
 src-tauri/tauri.windows.conf.json
 src-tauri/tauri.linux.conf.json
 src-tauri/tauri.macos.conf.json

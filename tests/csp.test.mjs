@@ -62,13 +62,15 @@ test("build assets are minified while sandbox CSP hashes still match", async (t)
 </html>`);
   write("src/styles.css", "body {\n  color: red;\n}\n");
   write("src/sandbox-pdf-assets.generated.json", JSON.stringify({ script: "/* PDF assets */" }));
+  write("src/pdfjs.LICENSE.txt", "Tracked PDF.js notices");
+  write("src/pdfjs.LICENSE.generated.txt", "Notices from the installed PDF.js package");
   const hashes = buildSandboxCsp(root);
-  write(".gitignore", "*.local\n*.generated.js\n*.generated.json\n");
+  write(".gitignore", "*.local\n*.generated.js\n*.generated.json\n*.generated.txt\n");
   write("src/settings.local", "ignored fixture");
   write("src/untracked.txt", "untracked fixture");
   const cwd = fileURLToPath(root);
   execFileSync("git", ["init", "--quiet"], { cwd });
-  execFileSync("git", ["add", "--", "src/index.html", "src/styles.css", "src/sandbox-content.js", "src/sandbox-viewer.js"], { cwd });
+  execFileSync("git", ["add", "--", "src/index.html", "src/styles.css", "src/sandbox-content.js", "src/sandbox-viewer.js", "src/pdfjs.LICENSE.txt"], { cwd });
   const stage = await stageFrontend(root);
   const config = JSON.parse(fs.readFileSync(stage.config, "utf8"));
   const assets = resolve(fileURLToPath(new URL("src-tauri/", root)), config.build.frontendDist);
@@ -80,6 +82,8 @@ test("build assets are minified while sandbox CSP hashes still match", async (t)
   assert.ok(!fs.existsSync(join(assets, "settings.local")));
   assert.ok(!fs.existsSync(join(assets, "untracked.txt")));
   assert.equal(built("sandbox-pdf-assets.generated.json"), read("src/sandbox-pdf-assets.generated.json"));
+  assert.equal(built("pdfjs.LICENSE.txt"), read("src/pdfjs.LICENSE.generated.txt"));
+  assert.equal(read("src/pdfjs.LICENSE.txt"), "Tracked PDF.js notices");
 
   const context = vm.createContext({});
   for (const name of ["sandbox-content.js", "sandbox-viewer.js", "sandbox-hashes.generated.js"]) {
