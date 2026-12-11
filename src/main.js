@@ -770,8 +770,18 @@ function placeFileMenu(panel, button) {
   const height = panel.offsetHeight || 80;
   const viewportWidth = window.innerWidth || 1200;
   const viewportHeight = window.innerHeight || 800;
-  panel.style.left = `${Math.max(8, Math.min(origin.right - width - 16, viewportWidth - width - 8))}px`;
-  panel.style.top = `${Math.max(8, Math.min(origin.bottom + 4, viewportHeight - height - 8))}px`;
+  const left = Math.max(8, Math.min(origin.right - width - 16, viewportWidth - width - 8));
+  // Open below the button; flip above it rather than covering it when the
+  // space below runs out, and grow out of the button either way.
+  const below = origin.bottom + 4;
+  const above = origin.top - 4 - height;
+  const flip = below + height > viewportHeight - 8 && above >= 8;
+  const top = flip ? above : Math.max(8, Math.min(below, viewportHeight - height - 8));
+  const anchorX = Math.max(0, Math.min(width, origin.left + origin.width / 2 - left));
+  panel.setAttribute("data-placement", flip ? "above" : "below");
+  panel.style.left = `${left}px`;
+  panel.style.top = `${top}px`;
+  panel.style.transformOrigin = `${anchorX}px ${flip ? `${height}px` : "0"}`;
 }
 
 function setFileMenuAction(button, label, iconName) {
@@ -822,8 +832,11 @@ function ensureFileMenuListeners() {
     closeFileMenu();
   });
   $("file-list").addEventListener("scroll", () => dismissFileMenu());
-  const scrollport = document.scrollingElement || document.body;
-  if (scrollport && scrollport !== $("file-list")) scrollport.addEventListener("scroll", () => dismissFileMenu());
+  // The body is the page's scroll container (the root does not scroll), so
+  // listen to both in case a platform scrolls the root instead.
+  for (const scrollport of new Set([document.scrollingElement, document.body])) {
+    if (scrollport && scrollport !== $("file-list")) scrollport.addEventListener("scroll", () => dismissFileMenu());
+  }
   document.addEventListener("focusout", (event) => {
     if (!openFileMenu) return;
     const next = event?.relatedTarget;
@@ -1020,6 +1033,7 @@ function renderControls() {
   renderKeyProtection();
   $("open-specific-key").disabled = busy;
   $("choose-output").disabled = busy;
+  $("change-output").disabled = busy;
   $("clear-output").disabled = busy || $("output-dir").value.trim() === "";
   $("zip").disabled = busy;
   $("compress").disabled = busy || !$("zip").checked;
@@ -2120,8 +2134,12 @@ function showSandboxContextMenu(entry, x, y, anchor) {
   const origin = anchor.getBoundingClientRect();
   const left = x || origin.left + 12;
   const top = y || origin.bottom;
-  menu.style.left = `${Math.max(bounds.left + 8, Math.min(left, bounds.right - menu.offsetWidth - 8))}px`;
-  menu.style.top = `${Math.max(bounds.top + 8, Math.min(top, bounds.bottom - menu.offsetHeight - 8))}px`;
+  const placedLeft = Math.max(bounds.left + 8, Math.min(left, bounds.right - menu.offsetWidth - 8));
+  const placedTop = Math.max(bounds.top + 8, Math.min(top, bounds.bottom - menu.offsetHeight - 8));
+  menu.style.left = `${placedLeft}px`;
+  menu.style.top = `${placedTop}px`;
+  // Grow out of the pointer (or the keyboard anchor), even when clamped.
+  menu.style.transformOrigin = `${left - placedLeft}px ${top - placedTop}px`;
   menu.children[0]?.focus();
 }
 
@@ -2439,11 +2457,27 @@ async function openSandbox(options = {}) {
   }
 }
 
+// On short windows the page itself scrolls. The header then becomes a
+// translucent bar only while content scrolls beneath it, so at rest it does
+// not sit on the page as a separate box.
+function syncHeaderMaterial() {
+  const offset = Math.max(document.body?.scrollTop || 0, document.scrollingElement?.scrollTop || 0);
+  $("app-header").classList.toggle("is-scrolled", offset > 0);
+}
+
+function initHeaderMaterial() {
+  for (const scrollport of new Set([document.scrollingElement, document.body])) {
+    scrollport?.addEventListener?.("scroll", syncHeaderMaterial, { passive: true });
+  }
+  syncHeaderMaterial();
+}
+
 async function init() {
   // Register the page before it can edit the selection. A failed registration
   // is retried on save so disk and IPC errors use the same retry UI.
   void selectionSession().catch(() => {});
   filePicker.init();
+  initHeaderMaterial();
   await initPrivatePreview({ inline: true, ...inlineSandboxPreviewCallbacks() });
   const currentWindow = window.__TAURI__?.window?.getCurrentWindow?.();
   if (currentWindow?.onCloseRequested) {
@@ -2710,7 +2744,7 @@ async function init() {
     $(id).addEventListener("change", () => { invalidatePreview(); renderControls(); });
   }
 
-  $("choose-output").addEventListener("click", () => {
+  const pickOutputFolder = () => {
     run(async () => {
       const picked = await invoke("pick_output_dir");
       if (picked) $("output-dir").value = picked;
@@ -2721,7 +2755,9 @@ async function init() {
       if (status.preferenceSaveWarning) showAlert(status.preferenceSaveWarning);
       return status;
     }, false);
-  });
+  };
+  $("choose-output").addEventListener("click", pickOutputFolder);
+  $("change-output").addEventListener("click", pickOutputFolder);
 
   $("clear-output").addEventListener("click", () => {
     $("output-dir").value = "";

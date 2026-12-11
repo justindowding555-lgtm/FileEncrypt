@@ -27,39 +27,60 @@
     document.documentElement.dataset.theme = theme;
     window.dispatchEvent(new CustomEvent("fileencrypt-theme-changed", { detail: { theme } }));
     syncWindowTheme(theme);
-    const button = document.getElementById("theme-toggle");
-    if (!button) return;
-    const next = theme === "dark" ? "light" : "dark";
-    button.setAttribute("aria-label", `Switch to ${next} mode`);
-    button.title = `Switch to ${next} mode`;
-    document.getElementById("theme-toggle-label").textContent = next === "dark" ? "Dark mode" : "Light mode";
+    syncChoices();
+  }
+
+  // Appearance follows the system unless Settings names Light or Dark.
+  function syncChoices() {
+    const choice = preference || "system";
+    for (const button of themeChoices()) button.setAttribute("aria-pressed", String(button.dataset.themeChoice === choice));
+  }
+
+  function themeChoices() {
+    return document.querySelectorAll ? [...document.querySelectorAll("[data-theme-choice]")] : [];
   }
 
   // Apply the saved preference before the stylesheet loads to avoid a flash.
   applyTheme();
 
-  function initToggle() {
-    document.getElementById("theme-toggle")?.addEventListener("click", () => {
-      preference = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  // Cross-fade later light/dark changes instead of jumping in brightness.
+  // Fading the whole window as one image keeps gradients, shadows, and colors
+  // in step; easing them per element left gradients to snap ahead of the rest.
+  // Without view transitions the theme switches at once.
+  function changeTheme() {
+    if (typeof document.startViewTransition !== "function" || document.visibilityState === "hidden") {
       applyTheme();
+      return;
+    }
+    document.startViewTransition(applyTheme);
+  }
+
+  function initChoices() {
+    for (const button of themeChoices()) button.addEventListener("click", () => {
+      const choice = button.dataset.themeChoice;
+      preference = validTheme(choice) ? choice : null;
+      // The control answers the click at once; the window follows in the fade.
+      syncChoices();
+      changeTheme();
       try {
-        window.localStorage.setItem(storageKey, preference);
+        if (preference) window.localStorage.setItem(storageKey, preference);
+        else window.localStorage.removeItem(storageKey);
       } catch {
-        // Keep the selected theme for this window even if it cannot be saved.
+        // Keep the selected appearance for this window even if it cannot be saved.
       }
     });
     applyTheme();
   }
 
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initToggle);
-  else initToggle();
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initChoices);
+  else initChoices();
 
   systemTheme.addEventListener("change", () => {
-    if (!preference) applyTheme();
+    if (!preference) changeTheme();
   });
   window.addEventListener("storage", (event) => {
     if (event.key !== storageKey && event.key !== null) return;
     preference = validTheme(event.newValue) ? event.newValue : null;
-    applyTheme();
+    changeTheme();
   });
 })();
